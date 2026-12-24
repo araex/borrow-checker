@@ -50,5 +50,5 @@ Handling conflicts outside expenses, such as duplicate names, remains open.
 
 ### Backend interface
 
-Git is the primary backend. Every storage adapter
+Git is the primary backend. Every [storage adapter](../architecture.md#storage-api)
 must preserve the same data and history when syncing or switching backends.
