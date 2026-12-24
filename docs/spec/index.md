@@ -11,6 +11,7 @@ describe the planned app. Start with the [user flows](user-flows.md) for a tour.
 | What rules apply across screens? | [Features](features.md) |
 | How are balances calculated? | [Accounting](accounting.md) |
 | Who changed what? | [History and conflicts](history.md) |
+| How do the parts fit together? | [Architecture](../architecture.md) |
 
 ## Open decisions
 
