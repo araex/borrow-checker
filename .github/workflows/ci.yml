@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: [main, rewrite, poc/slint-crux]
+  pull_request:
+
+jobs:
+  # Linux desktop: fmt, clippy, tests, build, and a smoke run under xvfb.
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: fmt
+        run: cargo fmt --check
+      - name: clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: test
+        run: cargo test --workspace
+      - name: build
+        run: cargo build --workspace
+      - name: smoke-run desktop app (xvfb)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb
+          # The app runs until killed; exit code 124 from timeout means it stayed alive.
+          xvfb-run -a sh -c 'timeout 10 cargo run; test $? -eq 124'
+
+  # macOS: compile + test only (a human/araex runs the app locally).
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: test
+        run: cargo test --workspace
+      - name: build
+        run: cargo build --workspace
+
+  # Android: build the debug APK (cargo-ndk + Gradle) and smoke-run it in an emulator.
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android, x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: android-actions/setup-android@v3
+      - name: install SDK components (platform, build-tools, NDK)
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-35" "build-tools;35.0.0" "platform-tools" "ndk;28.2.13676358"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+      - name: build APK
+        env:
+          ANDROID_NDK_ROOT: ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
+        run: ./scripts/build-android-apk.sh
+      - name: smoke-run in emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          script: |
+            adb install -r android/app/build/outputs/apk/debug/app-debug.apk
+            adb shell am start -n dev.borrowchecker.poc/android.app.NativeActivity
+            sleep 15
+            adb shell pidof dev.borrowchecker.poc
+            adb logcat -d | tail -50
