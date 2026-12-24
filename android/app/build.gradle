@@ -1,0 +1,34 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'dev.borrowchecker.poc'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId "dev.borrowchecker.poc"
+        // R3: min API 33 (Android 13)
+        minSdk 33
+        targetSdk 35
+        versionCode 1
+        versionName "0.1.0"
+    }
+
+    // The Rust cdylib built by cargo-ndk is placed here per ABI:
+    //   android/app/src/main/jniLibs/<abi>/libborrowchecker_slint.so
+    sourceSets {
+        main {
+            jniLibs.srcDirs = ['src/main/jniLibs']
+        }
+    }
+
+    buildTypes {
+        debug {
+            minifyEnabled false
+        }
+        release {
+            minifyEnabled false
+        }
+    }
+}

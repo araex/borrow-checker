@@ -1,2 +1,8 @@
 /target
 Cargo.lock.bak
+# Android build artifacts (rebuilt by scripts/build-android-apk.sh)
+android/app/src/main/jniLibs/
+android/app/build/
+android/.gradle/
+android/build/
+android/local.properties
