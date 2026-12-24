@@ -40,23 +40,30 @@ One entry in a ledger.
 ## Split
 
 - `entity_id`: Entity ID — must be a participant of the containing ledger
-- `kind`: either a **ratio** of the total (a rational number, e.g. 1/3) or a **fixed
-  amount** in the expense's currency
+- `kind`: either a **fixed amount** (positive decimal in the expense currency)
+  or a **ratio** (positive rational number such as 1/3) of the amount remaining
+  after all fixed allocations.
 
-When all splits of an expense are ratios, their ratios must sum to 1. Mixed and
-fixed-amount splits must sum to the expense's amount.
+Validate [share coverage](accounting.md#allocating-shares) exactly before rounding.
 
 ## Settlement
 
-A recorded pay-up within a ledger.
+A recorded pay-up within a ledger. Store the actual payment and the obligation
+it settles together in one immutable history entry.
 
 - `id`: UUID
 - `ledger_id`: UUID of the containing ledger
 - `from`: Entity ID — who pays
 - `to`: Entity ID — who receives
-- `amount`: decimal — positive
-- `currency`: currency
+- `amount`, `currency`: decimal and currency actually transferred
+- `obligation_amount`, `obligation_currency`: decimal and original currency cleared
+- `exchange_rate`: exact positive rational, in payment currency per unit of
+  obligation currency (for example 1.05 EUR per CHF)
 - `datetime`: datetime — when the pay-up happened (or was recorded)
+
+Both amounts must be positive whole multiples of their respective payable units.
+For a same-currency payment the amounts match and the rate is one. Validate
+[converted amounts](accounting.md#converted-payments) before saving.
 
 ## Event envelope
 
@@ -66,5 +73,14 @@ Every domain event (see [events.md](events.md)) is wrapped in an envelope:
 - `type`: string — the event name, e.g. `"expense.created"`
 - `payload`: the event-specific data, referencing the types above
 - `at`: datetime — when the event was recorded
-- `by`: Entity ID — the local entity that caused the event (absent for events synced
-  from other devices, where the origin is recorded inside the payload instead)
+- `by`: Entity ID of the acting identity at the time of the change. Preserve this on
+  sync. For self-registration use the newly created ID. Imported history with no
+  known actor must be labeled as such.
+- `previous`: list of distinct event UUIDs for this record. Empty on creation or
+  initial import, one entry for an ordinary change (the version the author saw),
+  and all reviewed versions for an explicit [expense resolution](history.md#expense-conflicts).
+  List order gives no version priority.
+- `corrects`: optional UUID of the change explicitly corrected or reversed
+
+The payload identifies the affected record. History must expose the values before
+and after the change, whether stored directly or reconstructed. See [history.md](history.md).

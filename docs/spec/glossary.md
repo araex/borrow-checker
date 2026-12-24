@@ -1,30 +1,21 @@
 # Glossary
 
-Each term is defined exactly once, in plain words. Field-level structures live in
-[domain-model.md](domain-model.md); event names live in [events.md](events.md).
+## Sharing expenses
 
-- **Group** — the set of people sharing expenses, plus the shared storage that holds
-  all their data. One group per repository.
-- **Entity** — a person in a group, identified by a UUID with a display name. This is
-  who pays and who owes.
-- **Ledger** — one shared expense book, typically for a single occasion such as a trip.
-  A ledger has a name, a set of participants (entities), and a list of expenses. All
-  balances and settlements are computed per ledger.
-- **Expense** — one entry in a ledger: someone paid an amount in some currency at some
-  time, split among participants.
-- **Split** — how an expense is divided among participants: either a ratio of the total
-  or a fixed amount per participant.
-- **Settlement** — a recorded pay-up: one entity transfers an amount in a currency to
-  another entity, settling part of what is owed.
-- **Backend** — the storage and sync interface the app talks to. Git (serverless, a
-  user-managed repository) is the primary backend; other backends (e.g. for tests) can
-  be plugged in behind the same interface.
-- **Domain event** — a named, immutable record of something that happened in the shared
-  group data (e.g. `expense.created`). Shared domain events are persisted in the
-  backend and synced between devices.
-- **Effect** — a request from the core to the outside world (render, persist, sync,
-  show a QR code, fetch exchange rates, …). Effects are how the app produces side
-  effects without the core doing them itself.
-- **Local session event** — an event that concerns only the current device (e.g. which
-  entity is selected, which ledger is open). Never persisted to the group backend,
-  never synced.
+- **Group** — people who share expenses and their data. With Git, each group has one repository.
+- **Entity** — a person in the group with a stable ID and a display name.
+- **Ledger** — an expense book for one occasion, such as a trip. Each ledger has its own participants, balances and payments.
+- **Expense** — a record of who paid how much, when and for whom.
+- **Split** — one person's fixed share or fraction of the remaining expense.
+- **Settlement** — a recorded payment and the debt it clears, including any currency conversion.
+- **History** — the record of shared changes, including edits and deletions.
+
+## How the app works
+
+- **Backend** — stores group data and syncs it between devices.
+- **Command** — a request the app can accept or reject.
+- **Domain event** — a permanent record of an accepted shared change, such as `expense.created`.
+- **Effect** — work the core asks the host to perform, such as saving data.
+- **Local session event** — a change on one device, such as opening a ledger. Never synced.
+
+See the [domain model](domain-model.md) for fields and [events](events.md) for names.
