@@ -1,29 +1,21 @@
 # User flows
 
-The nine flows of the app. Each flow has a short human description, then the template:
-trigger, steps, events emitted (shared/local), effects, error cases — plus a sequence
-diagram.
+Each flow includes an optional sequence diagram. The [save rules](events.md)
+apply throughout.
 
 ---
 
 ## Flow 1 — Onboarding / join group
 
-A new user joins an existing group by pointing the app at the group's shared storage
-(a git remote URL) and proving access with their SSH key. The app clones the storage,
-loads the group, and shows the entity selection screen.
+Enter a group URL or scan a QR code. Open and validate the group, load the
+first ledger and show identity selection. Git uses the device's SSH key to clone
+the repository.
 
-- **Trigger:** user starts the app for the first time (or after reset) and enters a
-  group URL, or scans a join QR code.
-- **Steps:**
-  1. User enters/scans the group remote URL.
-  2. System clones the storage into a local repository (effect: `persist` local setup,
-     `read_ssh_keys` for auth).
-  3. System validates the storage structure and loads group, ledgers, expenses.
-  4. System emits `group.joined` (shared) and opens the first ledger.
-- **Events:** `group.joined` (shared)
-- **Effects:** `persist`, `read_ssh_keys`, `render`, `notify`
-- **Error cases:** clone fails (bad URL/auth) → error, stay on onboarding; storage
-  invalid or empty → error, no event emitted.
+If access fails or storage is empty or invalid, stay on onboarding.
+Only a successful join emits `group.joined` locally.
+
+<details>
+<summary>Sequence diagram</summary>
 
 ```mermaid
 sequenceDiagram
@@ -32,32 +24,30 @@ sequenceDiagram
     participant C as Core
     participant B as Backend (git)
     U->>UI: enter/scan group URL
-    UI->>C: group.joined { remote_url }
+    UI->>C: JoinGroup { remote_url }
     C->>B: clone + load group/ledgers/expenses
     alt clone/validation fails
         B-->>C: error
         C-->>UI: notify error
     else ok
-        C->>B: persist event
+        B-->>C: loaded group
+        C->>C: group.joined (local)
         C-->>UI: render entity selection
     end
 ```
+
+</details>
 
 ---
 
 ## Flow 2 — Pick or create your identity
 
-After joining, the user picks which group entity they are — or creates a new entity,
-which then automatically becomes their identity.
+Pick a person to sign in as on this device (`entity.selected`), or enter a
+new name. Reject duplicates inline. After saving `entity.added`, select the
+new person automatically.
 
-- **Trigger:** entity selection screen after onboarding.
-- **Steps:**
-  1. User taps an existing entity → `entity.selected` (local), or enters a new name.
-  2. For a new name: system checks uniqueness, creates the entity, emits `entity.added`
-     (shared), and selects it (`entity.selected`, local).
-- **Events:** `entity.selected` (local), `entity.added` (shared, only when creating)
-- **Effects:** `persist`, `render`, `notify`
-- **Error cases:** duplicate display name → inline error, no event.
+<details>
+<summary>Sequence diagram</summary>
 
 ```mermaid
 sequenceDiagram
@@ -70,34 +60,31 @@ sequenceDiagram
         UI->>C: entity.selected { entity_id }
         C-->>UI: render main view
     else new name
-        UI->>C: entity.added { entity }
+        UI->>C: AddEntity { display_name }
         C->>C: check name unique
         alt duplicate
             C-->>UI: notify error
         else ok
-            C->>B: persist
+            C->>B: persist change and history
+            B-->>C: saved locally
             C->>C: entity.selected (local)
             C-->>UI: render main view
         end
     end
 ```
 
+</details>
+
 ---
 
 ## Flow 3 — Manage group entities
 
-The user renames or removes entities in the group. Removed entities keep their history
-in existing expenses and settlements (they are referenced by ID).
+In settings, rename a member (`entity.renamed`) or remove one
+(`entity.removed`). Reject duplicate names and removal of your own identity.
+Keep removed members identifiable in past expenses and settlements.
 
-- **Trigger:** settings/members screen.
-- **Steps:**
-  1. User renames an entity → system emits `entity.renamed` (shared).
-  2. User removes an entity → system emits `entity.removed` (shared); the entity must
-     not be the currently selected identity.
-- **Events:** `entity.renamed`, `entity.removed` (both shared)
-- **Effects:** `persist`, `render`, `notify`
-- **Error cases:** renaming to an existing name → error; removing the own identity →
-  error; no event emitted.
+<details>
+<summary>Sequence diagram</summary>
 
 ```mermaid
 sequenceDiagram
@@ -106,35 +93,34 @@ sequenceDiagram
     participant C as Core
     participant B as Backend
     U->>UI: rename / remove entity
-    UI->>C: entity.renamed | entity.removed
+    UI->>C: RenameEntity or RemoveEntity
     C->>C: validate
     alt invalid
         C-->>UI: notify error
     else ok
-        C->>B: persist
+        C->>B: persist change and history
+        B-->>C: saved locally
         C-->>UI: render updated members
     end
 ```
+
+</details>
 
 ---
 
 ## Flow 4 — Create / edit / delete an expense
 
-The user records that someone paid for something and how it is split. Editing replaces
-the expense wholesale; deleting removes it. All changes are events on the current
-ledger.
+Tap **+** or open an expense. Enter the description, amount, currency, time,
+payer and [splits](accounting.md#allocating-shares). An edit replaces the full
+expense. Deleting removes it from balances and keeps its history.
 
-- **Trigger:** "+" on a ledger view (create), tap an expense (edit), delete button.
-- **Steps:**
-  1. User fills in description, amount, currency, datetime, payer, and splits.
-  2. System validates (positive amount, valid currency, splits reference participants
-     and cover the whole amount).
-  3. System emits `expense.created` / `expense.updated` / `expense.deleted` (shared)
-     and re-renders the ledger.
-- **Events:** `expense.created`, `expense.updated`, `expense.deleted` (shared)
-- **Effects:** `persist`, `render`, `notify`
-- **Error cases:** validation failure → inline error, no event; offline → event queued
-  locally, persisted on next sync.
+Save locally and refresh the ledger. Show validation errors inline and keep the
+form open if saving fails. Offline changes wait for sync.
+
+**Shared events** · `expense.created`, `expense.updated`, `expense.deleted`
+
+<details>
+<summary>Sequence diagram</summary>
 
 ```mermaid
 sequenceDiagram
@@ -143,33 +129,32 @@ sequenceDiagram
     participant C as Core
     participant B as Backend
     U->>UI: fill expense form, tap +
-    UI->>C: expense.created { expense }
+    UI->>C: CreateExpense { expense }
     C->>C: validate payload
     alt invalid
         C-->>UI: notify error (no event)
     else valid
-        C->>B: persist event
+        C->>B: persist change and history
+        B-->>C: saved locally
         C-->>UI: render updated ledger
     end
 ```
+
+</details>
 
 ---
 
 ## Flow 5 — Browse ledgers and switch between them
 
-A group can contain many ledgers (trips). The user picks which one is open; switching
-is a local view change, but creating a new ledger ("new trip") is a shared event.
+Select a ledger in the header to load its expenses (`ledger.switched`, local).
+For a new trip, choose a name and participants from the group. Save
+`ledger.created` before switching. Reject participants outside the group.
 
-- **Trigger:** ledger list in the header; "new trip" button.
-- **Steps:**
-  1. User taps a ledger → `ledger.switched` (local), expenses of that ledger load.
-  2. User creates a new trip → system emits `ledger.created` (shared) with chosen name
-     and participants, then switches to it.
-- **Events:** `ledger.switched` (local), `ledger.created` (shared, on creation);
-  `ledger.renamed`, `ledger.participant_added`, `ledger.participant_removed` (shared,
-  from ledger settings)
-- **Effects:** `persist`, `render`, `notify`
-- **Error cases:** creating a ledger with participants not in the group → error.
+Ledger settings also support `ledger.renamed`, `ledger.participant_added`
+and `ledger.participant_removed`.
+
+<details>
+<summary>Sequence diagram</summary>
 
 ```mermaid
 sequenceDiagram
@@ -182,55 +167,56 @@ sequenceDiagram
         UI->>C: ledger.switched { ledger_id }
         C-->>UI: render ledger
     else new trip
-        UI->>C: ledger.created { ledger }
-        C->>B: persist
+        UI->>C: CreateLedger { ledger }
+        C->>B: persist change and history
+        B-->>C: saved locally
         C->>C: ledger.switched (local)
         C-->>UI: render new ledger
     end
 ```
 
+</details>
+
 ---
 
 ## Flow 6 — View balances
 
-The ledger view shows who owes what: per participant, the balance (paid minus share)
-for the ledger, plus the list of expenses.
+Open a ledger to see expenses and [payable balances](accounting.md#payable-balances).
+If a dispute is open, show the expenses and a link to Flow 11 in place of balances.
+Viewing a ledger leaves shared data unchanged.
 
-- **Trigger:** opening a ledger (read-only flow).
-- **Steps:**
-  1. System folds the ledger's expenses and settlements into balances.
-  2. UI renders balances and the expense list.
-- **Events:** none (derived view)
-- **Effects:** `render`
-- **Error cases:** none beyond sync errors.
+<details>
+<summary>Sequence diagram</summary>
 
 ```mermaid
 sequenceDiagram
     participant UI as App UI
     participant C as Core
     UI->>C: ledger.switched { ledger_id }
-    C->>C: fold events → balances
-    C-->>UI: render balances + expenses
+    alt disputed expense
+        C-->>UI: show expenses and conflict review link
+    else no disputes
+        C->>C: fold events → balances
+        C-->>UI: render balances + expenses
+    end
 ```
+
+</details>
 
 ---
 
 ## Flow 7 — Settle up
 
-The user sees the minimal set of pay-up transfers that zeroes all balances in the
-ledger, optionally converted into one target currency, and can record a pay-up as a
-settlement.
+1. Open **Settle** to find the [fewest payments](features.md#settlement-optimization)
+   per currency. Resolve any disputed expenses first.
+2. Choose all or part of a debt. For [conversion](accounting.md#converted-payments),
+   confirm the debt cleared, payment and rate. A fallback rate needs explicit approval.
+3. Confirm payment. Recheck for disputes and refresh if one appeared. Otherwise
+   validate the [settlement](domain-model.md#settlement), save `settlement.recorded`
+   and update balances. Invalid payments leave the ledger unchanged.
 
-- **Trigger:** "Settle" view on a ledger.
-- **Steps:**
-  1. System computes suggested `Settlement` payments (fewest transfers per currency).
-  2. Optionally the user picks a target currency; system converts via
-     `fetch_fx_rates` (user-fixed rates win, fallback 1:1).
-  3. User marks a pay-up as done → system emits `settlement.recorded` (shared).
-- **Events:** `settlement.recorded` (shared)
-- **Effects:** `render`, `fetch_fx_rates`, `persist`, `notify`
-- **Error cases:** FX fetch fails → fallback rate 1:1 with a notice; recording a
-  settlement with invalid entities → error.
+<details>
+<summary>Sequence diagram</summary>
 
 ```mermaid
 sequenceDiagram
@@ -240,36 +226,60 @@ sequenceDiagram
     participant B as Backend
     participant FX as FX API
     U->>UI: open Settle
-    UI->>C: compute settlement
-    C-->>UI: render suggested payments
-    U->>UI: choose target currency
-    UI->>C: convert
-    C->>FX: fetch_fx_rates
-    FX-->>C: rates (or fallback 1:1)
-    C-->>UI: render converted settlement
-    U->>UI: mark pay-up done
-    UI->>C: settlement.recorded { settlement }
-    C->>B: persist
+    break known expense conflict
+        UI-->>U: direct to conflict review
+    end
+    UI->>C: request suggestions for a currency
+    opt more than 16 nonzero payable balances
+        C-->>UI: warn about search time
+        U->>UI: continue or skip
+        UI->>C: report choice
+    end
+    break skipped
+        C-->>UI: keep balances available
+    end
+    C->>C: find fewest transfers
+    break cancelled, stale or insufficient resources
+        C-->>UI: explain and retain current balances
+    end
+    C-->>UI: render optimal payments
+    U->>UI: select amount to clear
+    opt pay in another currency
+        UI->>C: request conversion
+        opt no user-supplied rate
+            C->>FX: fetch_fx_rates
+            FX-->>C: rate or lookup failure
+        end
+        C-->>UI: show both amounts and rate, flag any estimate
+        U->>UI: confirm agreed rate or revise quote
+    end
+    U->>UI: confirm actual payment
+    UI->>C: RecordSettlement { settlement }
+    break conflict appeared
+        C-->>UI: refresh and request conflict review
+    end
+    C->>B: persist change and history
+    B-->>C: saved locally
     C-->>UI: render updated balances
 ```
+
+</details>
 
 ---
 
 ## Flow 8 — Sync / refresh
 
-The app pulls remote changes and pushes local ones. Works offline: local events queue
-up and are pushed on the next successful sync.
+Refresh manually, at startup or when switching ledgers.
 
-- **Trigger:** manual refresh button, or automatically on app start / ledger switch.
-- **Steps:**
-  1. System pulls from the backend; if the remote advanced, local state is rebuilt and
-     the UI re-renders.
-  2. System pushes queued local events.
-  3. System emits `data.synced` (local) with the outcome.
-- **Events:** `data.synced` (local)
-- **Effects:** `sync`, `render`, `notify`
-- **Error cases:** offline / auth failure → `notify`, events stay queued; concurrent
-  edits are assumed rare (see features.md — refine later).
+1. Pull remote changes. Combine them with local changes by ID and predecessor links.
+2. Refresh the view and flag [conflicts](history.md#expense-conflicts) for review.
+3. Push pending changes, including disputed versions. Report the outcome locally
+   through `data.synced`.
+
+If offline or authentication fails, notify the user and keep pending changes.
+
+<details>
+<summary>Sequence diagram</summary>
 
 ```mermaid
 sequenceDiagram
@@ -281,29 +291,30 @@ sequenceDiagram
     UI->>C: sync
     C->>B: pull
     B-->>C: remote changes?
+    C->>C: combine histories and identify conflicts
     C->>B: push queued events
+    B-->>C: push result
     C->>C: data.synced (local)
     C-->>UI: render / notify
 ```
+
+</details>
 
 ---
 
 ## Flow 9 — Settings, export / import config
 
-The user views settings (identity, group URL, members, ledgers, SSH public key) and
-can export the config + keys as a QR code to onboard another device, or import such a
-QR code. Resetting the user returns to entity selection.
+Settings show identity, group URL, members, ledgers and the public SSH key.
 
-- **Trigger:** settings screen; "export QR"; QR scan; "reset".
-- **Steps:**
-  1. Export: system reads config + SSH keys, emits `config.exported` (local), shows QR.
-  2. Import: system scans QR, emits `config.imported` (local), then runs Flow 1 with
-     the imported URL.
-  3. Reset: system emits `user.reset` (local) and clears the local identity.
-- **Events:** `config.exported`, `config.imported`, `user.reset` (all local)
-- **Effects:** `show_qr`, `scan_qr`, `read_ssh_keys`, `write_config`, `render`, `notify`
-- **Error cases:** malformed QR → error; import without network → join fails as in
-  Flow 1.
+- **Export** the URL and keys as a QR code (`config.exported`).
+- **Import** a valid code (`config.imported`) and join via Flow 1. Reject malformed
+  codes. Joining requires a connection.
+- **Reset** clears the local identity and returns to selection (`user.reset`).
+
+These events stay on the device.
+
+<details>
+<summary>Sequence diagram</summary>
 
 ```mermaid
 sequenceDiagram
@@ -323,3 +334,71 @@ sequenceDiagram
         C-->>UI: render entity selection
     end
 ```
+
+</details>
+
+---
+
+## Flow 10 — Inspect history
+
+Open group, ledger or record history. Select a change to see who made it,
+when and what changed. Follow corrections without affecting the ledger.
+
+Show local entries while offline and flag pending sync. Distinguish an empty
+history from one that failed to load.
+
+<details>
+<summary>Sequence diagram</summary>
+
+```mermaid
+sequenceDiagram
+    participant UI as App UI
+    participant C as Core
+    participant B as Backend
+    UI->>C: ReadHistory(scope)
+    C->>B: read_history(scope)
+    alt available
+        B-->>C: entries
+        C-->>UI: render history
+    else unavailable
+        B-->>C: error
+        C-->>UI: notify and offer retry
+    end
+```
+
+</details>
+
+---
+
+## Flow 11 — Resolve an expense conflict
+
+1. Open a dispute from the ledger or sync result. Compare authors, times and
+   changes, including deletions.
+2. Pick a version or revise the expense. Closing without confirming leaves it open.
+3. Save `expense.resolved` with [all reviewed IDs](history.md#expense-conflicts).
+   If they changed, review again. Invalid input or a failed save leaves the dispute open.
+4. Sync the decision like any other change. Restore balances after the last dispute closes.
+
+<details>
+<summary>Sequence diagram</summary>
+
+```mermaid
+sequenceDiagram
+    actor U as Member
+    participant UI as App UI
+    participant C as Core
+    participant B as Backend
+    U->>UI: review versions and confirm outcome
+    UI->>C: ResolveExpense(expense_id, reviewed_ids, outcome)
+    C->>C: validate outcome
+    C->>B: persist change and history if versions still match
+    alt versions changed
+        B-->>C: current versions
+        C-->>UI: show updated choices for review
+    else saved
+        B-->>C: saved locally
+        C-->>UI: render updated ledger
+    end
+```
+
+</details>

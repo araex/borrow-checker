@@ -1,19 +1,20 @@
 # Events and effects
 
-The app is modeled as **events in, effects out**, framework-neutrally: the core
-receives events, updates its state, and returns effects to be executed by the shell.
-This works with a Crux-style core or any other framework — no framework-specific types
-are pinned here.
+A **command** requests a change. A **domain event** records what happened.
+An **effect** asks the host to do work such as saving or fetching rates.
 
-Whether the persisted representation is an append-only event log (event sourcing) or
-direct state with events emitted alongside is an [open decision](index.md#od-1).
-Either way, the vocabulary below is the same.
+1. The core validates a command such as `CreateExpense`. Invalid input returns an error.
+2. The host saves the change and history together on the device.
+3. On success, publish `expense.created` and refresh the view. Sync can wait.
+4. On failure keep the last saved state. If the result is unclear, check the
+   change ID before retrying.
+
+Sync preserves event IDs and authors. Never run the original command again.
 
 ## Shared domain events (persisted in the backend, synced)
 
 | Event | Payload (beyond envelope) |
 |---|---|
-| `group.joined` | `remote_url`: string — the group storage the device joined |
 | `entity.added` | `entity`: Entity |
 | `entity.renamed` | `entity_id`: UUID, `new_display_name`: string |
 | `entity.removed` | `entity_id`: UUID |
@@ -24,18 +25,20 @@ Either way, the vocabulary below is the same.
 | `expense.created` | `expense`: Expense |
 | `expense.updated` | `expense_id`: UUID, `expense`: Expense (full new state) |
 | `expense.deleted` | `expense_id`: UUID |
+| `expense.resolved` | `expense_id`: UUID, `outcome`: either a full replacement Expense with the same ID and ledger or an explicit deletion. The envelope links all reviewed versions. |
 | `settlement.recorded` | `settlement`: Settlement |
 
 ## Local session events (device-only, never synced)
 
 | Event | Payload | Meaning |
 |---|---|---|
+| `group.joined` | — | this device successfully opened a group |
 | `entity.selected` | `entity_id`: UUID | this device's user picked their identity |
 | `user.reset` | — | identity deselected, back to entity selection |
 | `ledger.switched` | `ledger_id`: UUID | another ledger opened in the UI |
 | `config.exported` | — | config/keys exported as QR |
 | `config.imported` | — | config/keys imported from QR |
-| `data.synced` | `remote_changed`: boolean, `pushed`: boolean | a sync with the backend finished |
+| `data.synced` | `remote_changed`: boolean, `pushed`: boolean | a sync finished, possibly with unresolved conflicts |
 
 ## Effects
 
@@ -43,7 +46,9 @@ What the core may request the shell to do. Defined by what they do, not by which
 framework capability implements them:
 
 - **render** — update the UI from the new state
-- **persist** — append event(s) to the backend storage
+- **open_group** — connect to storage and load the group
+- **persist** — commit the local change and history together, returning success or failure
+- **read_history** — retrieve entries for a group, ledger or record, including deleted records
 - **sync** — pull from / push to the backend
 - **show_qr** / **scan_qr** — display or read a QR code (onboarding, config transfer)
 - **read_ssh_keys** / **write_config** — access the device-local key material and app

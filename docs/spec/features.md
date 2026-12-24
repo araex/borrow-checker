@@ -1,64 +1,54 @@
 # Features
 
-Cross-cutting features and their rules, beyond the individual
-[user flows](user-flows.md).
-
 ## Multi-currency
 
-Expenses can be recorded in any currency (ISO 4217). The settlement view can convert
-all amounts into one target currency: user-supplied fixed rates win, missing rates are
-fetched from an external FX API (`fetch_fx_rates`), and if that fails the rate falls
-back to 1:1 with a visible notice.
+Keep separate balances per currency. [Convert at payment time](accounting.md#converted-payments)
+using a user-supplied rate first, then an external rate. If lookup fails,
+label 1:1 as an estimate. Ask the user to accept it explicitly or enter a rate.
 
 ## Settlement optimization
 
-Given a ledger's expenses and settlements, the app computes a minimal set of pay-up
-transfers that brings every participant's balance to zero, computed **per ledger**
-(primary scope). Group-wide settlement may be added in the future, but there is no
-user story for it yet. A recorded pay-up is a `settlement.recorded` event.
+Find the fewest transfers that settle a ledger, separately for each original
+currency. Count only [nonzero payable balances](accounting.md#payable-balances).
+Group and ledger sizes are unrestricted.
+
+| People | Action |
+|---|---|
+| Up to 16 | Start automatically. |
+| 17 or more | Show count and currency, warn about time and offer Continue or Skip. |
+
+Keep the app responsive. Allow cancellation and stop safely if memory runs low.
+Leave other currencies available. Show only proven minimum plans and discard
+stale results when balances change. [Examples](accounting.md#settlement-optimization-examples)
 
 ## Split types
 
-Each split is either a **ratio** of the expense total (rational, e.g. 1/3) or a
-**fixed amount** in the expense's currency. Ratio splits must sum to 1; fixed-amount
-splits must sum to the amount. Exact rational arithmetic is a **goal**, not a hard
-requirement — floating point is acceptable where exactness is impractical.
+[Fixed shares come first](accounting.md#allocating-shares). Ratios divide the rest.
 
 ## Validation rules
 
-Enforced on every shared event before it is persisted:
+Check every shared change before saving.
 
-- entity display names are unique within the group and non-empty
-- expense amounts are positive; currency is a valid ISO 4217 code
-- `paid_by` and every split entity are participants of the expense's ledger
-- ledger participants are entities of the group
-- split ratios/amounts cover the whole expense (see Split types)
+- Entity names are unique within the group and non-empty.
+- Ledger participants belong to the group.
+- Payer and split participants belong to the ledger.
+- Expenses have a positive amount, an ISO 4217 currency and complete splits.
 
-A failed validation rejects the event: nothing is persisted, the user sees an error.
+On failure show the error and save nothing.
 
 ## QR onboarding
 
-The group URL plus the device's SSH keys can be exported as a QR code and imported on
-another device to join the same group without retyping anything.
+Transfer the group URL and SSH keys to another device by QR code.
 
 ## Offline-first sync and backends
 
-The app works fully offline. Local changes are queued as events and pushed on the next
-sync; remote changes are pulled and the state rebuilt. The git repository is the
-**primary, serverless backend** and the source of truth shared by the group.
+Once connected to a group, save locally even when offline. On sync, pull remote
+changes and push queued ones. Validate the combined result even after a clean
+merge. Keep all [disputed versions](history.md#expense-conflicts) for review.
 
-Concurrent edits from multiple devices are assumed to be rare for now and need no
-special handling yet — this is explicitly flagged for later refinement.
+Handling conflicts outside expenses, such as duplicate names, remains open.
 
 ### Backend interface
 
-The core talks to storage only through a backend interface, so other backends (e.g.
-in-memory or local test backends) can be plugged in. The interface exposes:
-
-- **list** the group's shared domain events (or the derived state, depending on OD-1)
-- **append** one or more domain events
-- **pull** remote changes
-- **push** local events
-
-The git backend implements this with a user-managed repository; the on-disk file
-format is deliberately left open and is not part of this spec.
+Git is the primary backend. Every storage adapter
+must preserve the same data and history when syncing or switching backends.
