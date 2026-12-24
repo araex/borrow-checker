@@ -8,6 +8,7 @@ description = "Slint UI shell for BorrowChecker (P1 POC) — owns the Crux core 
 [dependencies]
 borrowchecker-core = { path = "../core" }
 crux_core.workspace = true
+serde_json.workspace = true
 slint.workspace = true
 
 [build-dependencies]

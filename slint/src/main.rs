@@ -6,6 +6,8 @@
 
 slint::include_modules!();
 
+mod persist;
+
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -16,7 +18,9 @@ type SharedCore = Rc<RefCell<Core<Counter>>>;
 
 fn main() {
     let ui = AppWindow::new().expect("failed to create the Slint window");
-    let core: SharedCore = Rc::new(RefCell::new(Core::<Counter>::new()));
+    // Restore the persisted model if a previous session left one behind.
+    let model = persist::load().unwrap_or_default();
+    let core: SharedCore = Rc::new(RefCell::new(Core::new_with(Counter, model)));
 
     fn dispatch(ui: &AppWindow, core: &SharedCore, event: Event) {
         let effects = core.borrow().process_event(event);
@@ -34,8 +38,9 @@ fn main() {
                 ui.set_count(clamp_count(count));
             }
             Effect::Persist(request) => {
-                // TODO(commit: persistence): write request.operation to disk.
-                eprintln!("persist requested: count = {}", request.operation.count);
+                if let Err(err) = persist::save(&request.operation.model) {
+                    eprintln!("failed to persist state: {err}");
+                }
             }
         }
     }

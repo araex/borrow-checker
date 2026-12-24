@@ -443,6 +443,7 @@ version = "0.1.0"
 dependencies = [
  "borrowchecker-core",
  "crux_core",
+ "serde_json",
  "slint",
  "slint-build",
 ]

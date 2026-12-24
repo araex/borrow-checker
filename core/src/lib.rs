@@ -37,7 +37,7 @@ pub struct ViewModel {
 /// Operation asking the shell to persist the model (e.g. to disk).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistOperation {
-    pub count: isize,
+    pub model: Model,
 }
 
 impl Operation for PersistOperation {
@@ -71,7 +71,12 @@ impl App for Counter {
             Event::Decrement => model.count -= 1,
         }
 
-        render::render().then(Command::notify_shell(PersistOperation { count: model.count }).into())
+        render::render().then(
+            Command::notify_shell(PersistOperation {
+                model: model.clone(),
+            })
+            .into(),
+        )
     }
 
     fn view(&self, model: &Self::Model) -> Self::ViewModel {
@@ -97,7 +102,7 @@ mod tests {
         for effect in effects {
             match effect {
                 Effect::Render(_) => saw_render = true,
-                Effect::Persist(request) => saw_persist = Some(request.operation.count),
+                Effect::Persist(request) => saw_persist = Some(request.operation.model.count),
             }
         }
         assert!(saw_render, "expected a Render effect");
