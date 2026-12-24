@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["core"]
+members = ["core", "slint"]
 
 [workspace.package]
 edition = "2024"
@@ -9,3 +9,13 @@ publish = false
 [workspace.dependencies]
 crux_core = "0.20"
 serde = { version = "1", features = ["derive"] }
+slint = { version = "1.19", default-features = false, features = [
+    "std",
+    "compat-1-18",
+    "backend-winit",
+    "backend-winit-x11",
+    "backend-winit-wayland",
+    "renderer-femtovg",
+    "backend-android-activity-06",
+] }
+slint-build = "1.19"

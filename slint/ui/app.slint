@@ -1,0 +1,42 @@
+import { Button } from "std-widgets.slint";
+
+export component AppWindow inherits Window {
+    in-out property <int> count: 0;
+
+    callback increment();
+    callback decrement();
+
+    title: "BorrowChecker POC";
+    width: 320px;
+    height: 180px;
+
+    VerticalLayout {
+        padding: 16px;
+        padding-top: 48px;
+        spacing: 12px;
+
+        Text {
+            text: "Count: " + root.count;
+            font-size: 24px;
+            horizontal-alignment: center;
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+
+            Button {
+                text: "-";
+                clicked => {
+                    root.decrement();
+                }
+            }
+
+            Button {
+                text: "+";
+                clicked => {
+                    root.increment();
+                }
+            }
+        }
+    }
+}

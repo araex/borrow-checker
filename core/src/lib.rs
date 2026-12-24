@@ -61,7 +61,11 @@ impl App for Counter {
     type ViewModel = ViewModel;
     type Effect = Effect;
 
-    fn update(&self, event: Self::Event, model: &mut Self::Model) -> Command<Self::Effect, Self::Event> {
+    fn update(
+        &self,
+        event: Self::Event,
+        model: &mut Self::Model,
+    ) -> Command<Self::Effect, Self::Event> {
         match event {
             Event::Increment => model.count += 1,
             Event::Decrement => model.count -= 1,
@@ -97,7 +101,11 @@ mod tests {
             }
         }
         assert!(saw_render, "expected a Render effect");
-        assert_eq!(saw_persist, Some(1), "expected a Persist effect with the new count");
+        assert_eq!(
+            saw_persist,
+            Some(1),
+            "expected a Persist effect with the new count"
+        );
     }
 
     #[test]
