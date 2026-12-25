@@ -34,8 +34,11 @@ use domain::{
     SettleDraft, Settlement,
 };
 
-/// Application state owned by the core: the domain records, the event history
-/// and the device-local session.
+/// Application state owned by the core.
+///
+/// Invariant: `expenses`/`settlements` hold only the *current* ledger's
+/// records — everything else is loaded from storage on demand. Entities and
+/// ledger metadata are group-level and always in memory.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Model {
     /// Storage version of the last committed state.
@@ -56,6 +59,20 @@ pub struct Model {
     pub last_event: BTreeMap<Uuid, Uuid>,
     #[serde(default)]
     pub session: Session,
+}
+
+impl Model {
+    /// Keep only the current ledger's expenses/settlements (used when loading
+    /// the full persisted state from storage).
+    pub fn restrict_to_current_ledger(&mut self) {
+        if let Some(lid) = self.session.current_ledger {
+            self.expenses.retain(|e| e.ledger_id == lid);
+            self.settlements.retain(|s| s.ledger_id == lid);
+        } else {
+            self.expenses.clear();
+            self.settlements.clear();
+        }
+    }
 }
 
 /// Device-local session state (navigation, selection, form drafts).
@@ -127,6 +144,11 @@ pub enum Event {
     // History (loaded from storage on demand)
     LoadHistory,
     HistoryLoaded(Vec<EventEnvelope>),
+    // Per-ledger records (loaded from storage on demand)
+    LedgerLoaded {
+        ledger_id: Uuid,
+        data: LedgerData,
+    },
     // Settlement
     OpenSettle,
     SetSettleFrom(Option<Uuid>),
@@ -147,6 +169,23 @@ pub struct PersistOperation {
 impl Operation for PersistOperation {
     /// The new storage version after a successful commit.
     type Output = u64;
+}
+
+/// The records of one ledger (expenses + settlements), loaded on demand.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LedgerData {
+    pub expenses: Vec<Expense>,
+    pub settlements: Vec<Settlement>,
+}
+
+/// Operation asking the shell to load one ledger's records from storage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadLedgerOperation {
+    pub ledger_id: Uuid,
+}
+
+impl Operation for ReadLedgerOperation {
+    type Output = LedgerData;
 }
 
 /// Operation asking the shell to read history entries from storage.
@@ -173,6 +212,7 @@ pub enum Effect {
     Render(RenderOperation),
     Persist(PersistOperation),
     ReadHistory(ReadHistoryOperation),
+    ReadLedger(ReadLedgerOperation),
     Notify(NotifyOperation),
 }
 
@@ -482,10 +522,33 @@ impl App for BorrowChecker {
                 if model.ledgers.iter().any(|l| l.id == id) {
                     model.session.current_ledger = Some(id);
                     model.session.screen = Screen::LedgerDetail;
-                    persist_only(model)
+                    // Records of the newly opened ledger are loaded from storage
+                    // on demand; the shell answers with LedgerLoaded.
+                    persist_only(model).then(
+                        Command::request_from_shell(ReadLedgerOperation { ledger_id: id })
+                            .then_send(move |data| Event::LedgerLoaded {
+                                ledger_id: id,
+                                data,
+                            }),
+                    )
                 } else {
                     notify("Unknown ledger".to_string())
                 }
+            }
+            Event::LedgerLoaded { ledger_id, data } => {
+                if model.session.current_ledger == Some(ledger_id) {
+                    model.expenses = data
+                        .expenses
+                        .into_iter()
+                        .filter(|e| e.ledger_id == ledger_id)
+                        .collect();
+                    model.settlements = data
+                        .settlements
+                        .into_iter()
+                        .filter(|s| s.ledger_id == ledger_id)
+                        .collect();
+                }
+                render::render()
             }
             Event::SetNewLedgerName(name) => {
                 model.session.new_ledger.name = name;
@@ -1137,6 +1200,63 @@ mod tests {
         // The expense's creation event is the head of its chain.
         let expense_id = core.view().current_ledger.as_ref().unwrap().expenses[0].id;
         assert!(model.last_event.contains_key(&expense_id));
+    }
+
+    #[test]
+    fn switching_ledger_requests_on_demand_load_and_swaps_records() {
+        let core = setup_two_entities();
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        core.process_event(Event::SelectEntity(ana));
+        add_expense(&core, "12");
+        let first_ledger = core.view().ledgers[0].id;
+
+        // Create a second ledger (becomes current, no expenses yet).
+        core.process_event(Event::SetNewLedgerName("Other".into()));
+        core.process_event(Event::ToggleNewLedgerParticipant {
+            id: ana,
+            checked: true,
+        });
+        core.process_event(Event::ToggleNewLedgerParticipant {
+            id: bo,
+            checked: true,
+        });
+        core.process_event(Event::CreateLedger);
+        let second_ledger = core.view().ledgers[1].id;
+        assert!(core.view().current_ledger.unwrap().expenses.is_empty());
+
+        // Switching back must request the first ledger's records on demand.
+        let effects = core.process_event(Event::SwitchLedger(first_ledger));
+        assert!(effects.iter().any(|e| matches!(e, Effect::ReadLedger(_))));
+        assert_eq!(core.view().screen, Screen::LedgerDetail);
+
+        // The shell answers with the stored records; the model swaps them in.
+        let expense = Expense {
+            id: Uuid::new_v4(),
+            ledger_id: first_ledger,
+            description: "stored".into(),
+            paid_by: ana,
+            amount: bigdecimal::BigDecimal::from(12),
+            currency: "EUR".into(),
+            datetime: chrono::Utc::now(),
+            splits: vec![crate::domain::Split {
+                entity_id: ana,
+                kind: crate::domain::SplitKind::Ratio(
+                    crate::domain::Ratio::equal_share(1).unwrap(),
+                ),
+            }],
+        };
+        let data = LedgerData {
+            expenses: vec![expense],
+            settlements: vec![],
+        };
+        core.process_event(Event::LedgerLoaded {
+            ledger_id: first_ledger,
+            data,
+        });
+        let vm = core.view();
+        assert_eq!(vm.current_ledger.as_ref().unwrap().expenses.len(), 1);
+        let _ = second_ledger;
     }
 
     #[test]

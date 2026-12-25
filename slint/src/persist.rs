@@ -7,8 +7,8 @@
 
 use std::path::PathBuf;
 
-use borrowchecker_core::Model;
 use borrowchecker_core::domain::{DomainEvent, EventEnvelope};
+use borrowchecker_core::{LedgerData, Model};
 use borrowchecker_storage::{
     Change, HistoryEntry, HistoryScope, JsonFile, Storage, StorageError, VersionedState,
 };
@@ -22,10 +22,35 @@ pub fn storage() -> JsonFile {
     JsonFile::new(base.join("borrowchecker").join("state.json"))
 }
 
-/// Load the persisted model, if a valid state file exists.
-pub fn load(storage: &JsonFile) -> Option<Model> {
+/// Load the full persisted model from disk.
+fn load_full(storage: &JsonFile) -> Option<Model> {
     let VersionedState { state, .. } = storage.load().ok()??;
     serde_json::from_value(state).ok()
+}
+
+/// Load the persisted model, keeping only the current ledger's records in
+/// memory — the rest stays on disk and is loaded on demand.
+pub fn load(storage: &JsonFile) -> Option<Model> {
+    let mut model = load_full(storage)?;
+    model.restrict_to_current_ledger();
+    Some(model)
+}
+
+/// Read one ledger's expenses/settlements from storage (on-demand load).
+pub fn read_ledger(storage: &JsonFile, ledger_id: uuid::Uuid) -> Option<LedgerData> {
+    let full = load_full(storage)?;
+    Some(LedgerData {
+        expenses: full
+            .expenses
+            .into_iter()
+            .filter(|e| e.ledger_id == ledger_id)
+            .collect(),
+        settlements: full
+            .settlements
+            .into_iter()
+            .filter(|s| s.ledger_id == ledger_id)
+            .collect(),
+    })
 }
 
 /// Commit state + new history entries through the storage backend.
@@ -118,6 +143,97 @@ mod tests {
         assert_eq!(loaded.entities.len(), 2);
         // The event log lives in storage, not in the model.
         assert_eq!(storage.read_history(HistoryScope::All).unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_merges_current_ledger_and_load_restricts_memory() {
+        use borrowchecker_core::domain::ExpenseDraft;
+        use borrowchecker_core::{BorrowChecker, Model};
+        use crux_core::Core;
+
+        let dir = std::env::temp_dir().join(format!("borrowchecker-merge-test-{}", Uuid::new_v4()));
+        let storage = JsonFile::new(dir.join("state.json"));
+
+        let core = Core::<BorrowChecker>::new();
+        // Process an event and commit every persist effect it produces, in order.
+        let run = |core: &Core<BorrowChecker>, storage: &JsonFile, event: Event| {
+            for effect in core.process_event(event) {
+                if let borrowchecker_core::Effect::Persist(op) = effect {
+                    let op = op.operation;
+                    commit(
+                        storage,
+                        op.change_id,
+                        op.expected_version,
+                        &op.model,
+                        &op.events,
+                    )
+                    .unwrap();
+                }
+            }
+        };
+
+        run(
+            &core,
+            &storage,
+            Event::AddEntity {
+                display_name: "Ana".into(),
+            },
+        );
+        let ana = core.view().entities[0].id;
+        run(&core, &storage, Event::SetNewLedgerName("A".into()));
+        run(
+            &core,
+            &storage,
+            Event::ToggleNewLedgerParticipant {
+                id: ana,
+                checked: true,
+            },
+        );
+        run(&core, &storage, Event::CreateLedger);
+        let ledger_a = core.view().ledgers[0].id;
+        run(&core, &storage, Event::OpenExpenseForm(None));
+        run(
+            &core,
+            &storage,
+            Event::UpdateDraft(ExpenseDraft {
+                description: "in A".into(),
+                amount_text: "10".into(),
+                paid_by: Some(ana),
+                split_among: vec![ana],
+                error: None,
+            }),
+        );
+        run(&core, &storage, Event::SubmitExpense);
+        // Second ledger becomes current (its records are what stays in memory).
+        run(&core, &storage, Event::SetNewLedgerName("B".into()));
+        run(
+            &core,
+            &storage,
+            Event::ToggleNewLedgerParticipant {
+                id: ana,
+                checked: true,
+            },
+        );
+        run(&core, &storage, Event::CreateLedger);
+        let ledger_b = core.view().ledgers[1].id;
+        run(&core, &storage, Event::SelectEntity(ana));
+
+        // The full document on disk holds ledger A's expense.
+        let vs = storage.load().unwrap().unwrap();
+        let full: Model = serde_json::from_value(vs.state).unwrap();
+        assert_eq!(full.expenses.len(), 1);
+        assert_eq!(full.expenses[0].ledger_id, ledger_a);
+
+        // In-memory load restricts to the current ledger (B): no expenses.
+        let restricted = load(&storage).unwrap();
+        assert!(restricted.expenses.is_empty());
+        assert_eq!(restricted.session.current_ledger, Some(ledger_b));
+
+        // read_ledger pulls ledger A's records on demand.
+        let data = read_ledger(&storage, ledger_a).unwrap();
+        assert_eq!(data.expenses.len(), 1);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

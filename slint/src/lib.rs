@@ -92,6 +92,22 @@ pub fn run() {
                         eprintln!("failed to persist state: {err}");
                     }
                 }
+                Effect::ReadLedger(request) => {
+                    let op = request.operation;
+                    match persist::read_ledger(storage, op.ledger_id) {
+                        Some(data) => dispatch(
+                            ui,
+                            core,
+                            storage,
+                            Event::LedgerLoaded {
+                                ledger_id: op.ledger_id,
+                                data,
+                            },
+                            last_form_context,
+                        ),
+                        None => eprintln!("failed to load ledger {}", op.ledger_id),
+                    }
+                }
                 Effect::ReadHistory(_) => match persist::read_history(storage) {
                     Ok(entries) => dispatch(
                         ui,

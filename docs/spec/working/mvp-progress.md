@@ -61,3 +61,16 @@ Status: **done** / **partial** / **out of MVP scope**. All milestones M1-M5 land
   the event log itself lives in the storage document and is loaded on demand
   via `Storage::read_history` (core `LoadHistory` → `ReadHistory` effect →
   `HistoryLoaded`), never held in the Model.
+
+## Lazy per-ledger loading (post-M5 refinement)
+
+- In-memory `Model` holds entities + ledger metadata + session + ONLY the
+  current ledger's expenses/settlements; `Model::restrict_to_current_ledger()`
+  applied on shell load.
+- `Event::SwitchLedger` emits `Effect::ReadLedger` → shell `persist::read_ledger`
+  → `Event::LedgerLoaded { ledger_id, data }` swaps the current ledger's records
+  in the Model.
+- `commit()` merges the partial in-memory model into the full disk document:
+  wholesale replace of entities/ledgers/last_event/session, per-current-ledger
+  merge of expenses/settlements. Disk layout unchanged (single JSON doc).
+- History still on demand only (`LoadHistory`/`ReadHistory`), never in Model.
