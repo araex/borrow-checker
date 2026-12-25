@@ -17,6 +17,8 @@ pub mod accounting;
 pub mod domain;
 mod validation;
 
+use std::collections::BTreeMap;
+
 use chrono::Utc;
 use crux_core::{
     App, Command,
@@ -47,8 +49,11 @@ pub struct Model {
     pub expenses: Vec<Expense>,
     #[serde(default)]
     pub settlements: Vec<Settlement>,
+    /// Index for envelope `previous` links: record ID → last event ID ("the
+    /// version the author saw"). The event log itself lives in storage and is
+    /// loaded on demand; this index is all the core needs to link correctly.
     #[serde(default)]
-    pub history: Vec<EventEnvelope>,
+    pub last_event: BTreeMap<Uuid, Uuid>,
     #[serde(default)]
     pub session: Session,
 }
@@ -56,6 +61,10 @@ pub struct Model {
 /// Device-local session state (navigation, selection, form drafts).
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Session {
+    /// History entries loaded on demand via `Event::LoadHistory`. Transient:
+    /// never persisted — the event log lives in storage.
+    #[serde(skip)]
+    pub history: Vec<EventEnvelope>,
     pub screen: Screen,
     pub selected_entity: Option<Uuid>,
     pub current_ledger: Option<Uuid>,
@@ -115,6 +124,9 @@ pub enum Event {
     },
     SubmitExpense,
     DeleteExpense(Uuid),
+    // History (loaded from storage on demand)
+    LoadHistory,
+    HistoryLoaded(Vec<EventEnvelope>),
     // Settlement
     OpenSettle,
     SetSettleFrom(Option<Uuid>),
@@ -137,6 +149,14 @@ impl Operation for PersistOperation {
     type Output = u64;
 }
 
+/// Operation asking the shell to read history entries from storage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadHistoryOperation;
+
+impl Operation for ReadHistoryOperation {
+    type Output = Vec<EventEnvelope>;
+}
+
 /// Operation asking the shell to surface a message to the user.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NotifyOperation {
@@ -152,6 +172,7 @@ impl Operation for NotifyOperation {
 pub enum Effect {
     Render(RenderOperation),
     Persist(PersistOperation),
+    ReadHistory(ReadHistoryOperation),
     Notify(NotifyOperation),
 }
 
@@ -234,6 +255,14 @@ pub struct NewLedgerVm {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryEntryVm {
+    pub id: Uuid,
+    pub event_type: String,
+    pub at: String,
+    pub by: Uuid,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SettleVm {
     pub from: Option<Uuid>,
     pub to: Option<Uuid>,
@@ -254,6 +283,7 @@ pub struct ViewModel {
     pub draft: ExpenseDraftVm,
     pub new_ledger: NewLedgerVm,
     pub settle: SettleVm,
+    pub history: Vec<HistoryEntryVm>,
 }
 
 // ---------------------------------------------------------------------------
@@ -270,16 +300,11 @@ fn domain_change(
     payload: DomainEvent,
     mutate: impl FnOnce(&mut Model),
 ) -> Command<Effect, Event> {
-    let previous: Vec<Uuid> = payload
-        .record_id()
-        .and_then(|rid| {
-            model
-                .history
-                .iter()
-                .rev()
-                .find(|e| e.payload.record_id() == Some(rid))
-                .map(|e| e.id)
-        })
+    // `previous` = the last known version (event ID) of the record being
+    // changed; empty on creation. The full chain lives in storage.
+    let record_id = payload.record_id();
+    let previous: Vec<Uuid> = record_id
+        .and_then(|rid| model.last_event.get(&rid).copied())
         .into_iter()
         .collect();
     let by = model
@@ -297,10 +322,12 @@ fn domain_change(
         corrects: None,
     };
     mutate(model);
+    if let Some(rid) = record_id {
+        model.last_event.insert(rid, envelope.id);
+    }
     let change_id = Uuid::new_v4();
     let expected_version = model.version;
     model.version += 1;
-    model.history.push(envelope.clone());
     render::render().then(
         Command::notify_shell(PersistOperation {
             change_id,
@@ -353,6 +380,13 @@ impl App for BorrowChecker {
         model: &mut Self::Model,
     ) -> Command<Self::Effect, Self::Event> {
         match event {
+            Event::LoadHistory => {
+                Command::request_from_shell(ReadHistoryOperation).then_send(Event::HistoryLoaded)
+            }
+            Event::HistoryLoaded(entries) => {
+                model.session.history = entries;
+                render::render()
+            }
             Event::Navigate(screen) => {
                 model.session.screen = screen;
                 render::render()
@@ -930,6 +964,17 @@ impl App for BorrowChecker {
             draft,
             new_ledger,
             settle,
+            history: model
+                .session
+                .history
+                .iter()
+                .map(|e| HistoryEntryVm {
+                    id: e.id,
+                    event_type: e.event_type.clone(),
+                    at: e.at.to_rfc3339(),
+                    by: e.by,
+                })
+                .collect(),
         }
     }
 }
@@ -1084,24 +1129,37 @@ mod tests {
         assert!(balances.contains(&("Ana", "6.00")));
         assert!(balances.contains(&("Bo", "-6.00")));
 
-        // History holds the domain envelopes (2 entity.added + ledger.created
-        // + expense.created), each persisted with a change ID.
+        // The event log is persisted via the storage backend; the core keeps
+        // the last_event index (one entry per record: 2 entities + ledger + expense).
         let persists = persist_effects(&core, Event::SelectEntity(ana));
         let model = &persists.last().unwrap().model;
-        let types: Vec<&str> = model
-            .history
-            .iter()
-            .map(|e| e.event_type.as_str())
-            .collect();
-        assert_eq!(
-            types,
-            vec![
-                "entity.added",
-                "entity.added",
-                "ledger.created",
-                "expense.created"
-            ]
-        );
+        assert_eq!(model.last_event.len(), 4);
+        // The expense's creation event is the head of its chain.
+        let expense_id = core.view().current_ledger.as_ref().unwrap().expenses[0].id;
+        assert!(model.last_event.contains_key(&expense_id));
+    }
+
+    #[test]
+    fn load_history_requests_storage_and_exposes_entries_in_view() {
+        let core = setup_two_entities();
+        let effects = core.process_event(Event::LoadHistory);
+        assert!(effects.iter().any(|e| matches!(e, Effect::ReadHistory(_))));
+        // The shell would answer with storage contents; simulate that:
+        let entry = EventEnvelope {
+            id: Uuid::new_v4(),
+            event_type: "expense.created".to_string(),
+            payload: DomainEvent::ExpenseDeleted {
+                expense_id: Uuid::new_v4(),
+            },
+            at: chrono::Utc::now(),
+            by: Uuid::new_v4(),
+            previous: vec![],
+            corrects: None,
+        };
+        core.process_event(Event::HistoryLoaded(vec![entry]));
+        let vm = core.view();
+        assert_eq!(vm.history.len(), 1);
+        assert_eq!(vm.history[0].event_type, "expense.created");
     }
 
     #[test]
@@ -1176,8 +1234,9 @@ mod tests {
         let ledger = core.view().current_ledger.unwrap();
         assert!(ledger.expenses.is_empty());
         assert!(ledger.balances.iter().all(|b| b.payable_text == "0.00"));
-        // 2 entity.added + ledger.created + expense.created + expense.deleted
-        assert_eq!(persists[0].model.history.len(), 5);
+        // The log lives in storage; the core keeps one index entry per record
+        // (2 entities + ledger + expense).
+        assert_eq!(persists[0].model.last_event.len(), 4);
     }
 
     #[test]
@@ -1284,7 +1343,10 @@ mod tests {
         assert_eq!(back.version, model.version);
         assert_eq!(back.entities.len(), 2);
         assert_eq!(back.expenses.len(), 1);
-        assert_eq!(back.history.len(), model.history.len());
+        assert_eq!(back.last_event.len(), model.last_event.len());
+        // The persisted model carries no event log.
+        assert!(json.contains("last_event"));
+        assert!(!json.contains("\"history\":"));
     }
 }
 

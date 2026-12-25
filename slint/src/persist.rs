@@ -8,9 +8,9 @@
 use std::path::PathBuf;
 
 use borrowchecker_core::Model;
-use borrowchecker_core::domain::EventEnvelope;
+use borrowchecker_core::domain::{DomainEvent, EventEnvelope};
 use borrowchecker_storage::{
-    Change, HistoryEntry, JsonFile, Storage, StorageError, VersionedState,
+    Change, HistoryEntry, HistoryScope, JsonFile, Storage, StorageError, VersionedState,
 };
 use uuid::Uuid;
 
@@ -59,6 +59,29 @@ pub fn commit(
     storage.commit(&change)
 }
 
+/// Read the event history from storage, mapped into core envelopes.
+/// Loaded on demand — the core does not keep the log in memory.
+pub fn read_history(storage: &JsonFile) -> Result<Vec<EventEnvelope>, StorageError> {
+    let entries = storage.read_history(HistoryScope::All)?;
+    entries
+        .into_iter()
+        .map(|e| {
+            Ok(EventEnvelope {
+                id: e.id,
+                event_type: e.event_type,
+                payload: serde_json::from_value::<DomainEvent>(e.payload)
+                    .map_err(|err| StorageError::Corrupt(err.to_string()))?,
+                at: chrono::DateTime::parse_from_rfc3339(&e.at)
+                    .map_err(|err| StorageError::Corrupt(err.to_string()))?
+                    .with_timezone(&chrono::Utc),
+                by: e.by,
+                previous: e.previous,
+                corrects: None,
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -93,7 +116,8 @@ mod tests {
 
         let loaded = load(&storage).expect("state should load");
         assert_eq!(loaded.entities.len(), 2);
-        assert_eq!(loaded.history.len(), 2);
+        // The event log lives in storage, not in the model.
+        assert_eq!(storage.read_history(HistoryScope::All).unwrap().len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

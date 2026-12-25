@@ -92,6 +92,16 @@ pub fn run() {
                         eprintln!("failed to persist state: {err}");
                     }
                 }
+                Effect::ReadHistory(_) => match persist::read_history(storage) {
+                    Ok(entries) => dispatch(
+                        ui,
+                        core,
+                        storage,
+                        Event::HistoryLoaded(entries),
+                        last_form_context,
+                    ),
+                    Err(err) => eprintln!("failed to read history: {err}"),
+                },
                 Effect::Notify(request) => {
                     ui.set_toast(ss(request.operation.message));
                 }

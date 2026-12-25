@@ -465,6 +465,7 @@ dependencies = [
  "borrowchecker-core",
  "borrowchecker-storage",
  "cc",
+ "chrono",
  "crux_core",
  "serde_json",
  "slint",

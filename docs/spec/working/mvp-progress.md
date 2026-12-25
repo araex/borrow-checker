@@ -56,6 +56,8 @@ Status: **done** / **partial** / **out of MVP scope**. All milestones M1-M5 land
 
 ## Open decisions (docs/spec/index.md)
 
-- OD-1 (event sourcing vs direct state): MVP stores **both** — direct state
-  plus the event-envelope history in one document, so either replay style can
-  be derived later.
+- OD-1 (event sourcing vs direct state): the core keeps direct state plus a
+  tiny `last_event` index (record → last event ID, for envelope `previous`);
+  the event log itself lives in the storage document and is loaded on demand
+  via `Storage::read_history` (core `LoadHistory` → `ReadHistory` effect →
+  `HistoryLoaded`), never held in the Model.
