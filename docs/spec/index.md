@@ -9,6 +9,7 @@ describe the planned app. Start with the [user flows](user-flows.md) for a tour.
 | What does the app store? | [Domain model](domain-model.md) |
 | How do changes work? | [Events and effects](events.md) |
 | What rules apply across screens? | [Features](features.md) |
+| What does the app look like? | [UI](ui.md) |
 | How are balances calculated? | [Accounting](accounting.md) |
 | Who changed what? | [History and conflicts](history.md) |
 | How do the parts fit together? | [Architecture](../architecture.md) |

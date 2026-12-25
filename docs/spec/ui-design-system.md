@@ -1,0 +1,79 @@
+# UI design system
+
+Dark-only v1 values from the PoC (`poc/ui-spec-v2` @ `11bab81`). Components
+use token names, never raw colors. Cards have a border because card and
+background are close in brightness.
+
+## Colors
+
+| Token | Value | Use |
+|---|---|---|
+| `surface` | `#101214` | background |
+| `card` | `#1B1E22` | cards, rows, text fields |
+| `sheet` | `#23272D` | bottom sheets |
+| `scrim` | black at 60% | behind bottom sheets |
+| `ink` | `#E8EAED` | main text |
+| `muted` | `#9AA0A6` | meta text, placeholders |
+| `outline` | `#2E3238` | borders, dividers, split-bar track |
+| `positive` | `#5BC5A7` | owed to you, lent, + button, filled buttons, focus ring |
+| `on-positive` | `#0B2B22` | text on `positive` |
+| `negative` | `#FF6B57` | you owe, delete |
+| `error` / `error-bg` / `error-ink` | `#FF8A80` / `#3A1D1D` / `#FFB4AB` | error banner |
+| `warning-bg` / `warning-ink` | `#3A1D1D` / `#FFB4AB` | dispute banner and cards |
+| `disabled` | `ink` at 38% | disabled controls |
+| `focus` | `positive` | focus ring |
+
+`negative`, `error` and `warning` are different roles even when values match —
+don't merge them. Focus (the ring) and selected (filled chip) are different
+states.
+
+## Avatars
+
+Palette: `#F2A65A, #6CB4EE, #B48BE0, #7BD88F, #F28B82, #FFD166, #80CBC4,
+#F48FB1`. Color = palette[FNV-1a(name) mod 8] over the name's UTF-8 bytes —
+same in every frontend. The avatar circle and the person's split-bar segment
+use that color. The avatar shows the name's first letter.
+
+## Text
+
+One font family (Roboto on Android, system font elsewhere).
+
+| Role | Size | Weight |
+|---|---|---|
+| Amount (editor, balance header) | 30 | 600 |
+| Title | 16 | 600 |
+| Body | 14 | 400 |
+| Caption / meta | 12 | 400 |
+
+On Android use sp so text follows the system font size.
+
+## Spacing, corners, touch targets
+
+- Spacing on a 4-unit grid. Related items close, groups far apart; more space
+  above a heading than below it.
+- Corner radius: cards and fields 16, split bar 8, buttons fully rounded.
+- Touch targets ≥ 48 dp, at least 8 dp apart.
+
+## Components
+
+AppBar · BalanceHeader · SegmentedControl · ExpenseRow · BalanceRow ·
+ActivityRow · Avatar · Fab · TextField · BottomSheet · SplitBar ·
+DisputeBanner · ErrorBanner · EmptyState · PendingBadge · ChoiceRow ·
+StatusLine
+
+Button styles: filled (positive), negative (delete), chip. Chip selected =
+filled, unselected = outlined. Review rows use radios. Status line shows ✓ in
+`positive` or ✗ in `negative`.
+
+### Text fields
+
+Always show a small label inside the field outline (it turns focus-colored).
+Optional leading icon or prefix. One line. Amount fields use the decimal
+keyboard. Placeholders are examples, never labels.
+
+### Bottom sheets
+
+One sheet at a time. Tap the scrim, press Back, or navigate away to close.
+Content scrolls and respects safe areas including the keyboard. Closing
+returns focus to the control that opened the sheet. Sheets: "Choose payer"
+and "Choose split mode" (options: Equally, Custom).
