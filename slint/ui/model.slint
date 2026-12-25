@@ -1,0 +1,51 @@
+// View-model structs mirrored from borrowchecker-core's ViewModel.
+// UUIDs travel as strings; the shell parses them back.
+
+export struct EntityEntry {
+    id: string,
+    display_name: string,
+    removed: bool,
+    is_selected: bool,
+}
+
+export struct LedgerEntry {
+    id: string,
+    display_name: string,
+    is_current: bool,
+}
+
+export struct ShareEntry {
+    entity_name: string,
+    amount_text: string,
+}
+
+export struct ExpenseEntry {
+    id: string,
+    description: string,
+    amount_text: string,
+    currency: string,
+    paid_by_name: string,
+    datetime_text: string,
+    shares: [ShareEntry],
+}
+
+export struct BalanceEntry {
+    entity_name: string,
+    currency: string,
+    exact_text: string,
+    payable_text: string,
+    is_negative: bool,
+}
+
+export struct LedgerDetailData {
+    id: string,
+    display_name: string,
+    expenses: [ExpenseEntry],
+    balances: [BalanceEntry],
+}
+
+export struct ParticipantEntry {
+    id: string,
+    display_name: string,
+    checked: bool,
+}

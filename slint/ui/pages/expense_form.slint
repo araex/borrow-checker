@@ -1,0 +1,117 @@
+import { Button, LineEdit, ComboBox, CheckBox, ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { ParticipantEntry } from "../model.slint";
+
+export component ExpenseFormPage inherits Rectangle {
+    in property <bool> editing: false;
+    in property <string> description: "";
+    in property <string> amount: "";
+    in property <[string]> payer_names: [];
+    in property <int> payer_index: -1;
+    in property <[ParticipantEntry]> participants: [];
+    in property <string> error: "";
+
+    callback set_description(string);
+    callback set_amount(string);
+    callback set_payer_index(int);
+    callback toggle_participant(string, bool);
+    callback submit();
+    callback delete();
+    callback cancel();
+
+    background: Theme.bg;
+
+    ScrollView {
+        VerticalLayout {
+            padding: Theme.pad;
+            spacing: Theme.gap;
+
+            HorizontalLayout {
+                spacing: 8px;
+                Button {
+                    text: "‹ Back";
+                    clicked => {
+                        root.cancel();
+                    }
+                }
+                Text {
+                    text: editing ? "Edit expense" : "New expense";
+                    color: Theme.text;
+                    font-size: 22px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+            }
+
+            if error != "": Text {
+                text: error;
+                color: Theme.danger;
+                font-size: 13px;
+                wrap: word-wrap;
+            }
+
+            Text { text: "Description"; color: Theme.text_dim; font-size: 13px; }
+            desc_edit := LineEdit {
+                placeholder-text: "e.g. 🍕 Pizza";
+                text: root.description;
+                edited => {
+                    root.set_description(self.text);
+                }
+            }
+
+            Text { text: "Amount (EUR)"; color: Theme.text_dim; font-size: 13px; }
+            amount_edit := LineEdit {
+                placeholder-text: "0.00";
+                input-type: decimal;
+                text: root.amount;
+                edited => {
+                    root.set_amount(self.text);
+                }
+            }
+
+            Text { text: "Paid by"; color: Theme.text_dim; font-size: 13px; }
+            ComboBox {
+                model: root.payer_names;
+                current-index: root.payer_index;
+                selected => {
+                    root.set_payer_index(self.current-index);
+                }
+            }
+
+            Text { text: "Split equally among"; color: Theme.text_dim; font-size: 13px; }
+            for p in participants: CheckBox {
+                text: p.display_name;
+                checked: p.checked;
+                toggled => {
+                    root.toggle_participant(p.id, self.checked);
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                Button {
+                    text: editing ? "Save" : "Add expense";
+                    horizontal-stretch: 1;
+                    clicked => {
+                        root.set_description(desc_edit.text);
+                        root.set_amount(amount_edit.text);
+                        root.submit();
+                    }
+                }
+                if editing: Button {
+                    text: "Delete";
+                    clicked => {
+                        root.delete();
+                    }
+                }
+                Button {
+                    text: "Cancel";
+                    clicked => {
+                        root.cancel();
+                    }
+                }
+            }
+        }
+    }
+}

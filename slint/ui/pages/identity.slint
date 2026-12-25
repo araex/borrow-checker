@@ -1,0 +1,93 @@
+import { Button, LineEdit, ListView, ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { EntityEntry } from "../model.slint";
+
+export component IdentityPage inherits Rectangle {
+    in property <[EntityEntry]> entities: [];
+    callback select_entity(string);
+    callback add_entity(string);
+
+    background: Theme.bg;
+
+    VerticalLayout {
+        padding: Theme.pad;
+        spacing: Theme.gap;
+
+        Text {
+            text: "Who are you?";
+            color: Theme.text;
+            font-size: 24px;
+            font-weight: 700;
+        }
+        Text {
+            text: "Pick your name to continue, or add a new member to the group.";
+            color: Theme.text_dim;
+            font-size: 13px;
+            wrap: word-wrap;
+        }
+
+        if entities.length == 0: Text {
+            text: "No members yet — create the first one below.";
+            color: Theme.text_dim;
+            font-size: 13px;
+        }
+
+        ScrollView {
+            vertical-stretch: 1;
+            ListView {
+                for e in entities: Rectangle {
+                    height: 48px;
+                    border-radius: Theme.radius;
+                    background: ta.has-hover && !e.removed ? Theme.surface2 : Theme.surface;
+                    ta := TouchArea {
+                        clicked => {
+                            if !e.removed {
+                                root.select_entity(e.id);
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        padding: 12px;
+                        spacing: 8px;
+                        Text {
+                            text: e.display_name + (e.removed ? " (removed)" : "");
+                            color: e.removed ? Theme.text_dim : (e.is_selected ? Theme.accent : Theme.text);
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                            font-size: 16px;
+                        }
+                        if e.is_selected: Text {
+                            text: "✓";
+                            color: Theme.accent;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+
+        Rectangle { height: 1px; background: Theme.surface2; }
+
+        Text {
+            text: "New member";
+            color: Theme.text_dim;
+            font-size: 13px;
+        }
+        HorizontalLayout {
+            spacing: 8px;
+            name_edit := LineEdit {
+                horizontal-stretch: 1;
+                placeholder-text: "Display name";
+            }
+            Button {
+                text: "Add";
+                clicked => {
+                    if name_edit.text != "" {
+                        root.add_entity(name_edit.text);
+                        name_edit.text = "";
+                    }
+                }
+            }
+        }
+    }
+}

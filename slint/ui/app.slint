@@ -1,42 +1,244 @@
 import { Button } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { EntityEntry, LedgerEntry, LedgerDetailData, ParticipantEntry } from "model.slint";
+import { IdentityPage } from "pages/identity.slint";
+import { LedgersPage } from "pages/ledgers.slint";
+import { LedgerDetailPage } from "pages/ledger_detail.slint";
+import { ExpenseFormPage } from "pages/expense_form.slint";
+import { SettlePage } from "pages/settle.slint";
+import { SettingsPage } from "pages/settings.slint";
+
+// Screen ids (mirror of borrowchecker_core::domain::Screen).
+// 0 = Identity, 1 = Ledgers, 2 = LedgerDetail, 3 = ExpenseForm, 4 = Settle, 5 = Settings
 
 export component AppWindow inherits Window {
-    in-out property <int> count: 0;
+    title: "BorrowChecker";
+    width: 430px;
+    height: 740px;
+    background: Theme.bg;
 
-    callback increment();
-    callback decrement();
+    in-out property <int> screen: 0;
+    in-out property <string> toast: "";
 
-    title: "BorrowChecker POC";
-    width: 320px;
-    height: 180px;
+    in-out property <[EntityEntry]> entities: [];
+    in-out property <string> selected_entity: "";
+    in-out property <string> selected_entity_name: "";
+    in-out property <[LedgerEntry]> ledgers: [];
+    in-out property <LedgerDetailData> ledger: { id: "", display_name: "", expenses: [], balances: [] };
+
+    in-out property <bool> draft_editing: false;
+    in-out property <string> draft_description: "";
+    in-out property <string> draft_amount: "";
+    in-out property <[string]> draft_payer_names: [];
+    in-out property <int> draft_payer_index: -1;
+    in-out property <[ParticipantEntry]> draft_participants: [];
+    in-out property <string> draft_error: "";
+
+    in-out property <string> new_ledger_name: "";
+    in-out property <[ParticipantEntry]> new_ledger_participants: [];
+
+    in-out property <[string]> settle_option_names: [];
+    in-out property <int> settle_from_index: -1;
+    in-out property <int> settle_to_index: -1;
+    in-out property <string> settle_amount: "";
+    in-out property <string> settle_error: "";
+
+    in-out property <[EntityEntry]> ledger_participants: [];
+    in-out property <[string]> addable_names: [];
+
+    callback navigate(int);
+    callback select_entity(string);
+    callback add_entity(string);
+    callback open_ledger(string);
+    callback set_new_ledger_name(string);
+    callback toggle_new_ledger_participant(string, bool);
+    callback create_ledger();
+    callback open_expense_form();
+    callback edit_expense(string);
+    callback open_settle();
+    callback set_draft_description(string);
+    callback set_draft_amount(string);
+    callback set_draft_payer_index(int);
+    callback toggle_draft_participant(string, bool);
+    callback submit_expense();
+    callback delete_expense();
+    callback cancel_form();
+    callback set_settle_from_index(int);
+    callback set_settle_to_index(int);
+    callback set_settle_amount(string);
+    callback record_settlement();
+    callback cancel_settle();
+    callback rename_entity(string, string);
+    callback remove_entity(string);
+    callback rename_ledger(string, string);
+    callback add_participant_index(int);
+    callback remove_participant(string);
+    callback reset_user();
+    callback dismiss_toast();
 
     VerticalLayout {
-        padding: 16px;
-        padding-top: 48px;
-        spacing: 12px;
+        padding: 0px;
+        spacing: 0px;
 
-        Text {
-            text: "Count: " + root.count;
-            font-size: 24px;
-            horizontal-alignment: center;
-        }
-
-        HorizontalLayout {
-            alignment: center;
-            spacing: 8px;
-
-            Button {
-                text: "-";
-                clicked => {
-                    root.decrement();
+        if root.toast != "": Rectangle {
+            background: Theme.surface2;
+            height: 40px;
+            HorizontalLayout {
+                padding: 8px;
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 8px;
+                Text {
+                    text: root.toast;
+                    color: Theme.text;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                Button {
+                    text: "✕";
+                    clicked => {
+                        root.dismiss_toast();
+                    }
                 }
             }
+        }
 
-            Button {
-                text: "+";
-                clicked => {
-                    root.increment();
-                }
+        if root.screen == 0: IdentityPage {
+            vertical-stretch: 1;
+            entities: root.entities;
+            select_entity(id) => {
+                root.select_entity(id);
+            }
+            add_entity(name) => {
+                root.add_entity(name);
+            }
+        }
+        if root.screen == 1: LedgersPage {
+            vertical-stretch: 1;
+            ledgers: root.ledgers;
+            new_ledger_name: root.new_ledger_name;
+            new_ledger_participants: root.new_ledger_participants;
+            open_ledger(id) => {
+                root.open_ledger(id);
+            }
+            set_new_ledger_name(name) => {
+                root.set_new_ledger_name(name);
+            }
+            toggle_new_ledger_participant(id, checked) => {
+                root.toggle_new_ledger_participant(id, checked);
+            }
+            create_ledger() => {
+                root.create_ledger();
+            }
+            go_settings() => {
+                root.navigate(5);
+            }
+        }
+        if root.screen == 2: LedgerDetailPage {
+            vertical-stretch: 1;
+            ledger: root.ledger;
+            go_ledgers() => {
+                root.navigate(1);
+            }
+            go_settings() => {
+                root.navigate(5);
+            }
+            open_expense_form() => {
+                root.open_expense_form();
+            }
+            edit_expense(id) => {
+                root.edit_expense(id);
+            }
+            open_settle() => {
+                root.open_settle();
+            }
+        }
+        if root.screen == 3: ExpenseFormPage {
+            vertical-stretch: 1;
+            editing: root.draft_editing;
+            description: root.draft_description;
+            amount: root.draft_amount;
+            payer_names: root.draft_payer_names;
+            payer_index: root.draft_payer_index;
+            participants: root.draft_participants;
+            error: root.draft_error;
+            set_description(text) => {
+                root.set_draft_description(text);
+            }
+            set_amount(text) => {
+                root.set_draft_amount(text);
+            }
+            set_payer_index(idx) => {
+                root.set_draft_payer_index(idx);
+            }
+            toggle_participant(id, checked) => {
+                root.toggle_draft_participant(id, checked);
+            }
+            submit() => {
+                root.submit_expense();
+            }
+            delete() => {
+                root.delete_expense();
+            }
+            cancel() => {
+                root.cancel_form();
+            }
+        }
+        if root.screen == 4: SettlePage {
+            vertical-stretch: 1;
+            option_names: root.settle_option_names;
+            from_index: root.settle_from_index;
+            to_index: root.settle_to_index;
+            amount: root.settle_amount;
+            error: root.settle_error;
+            set_from_index(idx) => {
+                root.set_settle_from_index(idx);
+            }
+            set_to_index(idx) => {
+                root.set_settle_to_index(idx);
+            }
+            set_amount(text) => {
+                root.set_settle_amount(text);
+            }
+            confirm() => {
+                root.record_settlement();
+            }
+            cancel() => {
+                root.cancel_settle();
+            }
+        }
+        if root.screen == 5: SettingsPage {
+            vertical-stretch: 1;
+            entities: root.entities;
+            selected_entity: root.selected_entity;
+            selected_entity_name: root.selected_entity_name;
+            current_ledger_id: root.ledger.id;
+            current_ledger_name: root.ledger.display_name;
+            ledger_participants: root.ledger_participants;
+            addable_names: root.addable_names;
+            go_back() => {
+                root.navigate(2);
+            }
+            add_entity(name) => {
+                root.add_entity(name);
+            }
+            rename_entity(id, name) => {
+                root.rename_entity(id, name);
+            }
+            remove_entity(id) => {
+                root.remove_entity(id);
+            }
+            rename_ledger(id, name) => {
+                root.rename_ledger(id, name);
+            }
+            add_participant_index(idx) => {
+                root.add_participant_index(idx);
+            }
+            remove_participant(entity_id) => {
+                root.remove_participant(entity_id);
+            }
+            reset_user() => {
+                root.reset_user();
             }
         }
     }

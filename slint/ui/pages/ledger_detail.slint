@@ -1,0 +1,136 @@
+import { Button, ListView, ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { LedgerDetailData } from "../model.slint";
+
+export component LedgerDetailPage inherits Rectangle {
+    in property <LedgerDetailData> ledger: { id: "", display_name: "", expenses: [], balances: [] };
+
+    callback go_ledgers();
+    callback go_settings();
+    callback open_expense_form();
+    callback edit_expense(string);
+    callback open_settle();
+
+    background: Theme.bg;
+
+    VerticalLayout {
+        padding: Theme.pad;
+        spacing: Theme.gap;
+
+        HorizontalLayout {
+            spacing: 8px;
+            Button {
+                text: "‹ Ledgers";
+                clicked => {
+                    root.go_ledgers();
+                }
+            }
+            Text {
+                text: ledger.display_name;
+                color: Theme.text;
+                font-size: 22px;
+                font-weight: 700;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+            Button {
+                text: "Settle";
+                clicked => {
+                    root.open_settle();
+                }
+            }
+            Button {
+                text: "⚙";
+                clicked => {
+                    root.go_settings();
+                }
+            }
+        }
+
+        Text {
+            text: "Balances";
+            color: Theme.text_dim;
+            font-size: 13px;
+            font-weight: 700;
+        }
+        if ledger.balances.length == 0: Text {
+            text: "No balances yet.";
+            color: Theme.text_dim;
+            font-size: 13px;
+        }
+        ListView {
+            for b in ledger.balances: Rectangle {
+                height: 36px;
+                HorizontalLayout {
+                    padding: 4px; padding-left: 12px; padding-right: 12px;
+                    spacing: 8px;
+                    Text {
+                        text: b.entity_name;
+                        color: Theme.text;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    Text {
+                        text: b.payable_text + " " + b.currency;
+                        color: b.is_negative ? Theme.danger : Theme.positive;
+                        vertical-alignment: center;
+                        font-weight: 600;
+                    }
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: "Expenses";
+                color: Theme.text_dim;
+                font-size: 13px;
+                font-weight: 700;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+            Button {
+                text: "+ Expense";
+                clicked => {
+                    root.open_expense_form();
+                }
+            }
+        }
+        if ledger.expenses.length == 0: Text {
+            text: "No expenses yet — tap + Expense.";
+            color: Theme.text_dim;
+            font-size: 13px;
+        }
+
+        ScrollView {
+            vertical-stretch: 1;
+            ListView {
+                for e in ledger.expenses: Rectangle {
+                    height: 52px;
+                    border-radius: Theme.radius;
+                    background: ta.has-hover ? Theme.surface2 : Theme.surface;
+                    ta := TouchArea {
+                        clicked => {
+                            root.edit_expense(e.id);
+                        }
+                    }
+                    VerticalLayout {
+                        padding: 8px; padding-left: 12px; padding-right: 12px;
+                        spacing: 2px;
+                        Text {
+                            text: (e.description == "" ? "(no description)" : e.description) + "  —  " + e.amount_text + " " + e.currency + " paid by " + e.paid_by_name;
+                            color: Theme.text;
+                            font-size: 14px;
+                        }
+                        Text {
+                            text: e.datetime_text;
+                            color: Theme.text_dim;
+                            font-size: 11px;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

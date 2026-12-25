@@ -12,9 +12,11 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 borrowchecker-core = { path = "../core" }
+borrowchecker-storage = { path = "../storage" }
 crux_core.workspace = true
 serde_json.workspace = true
 slint.workspace = true
+uuid.workspace = true
 
 [build-dependencies]
 slint-build.workspace = true

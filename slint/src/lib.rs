@@ -1,8 +1,9 @@
-//! Slint shell for BorrowChecker (P1 POC).
+//! Slint shell for BorrowChecker (MVP).
 //!
 //! The shell owns the Crux [`Core`] in-process (no FFI): UI callbacks send
-//! [`Event`]s, the returned [`Effect`]s are executed here, and the resulting
-//! [`ViewModel`] is pushed into the Slint UI.
+//! [`Event`]s, the returned [`Effect`]s are executed here (persist goes through
+//! the [`borrowchecker_storage`] backend, notify becomes a toast), and the
+//! resulting [`ViewModel`] is pushed into the Slint UI.
 //!
 //! Desktop (Linux/macOS/Windows) enters through [`run`] from the `main` binary;
 //! Android enters through `android_main` below (NativeActivity loads this crate
@@ -15,67 +16,822 @@ mod persist;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use borrowchecker_core::{Counter, Effect, Event, ViewModel};
+use borrowchecker_core::domain::Screen;
+use borrowchecker_core::{BorrowChecker, Effect, Event, ViewModel};
+use borrowchecker_storage::JsonFile;
 use crux_core::Core;
+use uuid::Uuid;
 
-type SharedCore = Rc<RefCell<Core<Counter>>>;
+type SharedCore = Rc<RefCell<Core<BorrowChecker>>>;
+
+fn screen_int(screen: Screen) -> i32 {
+    match screen {
+        Screen::Identity => 0,
+        Screen::Ledgers => 1,
+        Screen::LedgerDetail => 2,
+        Screen::ExpenseForm => 3,
+        Screen::Settle => 4,
+        Screen::Settings => 5,
+    }
+}
+
+fn parse_id(text: &str) -> Option<Uuid> {
+    Uuid::parse_str(text).ok()
+}
+
+/// String → slint SharedString.
+fn ss(s: impl Into<String>) -> slint::SharedString {
+    slint::SharedString::from(s.into())
+}
+
+/// Vec → slint ModelRc (for array properties).
+trait IntoModelRc<T> {
+    fn into_mrc(self) -> slint::ModelRc<T>;
+}
+impl<T: 'static + Clone> IntoModelRc<T> for Vec<T> {
+    fn into_mrc(self) -> slint::ModelRc<T> {
+        slint::ModelRc::new(slint::VecModel::from(self))
+    }
+}
+fn mrc<T: 'static + Clone>(v: Vec<T>) -> slint::ModelRc<T> {
+    v.into_mrc()
+}
 
 /// Create the window, wire it to a fresh (or restored) core, run the event loop.
 pub fn run() {
     let ui = AppWindow::new().expect("failed to create the Slint window");
-    // Restore the persisted model if a previous session left one behind.
-    let model = persist::load().unwrap_or_default();
-    let core: SharedCore = Rc::new(RefCell::new(Core::new_with(Counter, model)));
+    let storage = persist::storage();
+    let model = persist::load(&storage).unwrap_or_default();
+    let core: SharedCore = Rc::new(RefCell::new(Core::new_with(BorrowChecker, model)));
 
-    fn dispatch(ui: &AppWindow, core: &SharedCore, event: Event) {
+    // Form fields are only pushed into the UI when the form context changes
+    // (screen switch or different expense being edited), so re-renders don't
+    // clobber text the user is typing.
+    let last_form_context = Rc::new(RefCell::new((screen_int(Screen::Identity), String::new())));
+
+    fn dispatch(
+        ui: &AppWindow,
+        core: &SharedCore,
+        storage: &JsonFile,
+        event: Event,
+        last_form_context: &RefCell<(i32, String)>,
+    ) {
         let effects = core.borrow().process_event(event);
         for effect in effects {
-            handle_effect(ui, core, effect);
-        }
-        let ViewModel { count } = core.borrow().view();
-        ui.set_count(clamp_count(count));
-    }
-
-    fn handle_effect(ui: &AppWindow, core: &SharedCore, effect: Effect) {
-        match effect {
-            Effect::Render(_request) => {
-                let ViewModel { count } = core.borrow().view();
-                ui.set_count(clamp_count(count));
-            }
-            Effect::Persist(request) => {
-                if let Err(err) = persist::save(&request.operation.model) {
-                    eprintln!("failed to persist state: {err}");
+            match effect {
+                Effect::Render(_) => {}
+                Effect::Persist(request) => {
+                    let op = request.operation;
+                    if let Err(err) = persist::commit(
+                        storage,
+                        op.change_id,
+                        op.expected_version,
+                        &op.model,
+                        &op.events,
+                    ) {
+                        eprintln!("failed to persist state: {err}");
+                    }
+                }
+                Effect::Notify(request) => {
+                    ui.set_toast(ss(request.operation.message));
                 }
             }
         }
+        let vm = core.borrow().view();
+        push_view(ui, &vm, last_form_context);
     }
 
-    fn clamp_count(count: isize) -> i32 {
-        i32::try_from(count).unwrap_or(i32::MAX)
+    fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<(i32, String)>) {
+        ui.set_screen(screen_int(vm.screen));
+        ui.set_entities(
+            vm.entities
+                .iter()
+                .map(|e| EntityEntry {
+                    id: e.id.to_string().into(),
+                    display_name: e.display_name.clone().into(),
+                    removed: e.removed,
+                    is_selected: e.is_selected,
+                })
+                .collect::<Vec<_>>()
+                .into_mrc(),
+        );
+        ui.set_selected_entity(ss(vm
+            .selected_entity
+            .map(|u| u.to_string())
+            .unwrap_or_default()));
+        ui.set_selected_entity_name(ss(vm
+            .selected_entity
+            .and_then(|id| vm.entities.iter().find(|e| e.id == id))
+            .map(|e| e.display_name.clone())
+            .unwrap_or_default()));
+        ui.set_ledgers(
+            vm.ledgers
+                .iter()
+                .map(|l| LedgerEntry {
+                    id: l.id.to_string().into(),
+                    display_name: l.display_name.clone().into(),
+                    is_current: l.is_current,
+                })
+                .collect::<Vec<_>>()
+                .into_mrc(),
+        );
+        if let Some(l) = &vm.current_ledger {
+            ui.set_ledger(LedgerDetailData {
+                id: l.id.to_string().into(),
+                display_name: l.display_name.clone().into(),
+                expenses: l
+                    .expenses
+                    .iter()
+                    .map(|e| ExpenseEntry {
+                        id: e.id.to_string().into(),
+                        description: e.description.clone().into(),
+                        amount_text: e.amount_text.clone().into(),
+                        currency: e.currency.clone().into(),
+                        paid_by_name: e.paid_by_name.clone().into(),
+                        datetime_text: e.datetime_text.clone().into(),
+                        shares: e
+                            .shares
+                            .iter()
+                            .map(|s| ShareEntry {
+                                entity_name: s.entity_name.clone().into(),
+                                amount_text: s.amount_text.clone().into(),
+                            })
+                            .collect::<Vec<_>>()
+                            .into_mrc(),
+                    })
+                    .collect::<Vec<_>>()
+                    .into_mrc(),
+                balances: l
+                    .balances
+                    .iter()
+                    .map(|b| BalanceEntry {
+                        entity_name: b.entity_name.clone().into(),
+                        currency: b.currency.clone().into(),
+                        exact_text: b.exact_text.clone().into(),
+                        payable_text: b.payable_text.clone().into(),
+                        is_negative: b.payable_text.starts_with('-'),
+                    })
+                    .collect::<Vec<_>>()
+                    .into_mrc(),
+            });
+            ui.set_ledger_participants(
+                l.participants
+                    .iter()
+                    .map(|e| EntityEntry {
+                        id: e.id.to_string().into(),
+                        display_name: e.display_name.clone().into(),
+                        removed: e.removed,
+                        is_selected: e.is_selected,
+                    })
+                    .collect::<Vec<_>>()
+                    .into_mrc(),
+            );
+        } else {
+            ui.set_ledger(LedgerDetailData {
+                id: ss(""),
+                display_name: ss(""),
+                expenses: mrc(Vec::new()),
+                balances: mrc(Vec::new()),
+            });
+            ui.set_ledger_participants(mrc(Vec::new()));
+        }
+
+        // Expense form fields: push only when the form context changes.
+        let editing_key = vm.draft.editing.map(|u| u.to_string()).unwrap_or_default();
+        let context = (screen_int(vm.screen), editing_key);
+        if *last_form_context.borrow() != context {
+            *last_form_context.borrow_mut() = context;
+            ui.set_draft_editing(vm.draft.editing.is_some());
+            ui.set_draft_description(ss(vm.draft.description.clone()));
+            ui.set_draft_amount(ss(vm.draft.amount_text.clone()));
+            ui.set_draft_error(ss(vm.draft.error.clone().unwrap_or_default()));
+        }
+        // Payer options are not free-text fields, so always keep them fresh.
+        ui.set_draft_payer_names(
+            vm.draft
+                .participants
+                .iter()
+                .map(|p| ss(p.display_name.clone()))
+                .collect::<Vec<_>>()
+                .into_mrc(),
+        );
+        ui.set_draft_payer_index(
+            vm.draft
+                .paid_by
+                .and_then(|id| vm.draft.participants.iter().position(|p| p.id == id))
+                .map(|i| i as i32)
+                .unwrap_or(-1),
+        );
+        ui.set_draft_participants(
+            vm.draft
+                .participants
+                .iter()
+                .map(|p| ParticipantEntry {
+                    id: p.id.to_string().into(),
+                    display_name: p.display_name.clone().into(),
+                    checked: p.checked,
+                })
+                .collect::<Vec<_>>()
+                .into_mrc(),
+        );
+
+        ui.set_new_ledger_name(ss(vm.new_ledger.name.clone()));
+        ui.set_new_ledger_participants(
+            vm.new_ledger
+                .participants
+                .iter()
+                .map(|p| ParticipantEntry {
+                    id: p.id.to_string().into(),
+                    display_name: p.display_name.clone().into(),
+                    checked: p.checked,
+                })
+                .collect::<Vec<_>>()
+                .into_mrc(),
+        );
+
+        ui.set_settle_option_names(
+            vm.settle
+                .options
+                .iter()
+                .map(|e| ss(e.display_name.clone()))
+                .collect::<Vec<_>>()
+                .into_mrc(),
+        );
+        let settle_index = |id: Option<Uuid>| {
+            id.and_then(|id| vm.settle.options.iter().position(|o| o.id == id))
+                .map(|i| i as i32)
+                .unwrap_or(-1)
+        };
+        ui.set_settle_from_index(settle_index(vm.settle.from));
+        ui.set_settle_to_index(settle_index(vm.settle.to));
+        ui.set_settle_amount(ss(vm.settle.amount_text.clone()));
+        ui.set_settle_error(ss(vm.settle.error.clone().unwrap_or_default()));
+
+        // Non-removed group members that are not yet participants of the current ledger.
+        let participant_ids: Vec<Uuid> = vm
+            .current_ledger
+            .as_ref()
+            .map(|l| l.participants.iter().map(|p| p.id).collect())
+            .unwrap_or_default();
+        ui.set_addable_names(
+            vm.entities
+                .iter()
+                .filter(|e| !e.removed && !participant_ids.contains(&e.id))
+                .map(|e| ss(e.display_name.clone()))
+                .collect::<Vec<_>>()
+                .into_mrc(),
+        );
     }
+
+    // ------------------------------------------------------------------
+    // Wire UI callbacks to core events.
+    // ------------------------------------------------------------------
 
     {
         let ui_handle = ui.as_weak();
         let core = core.clone();
-        ui.on_increment(move || {
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_navigate(move |screen| {
             if let Some(ui) = ui_handle.upgrade() {
-                dispatch(&ui, &core, Event::Increment);
+                let screen = match screen {
+                    1 => Screen::Ledgers,
+                    2 => Screen::LedgerDetail,
+                    5 => Screen::Settings,
+                    _ => Screen::Identity,
+                };
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::Navigate(screen),
+                    &last_form_context,
+                );
+            }
+        });
+    }
+
+    let storage = persist::storage();
+
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_select_entity(move |id| {
+            if let (Some(ui), Some(id)) = (ui_handle.upgrade(), parse_id(&id)) {
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::SelectEntity(id),
+                    &last_form_context,
+                );
             }
         });
     }
     {
         let ui_handle = ui.as_weak();
         let core = core.clone();
-        ui.on_decrement(move || {
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_add_entity(move |name| {
             if let Some(ui) = ui_handle.upgrade() {
-                dispatch(&ui, &core, Event::Decrement);
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::AddEntity {
+                        display_name: name.to_string(),
+                    },
+                    &last_form_context,
+                );
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_open_ledger(move |id| {
+            if let (Some(ui), Some(id)) = (ui_handle.upgrade(), parse_id(&id)) {
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::SwitchLedger(id),
+                    &last_form_context,
+                );
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_set_new_ledger_name(move |name| {
+            if let Some(ui) = ui_handle.upgrade() {
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::SetNewLedgerName(name.to_string()),
+                    &last_form_context,
+                );
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_toggle_new_ledger_participant(move |id, checked| {
+            if let (Some(ui), Some(id)) = (ui_handle.upgrade(), parse_id(&id)) {
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::ToggleNewLedgerParticipant { id, checked },
+                    &last_form_context,
+                );
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_create_ledger(move || {
+            if let Some(ui) = ui_handle.upgrade() {
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::CreateLedger,
+                    &last_form_context,
+                );
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_open_expense_form(move || {
+            if let Some(ui) = ui_handle.upgrade() {
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::OpenExpenseForm(None),
+                    &last_form_context,
+                );
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_edit_expense(move |id| {
+            if let (Some(ui), Some(id)) = (ui_handle.upgrade(), parse_id(&id)) {
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::OpenExpenseForm(Some(id)),
+                    &last_form_context,
+                );
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_open_settle(move || {
+            if let Some(ui) = ui_handle.upgrade() {
+                dispatch(&ui, &core, &storage, Event::OpenSettle, &last_form_context);
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_set_draft_description(move |text| {
+            if let Some(ui) = ui_handle.upgrade() {
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::SetDraftDescription(text.to_string()),
+                    &last_form_context,
+                );
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_set_draft_amount(move |text| {
+            if let Some(ui) = ui_handle.upgrade() {
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::SetDraftAmount(text.to_string()),
+                    &last_form_context,
+                );
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_set_draft_payer_index(move |idx| {
+            if let Some(ui) = ui_handle.upgrade() {
+                let id = core
+                    .borrow()
+                    .view()
+                    .draft
+                    .participants
+                    .get(idx as usize)
+                    .map(|p| p.id);
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::SetDraftPayer(id),
+                    &last_form_context,
+                );
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_toggle_draft_participant(move |id, checked| {
+            if let (Some(ui), Some(id)) = (ui_handle.upgrade(), parse_id(&id)) {
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::ToggleDraftParticipant { id, checked },
+                    &last_form_context,
+                );
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_submit_expense(move || {
+            if let Some(ui) = ui_handle.upgrade() {
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::SubmitExpense,
+                    &last_form_context,
+                );
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_delete_expense(move || {
+            if let Some(ui) = ui_handle.upgrade() {
+                // The expense being edited is tracked in the core; the form's
+                // delete button maps to deleting that expense.
+                let vm = core.borrow().view();
+                if let Some(id) = vm.draft.editing {
+                    dispatch(
+                        &ui,
+                        &core,
+                        &storage,
+                        Event::DeleteExpense(id),
+                        &last_form_context,
+                    );
+                }
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_cancel_form(move || {
+            if let Some(ui) = ui_handle.upgrade() {
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::Navigate(Screen::LedgerDetail),
+                    &last_form_context,
+                );
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_set_settle_from_index(move |idx| {
+            if let Some(ui) = ui_handle.upgrade() {
+                let id = core
+                    .borrow()
+                    .view()
+                    .settle
+                    .options
+                    .get(idx as usize)
+                    .map(|o| o.id);
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::SetSettleFrom(id),
+                    &last_form_context,
+                );
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_set_settle_to_index(move |idx| {
+            if let Some(ui) = ui_handle.upgrade() {
+                let id = core
+                    .borrow()
+                    .view()
+                    .settle
+                    .options
+                    .get(idx as usize)
+                    .map(|o| o.id);
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::SetSettleTo(id),
+                    &last_form_context,
+                );
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_set_settle_amount(move |text| {
+            if let Some(ui) = ui_handle.upgrade() {
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::SetSettleAmount(text.to_string()),
+                    &last_form_context,
+                );
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_record_settlement(move || {
+            if let Some(ui) = ui_handle.upgrade() {
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::RecordSettlement,
+                    &last_form_context,
+                );
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_cancel_settle(move || {
+            if let Some(ui) = ui_handle.upgrade() {
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::Navigate(Screen::LedgerDetail),
+                    &last_form_context,
+                );
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_rename_entity(move |id, name| {
+            if let (Some(ui), Some(id)) = (ui_handle.upgrade(), parse_id(&id)) {
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::RenameEntity {
+                        entity_id: id,
+                        new_display_name: name.to_string(),
+                    },
+                    &last_form_context,
+                );
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_remove_entity(move |id| {
+            if let (Some(ui), Some(id)) = (ui_handle.upgrade(), parse_id(&id)) {
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::RemoveEntity { entity_id: id },
+                    &last_form_context,
+                );
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_rename_ledger(move |id, name| {
+            if let (Some(ui), Some(id)) = (ui_handle.upgrade(), parse_id(&id)) {
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::RenameLedger {
+                        ledger_id: id,
+                        new_display_name: name.to_string(),
+                    },
+                    &last_form_context,
+                );
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_add_participant_index(move |idx| {
+            if let Some(ui) = ui_handle.upgrade() {
+                let vm = core.borrow().view();
+                let participant_ids: Vec<Uuid> = vm
+                    .current_ledger
+                    .as_ref()
+                    .map(|l| l.participants.iter().map(|p| p.id).collect())
+                    .unwrap_or_default();
+                let entity_id = vm
+                    .entities
+                    .iter()
+                    .filter(|e| !e.removed && !participant_ids.contains(&e.id))
+                    .nth(idx as usize)
+                    .map(|e| e.id);
+                if let Some(entity_id) = entity_id {
+                    let ledger_id = core.borrow().view().current_ledger.map(|l| l.id);
+                    if let Some(ledger_id) = ledger_id {
+                        dispatch(
+                            &ui,
+                            &core,
+                            &storage,
+                            Event::AddLedgerParticipant {
+                                ledger_id,
+                                entity_id,
+                            },
+                            &last_form_context,
+                        );
+                    }
+                }
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_remove_participant(move |entity_id| {
+            if let (Some(ui), Some(entity_id)) = (ui_handle.upgrade(), parse_id(&entity_id)) {
+                let ledger_id = core.borrow().view().current_ledger.map(|l| l.id);
+                if let Some(ledger_id) = ledger_id {
+                    dispatch(
+                        &ui,
+                        &core,
+                        &storage,
+                        Event::RemoveLedgerParticipant {
+                            ledger_id,
+                            entity_id,
+                        },
+                        &last_form_context,
+                    );
+                }
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_reset_user(move || {
+            if let Some(ui) = ui_handle.upgrade() {
+                dispatch(&ui, &core, &storage, Event::ResetUser, &last_form_context);
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        ui.on_dismiss_toast(move || {
+            if let Some(ui) = ui_handle.upgrade() {
+                ui.set_toast(ss(""));
             }
         });
     }
 
     // Initial render of the view model.
-    let ViewModel { count } = core.borrow().view();
-    ui.set_count(clamp_count(count));
+    let vm = core.borrow().view();
+    push_view(&ui, &vm, &last_form_context);
 
     ui.run().expect("failed to run the Slint event loop");
 }

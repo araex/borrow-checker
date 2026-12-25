@@ -1,0 +1,163 @@
+import { LineEdit, ComboBox, ScrollView } from "std-widgets.slint";
+import { Button } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { EntityEntry } from "../model.slint";
+
+export component SettingsPage inherits Rectangle {
+    in property <[EntityEntry]> entities: [];
+    in property <string> selected_entity: "";
+    in property <string> selected_entity_name: "";
+    in property <string> current_ledger_id: "";
+    in property <string> current_ledger_name: "";
+    in property <[EntityEntry]> ledger_participants: [];
+    in property <[string]> addable_names: [];
+
+    callback go_back();
+    callback add_entity(string);
+    callback rename_entity(string, string);
+    callback remove_entity(string);
+    callback rename_ledger(string, string);
+    callback add_participant_index(int);
+    callback remove_participant(string);
+    callback reset_user();
+
+    background: Theme.bg;
+
+    ScrollView {
+        VerticalLayout {
+            padding: Theme.pad;
+            spacing: Theme.gap;
+
+            HorizontalLayout {
+                spacing: 8px;
+                Button {
+                    text: "‹ Back";
+                    clicked => {
+                        root.go_back();
+                    }
+                }
+                Text {
+                    text: "Settings";
+                    color: Theme.text;
+                    font-size: 22px;
+                    font-weight: 700;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+            }
+
+            // --- You ---
+            Text { text: "You"; color: Theme.text_dim; font-size: 13px; font-weight: 700; }
+            Text {
+                text: root.selected_entity_name;
+                color: Theme.text;
+                font-size: 16px;
+            }
+            Button {
+                text: "Switch identity";
+                clicked => {
+                    root.reset_user();
+                }
+            }
+
+            // --- This ledger (only when a ledger is open) ---
+            if current_ledger_id != "": VerticalLayout {
+                spacing: Theme.gap;
+                Text {
+                    text: "This ledger: " + current_ledger_name;
+                    color: Theme.text_dim;
+                    font-size: 13px;
+                    font-weight: 700;
+                }
+                HorizontalLayout {
+                    spacing: 8px;
+                    rename_edit := LineEdit {
+                        horizontal-stretch: 1;
+                        placeholder-text: "Rename to…";
+                    }
+                    Button {
+                        text: "Rename";
+                        clicked => {
+                            if rename_edit.text != "" {
+                                root.rename_ledger(root.current_ledger_id, rename_edit.text);
+                                rename_edit.text = "";
+                            }
+                        }
+                    }
+                }
+                Text {
+                    text: "Participants";
+                    color: Theme.text_dim;
+                    font-size: 12px;
+                }
+                for p in ledger_participants: HorizontalLayout {
+                    spacing: 6px;
+                    height: 40px;
+                    Text {
+                        text: p.display_name;
+                        color: Theme.text;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    Button {
+                        text: "Remove";
+                        clicked => {
+                            root.remove_participant(p.id);
+                        }
+                    }
+                }
+                if addable_names.length > 0: HorizontalLayout {
+                    spacing: 8px;
+                    add_combo := ComboBox {
+                        horizontal-stretch: 1;
+                        model: root.addable_names;
+                    }
+                    Button {
+                        text: "Add to ledger";
+                        clicked => {
+                            root.add_participant_index(add_combo.current-index);
+                        }
+                    }
+                }
+            }
+
+            Rectangle { height: 1px; background: Theme.surface2; }
+
+            // --- Group members ---
+            Text { text: "Group members"; color: Theme.text_dim; font-size: 13px; font-weight: 700; }
+            for e in entities: HorizontalLayout {
+                spacing: 6px;
+                LineEdit {
+                    text: e.display_name;
+                    horizontal-stretch: 1;
+                    enabled: !e.removed;
+                    edited => {
+                        root.rename_entity(e.id, self.text);
+                    }
+                }
+                if !e.removed && e.id != root.selected_entity: Button {
+                    text: "Remove";
+                    clicked => {
+                        root.remove_entity(e.id);
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                new_name := LineEdit {
+                    horizontal-stretch: 1;
+                    placeholder-text: "New member name";
+                }
+                Button {
+                    text: "Add member";
+                    clicked => {
+                        if new_name.text != "" {
+                            root.add_entity(new_name.text);
+                            new_name.text = "";
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
