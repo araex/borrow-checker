@@ -6,7 +6,7 @@ requirements. The actual decision happens in a separate step.
 
 - Date: 2026-12 (written while preparing for 40C3)
 - Scope: greenfield re-implementation of BorrowChecker per [spec/](spec/index.md)
-- Related: [spec/index.md](spec/index.md) (behavior spec), [spec/working/divergences.md](spec/working/divergences.md)
+- Related: [spec/index.md](spec/index.md) (behavior spec), [architecture.md](architecture.md) (replaceable core/frontend/storage boundaries), [spec/working/divergences.md](spec/working/divergences.md)
 
 > **This is a rewrite, not a migration.** The existing codebase (Tauri/Svelte/Bun) and its
 > gitignored build artifacts (`/target`, `/dist`, `/gen` in `.gitignore`) are reference
@@ -23,12 +23,12 @@ Settled with the team before candidate research:
 | R2 | Platforms | **Android (primary) + Linux desktop (required)**; macOS = bonus criterion, not required for v1 |
 | R3 | Min Android API | API 33 (Android 13) — pinned to Sailfish OS 6's Android layer (AppSupport 13, shipped 2025-10-30 with Jolla C2 / Mind2). Sailfish itself is *not* a target, only an API-level reference |
 | R4 | Core language | **Rust** (domain/event logic + backend adapters) |
-| R5 | Architecture | Event/effect core (Crux-style, per spec OD-1) **preferred, not binding** |
+| R5 | Architecture | Event/effect core (Crux-style, per [spec/events.md](spec/events.md)) **preferred, not binding** |
 | R6 | Hard filters | 100 % FOSS dependencies; **no Google Play Services / Firebase / proprietary SDKs**; reproducible builds (F-Droid readiness) |
 | R7 | Distribution | v1 sideload; later **Flatpak (Linux, hard requirement) + F-Droid (Android)**; no internal auto-updater |
 | R8 | Offline-first | Fully offline-capable; git repo is the primary serverless backend (per spec) |
 | R9 | NFRs to score | Developer experience; mature/adopted projects (stars, big users); upstream CI coverage; small install size & fast startup; emulator-first testing; CI-friendly builds for all targets |
-| R10 | Timeline / scope | Small team, tight timeline: **all nine user flows on Android + Linux demoable at 40C3 (Dec 27–30)** |
+| R10 | Timeline / scope | Small team, tight timeline: **all eleven user flows (incl. history inspection and conflict resolution) on Android + Linux demoable at 40C3 (Dec 27–30)** |
 | R11 | License | Open-source FOSS, exact license TBD |
 | R12 | Toolchain | cargo for Rust; a JS package manager/bundler **only if a webview stack is chosen** — native stacks need cargo alone (see D5) |
 | R13 | Comparison constraint | **Max 2 web UI frameworks** in the comparison; native UI solutions (GPUI, Slint, Makepad, …) must be included — web UI is considered to explode in frameworks/complexity |
@@ -136,7 +136,7 @@ desktops. Common misconception: it is *not* "free only for embedded" — it's th
 
 ### D3 — Rust core ↔ shell bindings (FFI)
 
-Core language is fixed to Rust (R4); this decides how the UI shell calls it.
+Core language is fixed to Rust (R4); this decides how the UI shell calls it — the binding side of the Application API in [architecture.md](architecture.md).
 **With a native Rust UI (Slint, GPUI, Makepad, iced, Dioxus-native) no FFI/IPC is needed at
 all — the core is called in-process.** The candidates below matter only for webview
 (Tauri/Dioxus-webview) or Kotlin/Dart shells.
@@ -144,16 +144,16 @@ all — the core is called in-process.** The candidates below matter only for we
 | Candidate | Mechanism | Shell languages | Maturity & adoption | Key pros | Key cons / risks | Sources |
 |---|---|---|---|---|---|---|
 | **UniFFI (mozilla/uniffi-rs)** | Generates typed bindings from a Rust UDL/proc-macro | Kotlin (incl. Kotlin Multiplatform via Gobley), Swift, Python, TS (experimental) | Used extensively in Firefox mobile+desktop (~9–10k stars); strong upstream CI | Battle-tested; static type checking across the FFI; Kotlin target fits Android+Linux-JVM shells | Kotlin shell means learning Kotlin; webview shells would need the TS bindings (less mature) | github.com/mozilla/uniffi-rs |
-| **Crux FFI** | `crux_core` with serde; macro-generated types + managed effects across native FFI | Swift, Kotlin, **TypeScript** | redbadger/crux, ~2–3k stars; used in production apps by Red Badger; matches spec OD-1 wording directly | TypeScript shell → pairs with Tauri/webview (one JS codebase, Bun); managed effects = exactly the spec's event/effect model; core stays side-effect-free | Younger/smaller than UniFFI; effect plumbing adds concepts | redbadger.github.io/crux |
+| **Crux FFI** | `crux_core` with serde; macro-generated types + managed effects across native FFI | Swift, Kotlin, **TypeScript** | redbadger/crux, ~2–3k stars; used in production apps by Red Badger; matches the spec's event/effect model (events.md) directly | TypeScript shell → pairs with Tauri/webview (one JS codebase, Bun); managed effects = exactly the spec's event/effect model; core stays side-effect-free | Younger/smaller than UniFFI; effect plumbing adds concepts | redbadger.github.io/crux |
 | **Tauri commands / IPC** | async `invoke` handlers with serde JSON over the webview bridge | any webview frontend (TS) | Part of Tauri (~111k stars); mature, well-documented pattern | Zero extra binding tech; fast to build; great DX | Webview-only (fine for Tauri shell); not usable from Kotlin/Flutter shells | v2.tauri.app |
 | **flutter_rust_bridge v2** | Codegen Dart↔Rust bindings | Dart (Flutter) | ~10k stars; v2 actively maintained (2025–2026 releases) | Best-in-class if D1 = Flutter | Dart-only; irrelevant for webview/Kotlin shells | github.com/fzyzcjy/flutter_rust_bridge |
 | **Raw JNI** | Hand-written Java/Kotlin JNI calls into Rust | Kotlin only | n/a (a technique, not a project) | No codegen dependency | Painful, error-prone, slow — only as fallback | — |
 
-### D4 — State management / effect approach (spec OD-1 area)
+### D4 — State management / effect approach (spec events.md area)
 
 | Candidate | What it is | Fit with spec | Key pros | Key cons / risks | Sources |
 |---|---|---|---|---|---|
-| **Crux** | Rust core, managed effects; shell executes effects (render, http, persist, …) | Directly implements the spec's "events in, effects out" model; spec OD-1 mentions Crux explicitly | Core fully testable in Rust; behavior shared across shells; audit/undo fall out naturally | New concept for the team; smaller ecosystem | redbadger.github.io/crux, docs/spec/index.md OD-1 |
+| **Crux** | Rust core, managed effects; shell executes effects (render, http, persist, …) | Directly implements the spec's "events in, effects out" model ([events.md](spec/events.md)) | Core fully testable in Rust; behavior shared across shells; audit/undo fall out naturally | New concept for the team; smaller ecosystem | redbadger.github.io/crux, docs/spec/events.md |
 | **Hand-rolled event/effect** | Own `Event` enum + `Effect` enum in Rust core, folded by the shell (spec's model, no framework) | Exactly what spec/events.md describes | Zero dependencies; full control; minimal learning curve; works with any D3 binding | Re-inventing serialization/effect plumbing; less community support | docs/spec/events.md, features.md |
 | **Elm architecture / TEA** | Model-Update-View with commands | Classic fit for event/effect | Simple, well-understood | In Rust less ergonomic than Crux; in TS needs a webview shell | — |
 | **Redux / XState (in web UI)** | Centralized store in TypeScript | Works only with webview shells; core still Rust via IPC | Huge ecosystem, devtools | State split across Rust core and TS store — two sources of truth; weak fit with Rust core | redux.js.org, xstate.js.org |
@@ -172,7 +172,7 @@ integration technically?
 **Verdict:** GPUI and iced individually have real adoption, but **no public project yet
 combines Crux with either** — for P1/P3 (native Rust UI) the Crux shell glue is unproven
 and must be built in-house (budget a spike). iced is the better technical fit for Crux
-(Elm↔Crux 1:1) and has Android today; GPUI is faster/prettier on desktop but pre-1.0 and
+(Elm↔Crux 1:1) and has community-only Android ports today; GPUI is faster/prettier on desktop but pre-1.0 and
 Android-blocked. The proven Crux integrations are the official TS/Kotlin/Swift shells.
 
 ### D5 — Build tooling, packaging & CI
@@ -202,7 +202,7 @@ Android-blocked. The proven Crux integrations are the official TS/Kotlin/Swift s
 
 Each proposal is a full combination across D0–D5. All four share the same non-UI
 infrastructure: **Crux core** (the main architect's inspiration; R5 prefers the
-event/effect model, and `docs/spec` OD-1 names Crux — so Crux is the **default** in
+event/effect model, and `docs/spec/events.md` defines that model — so Crux is the **default** in
 every proposal, hand-rolled remains only a D4 fallback), **git-over-SSH backend**
 (`git2`, per spec R8), **packaging** = sideload APK for v1 →
 F-Droid + Flatpak later (R7), **CI** = GitHub Actions with `cargo test`, build of the
@@ -297,7 +297,7 @@ flowchart TB
 |---|---|
 | UI (D2) | Svelte 5 (or React — max 2 web frameworks, R13), Vite build, Bun package manager |
 | Shell (D1) | Tauri 2 — Android system WebView, Linux WebKitGTK 4.1; Android stable, iOS alpha |
-| Core (R4/D4) | **Crux core — default** (architect inspiration, R5, spec OD-1) |
+| Core (R4/D4) | **Crux core — default** (architect inspiration, R5, spec events.md) |
 | Binding (D3) | official **Crux TypeScript shell** over the Tauri webview bridge (serde); plain Tauri `invoke` + hand-rolled only as fallback |
 | State (D4) | Crux managed effects, executed by the TS shell |
 | Build (D5) | cargo + Bun + Vite + tauri CLI; Flatpak needs a runtime with webkit2gtk-4.1 (GNOME 51 last, EOL ~Sep 2027 — watch-item); F-Droid APK |
@@ -426,7 +426,7 @@ flowchart TB
 
 - **Pros:** best native feel per platform — Material on Android, GPUI/iced on Linux;
   Compose is the standard Android UI (minSdk 23+, we need API 33 anyway per R3); Crux has
-  an official Kotlin shell → spec OD-1 natively on Android; on Linux the UI is Rust, so
+  an official Kotlin shell → the spec's event/effect model natively on Android; on Linux the UI is Rust, so
   no FFI there; iced's Elm architecture mirrors the Crux event model; no webview anywhere.
 - **Cons:** **two UI codebases** — highest effort and the main 40C3 risk (R10); only
   justified because the shared Crux core dominates the code (D0/U2 condition: events,
@@ -437,7 +437,7 @@ flowchart TB
   but production-proven via Zed; Crux Kotlin shell official.
 - **Who else uses this combo:** Firefox (UniFFI/Crux→Kotlin Android); Zed (GPUI);
   iced community apps.
-- **40C3 fit:** high risk unless the UI is kept truly thin; the nine flows must be
+- **40C3 fit:** high risk unless the UI is kept truly thin; the eleven flows must be
   implementable twice.
 
 ## 5. Identified but deferred (out of scope for this doc, per agreement)
@@ -453,7 +453,7 @@ flowchart TB
 1. **D0 first**: one cross-platform UI (U1: P1 Slint / P2 webview / P3 GPUI) vs per-platform builds (U2: P4 — only if the shared Crux core dominates the UI code). Stack B (Flutter) is discarded. Recorded lean: none; the matrix decides. Note the toolchain-layer count in §3 (webview = 5+ layers, native Rust UI = cargo only).
 2. If A: which of the max 2 web frameworks — Svelte 5 vs React (R13)?
 3. If native: Slint (E) vs Makepad (G) vs GPUI (F, Android-ready?) vs native split (H)?
-4. Event/effect (D4): Crux is the default in all four proposals (architect inspiration, R5, spec OD-1) — confirm, or fall back to hand-rolled. Only open sub-point: P3 needs a custom Dart transport since Crux has no official Dart shell.
+4. Event/effect (D4): Crux is the default in all four proposals (architect inspiration, R5, spec events.md) — confirm, or fall back to hand-rolled. (The discarded P3-alt Flutter would have needed a custom Dart transport — Crux has no official Dart shell — but that is moot unless Flutter is revived.)
 5. Only if A: JS package manager Bun vs npm vs pnpm (D5).
 6. Flatpak runtime choice given webkit2gtk-4.1 EOL (~Sep 2027) if a webview shell (A/D) wins.
 7. Exact FOSS license (R11) — does not constrain candidates, but Flathub/F-Droid metadata need it. If Slint (stack E / P1) is chosen, pick its GPLv3 option to match, or use the free Royalty-free license with the attribution badge (D2.2).

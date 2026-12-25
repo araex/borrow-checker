@@ -1,0 +1,12 @@
+[package]
+name = "bc-iced"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+bc-host.workspace = true
+iced = { version = "0.14", default-features = false, features = ["tiny-skia", "thread-pool", "x11", "wayland", "advanced"] }
+
+[dev-dependencies]
+tempfile.workspace = true

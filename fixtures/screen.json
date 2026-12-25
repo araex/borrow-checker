@@ -1,0 +1,45 @@
+{
+  "version": 2,
+  "body": {
+    "device": "Ana",
+    "pending": 1,
+    "expenses": [
+      {
+        "version": "00000000-0000-0000-0000-000000000010",
+        "date": "Dec 24",
+        "payer": "Ana",
+        "description": "Lunch",
+        "total": "12 CHF",
+        "participants": ["Ana", "Bo"],
+        "your_share": {
+          "direction": "lent",
+          "amount": "6.00 CHF",
+          "approximate": false
+        },
+        "form": {
+          "description": "Lunch",
+          "amount": "12",
+          "payer": "Ana",
+          "ana": "1/2",
+          "bo": "1/2",
+          "cy": ""
+        }
+      }
+    ],
+    "balances": [
+      { "person": "Ana", "amount": "+6.00 CHF", "direction": "positive" },
+      { "person": "Bo", "amount": "-6.00 CHF", "direction": "negative" },
+      { "person": "Cy", "amount": "0.00 CHF", "direction": "neutral" }
+    ],
+    "history": [
+      {
+        "actor": "Ana",
+        "verb": "Create",
+        "summary": "Lunch · CHF 12 · Ana paid · Ana 1/2, Bo 1/2",
+        "pending": true
+      }
+    ],
+    "disputes": [],
+    "error": null
+  }
+}

@@ -1,0 +1,32 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Trip · Slint vs Compose · dark spec</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#101214;color:#e8eaed;font:15px system-ui,sans-serif}
+main{max-width:1500px;margin:auto;padding:20px 3vw}header{display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap}
+h1{font-size:21px;margin:0;letter-spacing:-.5px}p{color:#9aa0a6;margin:0;font-size:13px}
+h2{font-size:16px;margin:26px 0 0;color:#5bc5a7;font-weight:600}
+section{display:flex;justify-content:center;gap:2vw;flex-wrap:wrap}figure{margin:14px 0 0;text-align:center;flex:1;max-width:min(340px,calc((100vh - 200px) * 0.46154))}
+figcaption{font-weight:600;margin-bottom:8px;color:#e8eaed}img{display:block;width:100%;height:auto;box-shadow:0 2px 12px #00000088;border-radius:9px;border:1px solid #2e3238}
+@media(max-width:730px){section{overflow-x:auto;justify-content:flex-start;scroll-snap-type:x mandatory}figure{min-width:80vw;scroll-snap-align:start}}
+</style><main>
+<header><h1>Trip · ui-spec dark theme</h1><p>Android 13 · Pixel 5 emulator (emulator-5562 / disposable bc-test) · identical v2 Screen state in both apps</p></header>
+<h2>Slint</h2>
+<section>
+<figure><figcaption>Home</figcaption><img src="ui-shots/slint-home.png" alt="Slint home"></figure>
+<figure><figcaption>Add expense</figcaption><img src="ui-shots/slint-editor.png" alt="Slint editor"></figure>
+<figure><figcaption>Dispute banner</figcaption><img src="ui-shots/slint-dispute.png" alt="Slint dispute"></figure>
+<figure><figcaption>Conflict review</figcaption><img src="ui-shots/slint-review.png" alt="Slint review"></figure>
+</section>
+<h2>Jetpack Compose</h2>
+<section>
+<figure><figcaption>Home</figcaption><img src="ui-shots/compose-home.png" alt="Compose home"></figure>
+<figure><figcaption>Add expense</figcaption><img src="ui-shots/compose-editor.png" alt="Compose editor"></figure>
+<figure><figcaption>Dispute banner</figcaption><img src="ui-shots/compose-dispute.png" alt="Compose dispute"></figure>
+<figure><figcaption>Conflict review</figcaption><img src="ui-shots/compose-review.png" alt="Compose review"></figure>
+</section>
+<h2>Desktop (macOS, same shared trip)</h2>
+<section>
+<figure><figcaption>Slint</figcaption><img src="ui-shots/desktop-slint.png" alt="Slint desktop"></figure>
+<figure><figcaption>iced</figcaption><img src="ui-shots/desktop-iced.png" alt="iced desktop"></figure>
+</section>
+</main></html>

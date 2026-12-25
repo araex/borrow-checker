@@ -1,0 +1,21 @@
+[package]
+name = "bc-slint"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+bc-host.workspace = true
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-software", "accessibility"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-2", "backend-android-activity-06", "renderer-software", "accessibility"] }
+android-activity = { version = "0.6", features = ["native-activity"] }
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dev-dependencies]
+tempfile.workspace = true

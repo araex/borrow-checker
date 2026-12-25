@@ -1,0 +1,12 @@
+[package]
+name = "bc-binding"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+bc-host.workspace = true
+jni = "0.21"
+
+[lib]
+crate-type = ["cdylib"]

@@ -1,0 +1,14 @@
+{
+  "version": 2,
+  "body": {
+    "action": "Create",
+    "form": {
+      "description": "Lunch",
+      "amount": "12",
+      "payer": "Ana",
+      "ana": "1/2",
+      "bo": "1/2",
+      "cy": ""
+    }
+  }
+}

@@ -1,0 +1,15 @@
+[package]
+name = "bc-core"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+bc-api.workspace = true
+serde.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+crux_core = "0.17"
+num-bigint = "0.4"
+num-rational = "0.4"
+num-traits = "0.2"

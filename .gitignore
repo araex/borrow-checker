@@ -1,0 +1,7 @@
+/target/
+.gradle/
+**/build/
+local.properties
+*.apk
+*.so
+.DS_Store
