@@ -64,7 +64,7 @@ fn native_and_json_share_one_trip() {
     assert_eq!(row.your_share.amount, "6.00 CHF");
     assert!(!row.your_share.approximate);
     assert_eq!(s.history[0].actor, "Ana");
-    assert_eq!(s.history[0].verb, "Create");
+    assert_eq!(s.history[0].verb, "added");
     assert!(s.history[0].pending, "fresh create is pending");
     let version = row.version.clone();
     send(&mut native, Action::Sync);

@@ -100,16 +100,11 @@ private val TripColorScheme = darkColorScheme(
 )
 
 private val TripTypography = Typography(
-    headlineSmall = TextStyle(fontSize = 30.sp, fontWeight = FontWeight.Bold),
-    titleLarge = TextStyle(fontSize = 16.sp, fontWeight = FontWeight.SemiBold),
     titleMedium = TextStyle(fontSize = 16.sp, fontWeight = FontWeight.SemiBold),
-    titleSmall = TextStyle(fontSize = 16.sp, fontWeight = FontWeight.SemiBold),
-    bodyLarge = TextStyle(fontSize = 14.sp),
     bodyMedium = TextStyle(fontSize = 14.sp),
     bodySmall = TextStyle(fontSize = 12.sp),
     labelLarge = TextStyle(fontSize = 14.sp),
     labelMedium = TextStyle(fontSize = 12.sp),
-    labelSmall = TextStyle(fontSize = 12.sp),
 )
 
 private val People = listOf("Ana", "Bo", "Cy")
@@ -195,7 +190,7 @@ fun TripScreen(client: Client) {
                 screen = result
                 onResult(result)
             } catch (e: Exception) {
-                localError = e.message ?: "Request failed"
+                localError = e.message ?: "Something went wrong. Try again."
             } finally {
                 busy = false
             }
@@ -286,7 +281,7 @@ fun TripScreen(client: Client) {
                             onClick = { send(Action("Switch")) },
                             enabled = !busy,
                             modifier = Modifier.semantics {
-                                contentDescription = "Switch device; current device ${s.device}"
+                                contentDescription = "Switch device, current device ${s.device}"
                             },
                         ) {
                             Avatar(s.device, size = 32.dp)
@@ -388,7 +383,7 @@ fun TripScreen(client: Client) {
 
     when (val sheet = openSheet) {
         null -> Unit
-        Sheet.Payer -> BottomSheet(title = "Paid by", onDismiss = { openSheet = null }) {
+        Sheet.Payer -> BottomSheet(title = "Choose payer", onDismiss = { openSheet = null }) {
             People.forEach { name ->
                 SheetOption(
                     name = name,
@@ -402,7 +397,7 @@ fun TripScreen(client: Client) {
             }
         }
 
-        Sheet.SplitMode -> BottomSheet(title = "Split mode", onDismiss = { openSheet = null }) {
+        Sheet.SplitMode -> BottomSheet(title = "Choose split mode", onDismiss = { openSheet = null }) {
             SheetOption(
                 name = "Equally",
                 selected = equal,
@@ -562,6 +557,7 @@ private fun EditorContent(
             value = form.amount,
             onValueChange = { onForm(form.copy(amount = it)) },
             modifier = Modifier.fillMaxWidth().focusRequester(amountFocus),
+            label = "Amount in CHF",
             leadingText = "CHF",
             enabled = !busy,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
@@ -585,29 +581,40 @@ private fun EditorContent(
 
         FlowRow(
             Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Text(
-                "Paid by",
-                Modifier.padding(vertical = 12.dp),
-                color = ColorInk,
-                style = MaterialTheme.typography.bodyMedium,
-            )
-            PickerSegment(
-                text = "${form.payer} ▾",
-                onClick = { onOpenSheet(Sheet.Payer) },
-            )
-            Text(
-                "and split",
-                Modifier.padding(vertical = 12.dp),
-                color = ColorInk,
-                style = MaterialTheme.typography.bodyMedium,
-            )
-            PickerSegment(
-                text = "${if (equal) "equally" else "custom"} ▾",
-                onClick = { onOpenSheet(Sheet.SplitMode) },
-            )
+            // Each phrase is one unbreakable row, so wrapping happens between phrases.
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "Paid by",
+                    Modifier.padding(vertical = 12.dp),
+                    color = ColorInk,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                PickerSegment(
+                    text = "${form.payer} ▾",
+                    onClick = { onOpenSheet(Sheet.Payer) },
+                )
+            }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "and split",
+                    Modifier.padding(vertical = 12.dp),
+                    color = ColorInk,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                PickerSegment(
+                    text = "${if (equal) "equally" else "custom"} ▾",
+                    onClick = { onOpenSheet(Sheet.SplitMode) },
+                )
+            }
         }
 
         if (equal) {
@@ -671,12 +678,18 @@ private fun EditorContent(
                         value = form.shareFor(name),
                         onValueChange = { onForm(form.withShare(name, it)) },
                         modifier = Modifier.weight(1f).padding(start = 8.dp),
-                        label = name,
+                        label = "$name share",
                         enabled = !busy,
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
                     )
                 }
             }
+            Text(
+                "Leave blank to exclude. Enter an amount (20 = CHF 20.00) or a ratio (1/2 = half the remainder).",
+                Modifier.fillMaxWidth(),
+                color = ColorMuted,
+                style = MaterialTheme.typography.bodySmall,
+            )
             val remainder = customRemainder(form)
             Text(
                 if (remainder == null) "— remaining" else "${displayMoney(remainder)} remaining",

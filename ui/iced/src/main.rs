@@ -689,7 +689,7 @@ impl App {
             form_items.push(share_input("Bo", &self.form.bo, Message::BoChanged));
             form_items.push(share_input("Cy", &self.form.cy, Message::CyChanged));
             form_items.push(
-                text("Leave blank to exclude. Enter 20 for CHF 20 or 1/2 for half the remainder.")
+                text("Leave blank to exclude. Enter an amount (20 = CHF 20.00) or a ratio (1/2 = half the remainder).")
                     .size(12)
                     .color(MUTED)
                     .into(),
@@ -1317,7 +1317,7 @@ fn bottom_sheet<'a>(
     let mut content = Column::new().spacing(8);
     match sheet {
         Sheet::Payers => {
-            content = content.push(text("Paid by").size(16).font(bold()).color(INK));
+            content = content.push(text("Choose payer").size(16).font(bold()).color(INK));
             for name in PEOPLE {
                 let selected = form.payer == name;
                 let kind = if selected {
@@ -1341,7 +1341,7 @@ fn bottom_sheet<'a>(
             }
         }
         Sheet::Modes => {
-            content = content.push(text("Split").size(16).font(bold()).color(INK));
+            content = content.push(text("Choose split mode").size(16).font(bold()).color(INK));
             for (label, equal_mode) in [("Equally", true), ("Custom", false)] {
                 let selected = equal.is_some() == equal_mode;
                 content = content.push(action_button(

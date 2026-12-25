@@ -230,7 +230,7 @@ slint::slint! {
     component StatusLine inherits Rectangle {
         in property <string> text;
         in property <bool> status-ok;
-        in property <color> status-color: Colors.muted;
+        in property <color> status-color: root.status-ok ? Colors.positive : Colors.negative;
         min-height: 16px;
         HorizontalLayout {
             spacing: 4px;
@@ -360,7 +360,7 @@ slint::slint! {
             if root.page == "home": Target {
                 width: 48px;
                 horizontal-stretch: 0;
-                accessible-label: "Switch device from " + root.device;
+                accessible-label: "Switch device, current device " + root.device;
                 clicked => { root.switch-clicked(); }
                 Avatar {
                     x: 8px;
@@ -561,7 +561,10 @@ slint::slint! {
             border-width: editor.has-focus ? 2px : 1px;
             border-radius: 16px;
             HorizontalLayout {
-                padding: 16px;
+                padding-left: 16px;
+                padding-right: 16px;
+                padding-top: root.label != "" ? (root.big ? 30px : 22px) : 16px;
+                padding-bottom: root.label != "" ? 6px : 16px;
                 spacing: 8px;
                 Icon {
                     kind: root.icon;
@@ -593,6 +596,15 @@ slint::slint! {
                     edited => { root.edited(root.value); }
                 }
             }
+        }
+        // Persistent label, drawn inside the field outline like M3's floating label.
+        Text {
+            text: root.label;
+            visible: root.label != "";
+            x: 16px;
+            y: 6px;
+            font-size: 12px;
+            color: editor.has-focus ? Colors.focus : Colors.muted;
         }
     }
 
@@ -736,7 +748,7 @@ slint::slint! {
             VerticalLayout {
                 padding: 16px;
                 spacing: 12px;
-                Heading { text: root.kind == "payer" ? "Paid by" : "Split mode"; }
+                Heading { text: root.kind == "payer" ? "Choose payer" : "Choose split mode"; }
                 Flickable {
                     vertical-stretch: 1;
                     content-width: self.width;
@@ -1032,12 +1044,13 @@ slint::slint! {
                     edited(text) => { root.description-changed(text); }
                 }
                 VerticalLayout {
-                    spacing: 4px;
+                    spacing: 8px;
                     accessible-role: groupbox;
                     accessible-label: "Paid by " + root.form-payer + " and split " + (root.equal-split ? "equally" : "custom");
+                    // One phrase per row so narrow widths break between phrases, never inside one.
                     HorizontalLayout {
                         spacing: 8px;
-                        Body { text: "Paid by"; horizontal-stretch: 0; }
+                        Body { text: "Paid by"; horizontal-stretch: 0; vertical-alignment: center; }
                         Btn {
                             text: root.form-payer;
                             trailing-icon: "caret";
@@ -1045,10 +1058,11 @@ slint::slint! {
                             horizontal-stretch: 0;
                             clicked => { root.open-payer(); }
                         }
-                        Body { text: "and split"; horizontal-stretch: 0; }
                     }
                     HorizontalLayout {
                         alignment: start;
+                        spacing: 8px;
+                        Body { text: "and split"; horizontal-stretch: 0; vertical-alignment: center; }
                         Btn {
                             text: root.equal-split ? "equally" : "custom";
                             trailing-icon: "caret";
@@ -1099,7 +1113,7 @@ slint::slint! {
                         cy-color: root.cy-avatar;
                     }
                     Small { text: root.split-summary; color: Colors.ink; }
-                    StatusLine { text: root.running-total; status-ok: root.running-ok; status-color: root.running-ok ? Colors.positive : Colors.negative; }
+                    StatusLine { text: root.running-total; status-ok: root.running-ok; }
                     if root.empty-split: Small { text: "Select at least one participant."; color: Colors.error; }
                 }
                 if !root.equal-split: VerticalLayout {
@@ -1119,8 +1133,8 @@ slint::slint! {
                         value <=> root.form-cy;
                         edited(text) => { root.cy-changed(text); }
                     }
-                    Small { text: "Leave blank to exclude. Enter 20 for CHF 20 or 1/2 for half the remainder."; }
-                    StatusLine { text: root.remainder-text; status-ok: root.remainder-ok; status-color: root.remainder-ok ? Colors.positive : Colors.negative; }
+                    Small { text: "Leave blank to exclude. Enter an amount (20 = CHF 20.00) or a ratio (1/2 = half the remainder)."; }
+                    StatusLine { text: root.remainder-text; status-ok: root.remainder-ok; }
                 }
             }
         }
@@ -1147,7 +1161,7 @@ slint::slint! {
                     text: root.error-text;
                     dismiss => { root.dismiss-error(); }
                 }
-                if root.disputes.length == 0: EmptyState { text: "No conflicts on this device."; }
+                if root.disputes.length == 0: EmptyState { text: "No conflicts open"; }
                 for dispute[index] in root.disputes: Card {
                     gap: 8px;
                     card-color: Colors.warning-bg;
@@ -2163,7 +2177,7 @@ mod tests {
         assert_eq!(app.get_form_amount(), "bad");
         assert_eq!(
             app.get_error_text(),
-            "Check the CHF amount and shares. Fixed amounts must cover the total or ratios must split the remainder exactly."
+            "The shares don't add up to the expense total. Adjust the amounts or ratios until they match the total exactly."
         );
         app.invoke_dismiss_error();
         redraw();

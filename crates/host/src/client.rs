@@ -204,12 +204,12 @@ impl Client {
 
 fn explain(err: Error) -> String {
     let message = match err {
-        Error::Invalid => "Check the CHF amount and shares. Fixed amounts must cover the total or ratios must split the remainder exactly.",
-        Error::Stale => "The expense has changed. Review the latest versions and try again.",
-        Error::DuplicateId => "This change ID already exists.",
-        Error::Storage => "Storage unavailable. Check the local repositories and retry.",
-        Error::Corrupt => "Cannot read this trip’s history.",
-        Error::UnsupportedVersion => "Unsupported API version.",
+        Error::Invalid => "The shares don't add up to the expense total. Adjust the amounts or ratios until they match the total exactly.",
+        Error::Stale => "This expense changed since you opened it. Review the conflict, then try again.",
+        Error::DuplicateId => "This change was already applied.",
+        Error::Storage => "Couldn't save to local storage — the change wasn't saved. Try again.",
+        Error::Corrupt => "This trip's history can't be read — the saved data appears damaged.",
+        Error::UnsupportedVersion => "This trip was saved by a different app version and can't be opened here.",
     };
     message.into()
 }
@@ -403,6 +403,17 @@ fn summary(e: &Expense) -> String {
     )
 }
 
+/// Sentence-case display verb for the activity row; the wire format keeps `Kind`'s
+/// `Debug` spelling, only the rendered row changes.
+fn verb(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Create => "added",
+        Kind::Update => "updated",
+        Kind::Delete => "deleted",
+        Kind::Resolve => "resolved",
+    }
+}
+
 fn outcome(value: &Option<Expense>) -> String {
     value
         .as_ref()
@@ -503,7 +514,7 @@ fn render(snapshot: &Snapshot, viewer: Id) -> StoreResult<Screen> {
             values.push(outcome(&e.value));
             ActivityRow {
                 actor: name(e.by).into(),
-                verb: format!("{:?}", e.kind),
+                verb: verb(e.kind).into(),
                 summary: values.join(" → "),
                 pending: snapshot.pending.contains(&e.id),
             }
