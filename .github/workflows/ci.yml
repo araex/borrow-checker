@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, rewrite, poc/slint-crux]
+    branches: [main, rewrite, poc/slint-crux, mvp/slint-crux]
   pull_request:
 
 jobs:
