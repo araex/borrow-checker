@@ -1,4 +1,4 @@
-# BorrowChecker — rewrite (P1 POC: Slint + Crux)
+# BorrowChecker — rewrite (P1 MVP: Slint + Crux)
 
 Greenfield re-implementation per [docs/spec/](docs/spec/index.md) and
 [docs/architecture.md](docs/architecture.md). Technology choice: **P1** from
@@ -6,19 +6,25 @@ Greenfield re-implementation per [docs/spec/](docs/spec/index.md) and
 plus a **Crux** core called in-process from a Rust shell (no FFI, no webview,
 cargo-only toolchain).
 
-This branch (`poc/slint-crux`) is a proof of concept: a hello-world counter
-wired through the full Crux loop (Event → core → Effects → ViewModel → Slint UI),
-with persistence, desktop/Android/macOS targets, and CI. The project layout is
-meant to grow into the full app.
+This branch (`mvp/slint-crux`, on top of `poc/slint-crux`) is the **MVP**:
+a single-device app covering identity, ledgers, expenses (equal split),
+balances, manual settlements and member management — the full Crux loop
+(Event → core → Effects → ViewModel → Slint UI) with real domain logic,
+the spec's event envelope recorded on every change, and a JSON storage
+backend behind the full `Storage` trait. Spec coverage is tracked in
+[docs/spec/working/mvp-progress.md](docs/spec/working/mvp-progress.md).
 
 ## Layout
 
 ```
 ├── Cargo.toml            # workspace
 ├── core/                 # borrowchecker-core — Crux App (Event/Model/ViewModel/Effect), unit-tested, UI-free
+│   └── src/              #   lib.rs (app), domain.rs, accounting.rs, validation.rs
+├── storage/              # borrowchecker-storage — Storage trait (full backend contract)
+│   └── src/              #   lib.rs (trait + shared commit logic), json.rs (JsonFile), memory.rs (test adapter)
 ├── slint/                # borrowchecker-slint — Slint shell (cdylib+rlib) + desktop bin
-│   ├── ui/app.slint      # the UI, compiled by slint-build in build.rs
-│   └── src/lib.rs        # owns the Core, dispatches events, executes effects
+│   ├── ui/               # the UI (default Slint widget theme), compiled by slint-build
+│   └── src/lib.rs        # owns the Core, dispatches events, executes effects via storage
 ├── android/              # Gradle project (NativeActivity) packaging libborrowchecker_slint.so
 ├── scripts/build-android-apk.sh
 ├── .github/workflows/ci.yml
@@ -33,7 +39,7 @@ Data flow: `UI callback → Event → Core::process_event → Vec<Effect> → sh
 cargo run
 ```
 
-State persists to `$XDG_RUNTIME_DIR/borrowchecker/state.json`
+State (records + event history) persists to `$XDG_RUNTIME_DIR/borrowchecker/state.json`
 (falls back to the temp dir when unset).
 
 ## Run on Android (emulator or device)
@@ -57,11 +63,15 @@ minSdk 33 (API 33, per requirement R3), targetSdk 35.
 `cargo build`, xvfb smoke run), macOS (test + build), Android (APK build +
 emulator smoke test). Free on this public repository.
 
-## Out of scope for this POC
+## Out of scope for this MVP (see docs/spec/working/mvp-progress.md)
 
+- git-over-SSH sync backend and QR onboarding (the `Storage` trait already
+  covers pull/push/export/import; the JSON backend implements them as local no-ops)
+- FX conversion (expenses carry a `currency` field; EUR is the only option)
+- settlement optimization (manual `settlement.recorded` only)
+- history/conflict UI (the event envelope is stored and readable via
+  `Storage::read_history`; conflicts cannot arise without sync)
 - F-Droid / Flatpak packaging, release signing
-- git-over-SSH storage backend (the `Persist` effect currently writes a local JSON file)
-- real ledger domain logic (counter only)
 - LICENSE file (R11 still TBD). Note: Slint's royalty-free license (free for
   desktop/mobile/web targets) requires a "Made with Slint" attribution in the
   about dialog — add when the UI has one.
