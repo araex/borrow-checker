@@ -268,6 +268,54 @@ pub(crate) struct ManagementContinuation {
     pub draft_revision: u64,
 }
 
+fn record_management_outcome(
+    model: &mut Model,
+    pending: &ManagementContinuation,
+    outcome: ManagementOutcome,
+) {
+    model.session.management_outcome = Some(ManagementOutcomeVm {
+        change_id: pending.change_id,
+        kind: pending.kind,
+        target_id: pending.target_id,
+        entity_id: pending.entity_id,
+        created_entity_ids: pending.created_entity_ids.clone(),
+        draft_revision: pending.draft_revision,
+        outcome,
+    });
+}
+
+fn clear_selection_save(model: &mut Model, change_id: Uuid) {
+    if model
+        .session
+        .selection_save
+        .is_some_and(|pending| pending.change_id == change_id)
+    {
+        model.session.selection_save = None;
+        model.session.selection_save_error = None;
+    }
+}
+
+fn confirmed_save_error(model: &mut Model, operation: &PersistOperation) -> String {
+    let selection = model
+        .session
+        .selection_save
+        .filter(|pending| pending.change_id == operation.change_id);
+    if let Some(selection) = selection {
+        let name = operation
+            .model
+            .ledgers
+            .iter()
+            .find(|ledger| ledger.id == selection.ledger_id)
+            .map(|ledger| ledger.display_name.as_str())
+            .unwrap_or("Unknown group");
+        let message = format!("Opened {name}, but couldn't save your selection. Try again.");
+        model.session.selection_save_error = Some(message.clone());
+        message
+    } else {
+        SAVE_ERROR.to_string()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RemoveRejection {
     pub ledger_id: Uuid,
@@ -284,6 +332,12 @@ enum DeferredAction {
         picked_version_id: Option<Uuid>,
         kind: ResolveKind,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SelectionSave {
+    pub change_id: Uuid,
+    pub ledger_id: Uuid,
 }
 
 /// Device-local session state (navigation, selection, form drafts).
@@ -369,6 +423,14 @@ pub struct Session {
     /// Identity/group/membership publication deferred until matching ack.
     #[serde(skip)]
     pub(crate) pending_management: Option<ManagementContinuation>,
+    /// Last correlated management completion, consumed by the shell by change ID.
+    #[serde(skip)]
+    pub(crate) management_outcome: Option<ManagementOutcomeVm>,
+    /// Destination whose session-selection write is in flight or recovering.
+    #[serde(skip)]
+    pub(crate) selection_save: Option<SelectionSave>,
+    #[serde(skip)]
+    pub(crate) selection_save_error: Option<String>,
     /// Dispute removal deferred until save acknowledgement.
     #[serde(skip)]
     pub pending_resolve: Option<DeferredResolve>,
@@ -1017,6 +1079,7 @@ fn mark_saving(model: &mut Model, operation: &mut PersistOperation) {
     model.session.active_operation = Some(Box::new(operation.clone()));
     model.session.save_state = SaveState::Saving { change_id };
     model.session.recovery_error = None;
+    model.session.selection_save_error = None;
 }
 
 fn save_candidate(model: &Model, change_id: Uuid) -> Option<PersistOperation> {
@@ -1230,6 +1293,7 @@ fn domain_change_with_id(
                 });
             }
             DeferredAction::Management(continuation) => {
+                model.session.management_outcome = None;
                 if continuation.kind == ManagementOperationKind::CreateGroup {
                     // The live creation draft remains editable until ack; only
                     // the persisted candidate starts with a clean draft.
@@ -1435,6 +1499,21 @@ fn persist_only(model: &mut Model) -> Command<Effect, Event> {
     render::render().then(persist_command(operation))
 }
 
+/// Persist only the session selection after a verified destination read.
+fn persist_selection(model: &mut Model, ledger_id: Uuid) -> Command<Effect, Event> {
+    let command = persist_only(model);
+    let change_id = model
+        .session
+        .active_save
+        .expect("persist_only installs an active change ID");
+    model.session.selection_save = Some(SelectionSave {
+        change_id,
+        ledger_id,
+    });
+    model.session.selection_save_error = None;
+    command
+}
+
 fn publish_staged_candidate(model: &mut Model, operation: &PersistOperation) {
     model.entities = operation.model.entities.clone();
     model.ledgers = operation.model.ledgers.clone();
@@ -1476,6 +1555,7 @@ fn acknowledge_save(
         .pending_management
         .as_ref()
         .is_some_and(|pending| pending.change_id == change_id);
+    clear_selection_save(model, change_id);
     model.version = version;
     observe_authoritative_version(model, version);
     if publish_staged && let Some(operation) = staged_candidate {
@@ -1585,6 +1665,7 @@ fn acknowledge_save(
                 announcement = Some(format!("{} was removed from {}.", person_name, group_name));
             }
         }
+        record_management_outcome(model, &pending, ManagementOutcome::Published);
     }
     if resolve_matches {
         let pending = model.session.pending_resolve.take().expect("matched above");
@@ -1798,6 +1879,11 @@ fn open_draft_membership_error(model: &Model) -> Option<String> {
     validation::draft_membership_error(model, ledger_id, &model.session.draft)
 }
 
+fn refresh_open_draft_error(model: &mut Model) {
+    let error = open_draft_membership_error(model);
+    model.session.draft.error = error;
+}
+
 fn mark_draft_open(model: &mut Model) {
     if model.session.screen == Screen::Editor {
         model.session.draft_open = Some(model.session.editing_expense);
@@ -1952,6 +2038,9 @@ fn reconcile_loaded_model(model: &mut Model, loaded: Model, attempt_id: u64) -> 
     model.session.new_ledger_revision = previous.new_ledger_revision;
     model.session.pending_nav = previous.pending_nav;
     model.session.pending_management = previous.pending_management;
+    model.session.management_outcome = previous.management_outcome;
+    model.session.selection_save = previous.selection_save;
+    model.session.selection_save_error = previous.selection_save_error;
     model.session.pending_resolve = previous.pending_resolve;
     model.session.pending_ledger = previous.pending_ledger;
     model.session.failed_ledger = previous.failed_ledger;
@@ -1997,11 +2086,29 @@ fn reconcile_loaded_model(model: &mut Model, loaded: Model, attempt_id: u64) -> 
                 .pending_nav
                 .take()
                 .filter(|pending| pending.change_id != change_id);
+            let retired_management = model
+                .session
+                .pending_management
+                .as_ref()
+                .filter(|pending| pending.change_id == change_id)
+                .cloned();
             model.session.pending_management = model
                 .session
                 .pending_management
                 .take()
                 .filter(|pending| pending.change_id != change_id);
+            if let Some(pending) = retired_management {
+                record_management_outcome(
+                    model,
+                    &pending,
+                    if action == ReconcileAction::Cancel {
+                        ManagementOutcome::Cancelled
+                    } else {
+                        ManagementOutcome::Retired
+                    },
+                );
+            }
+            clear_selection_save(model, change_id);
             model.session.pending_resolve = model
                 .session
                 .pending_resolve
@@ -2180,7 +2287,8 @@ impl App for BorrowChecker {
                         clear_attempt(model);
                         model.session.active_save = None;
                         model.session.active_operation = None;
-                        model.session.recovery_error = Some(SAVE_ERROR.to_string());
+                        let message = confirmed_save_error(model, &operation);
+                        model.session.recovery_error = Some(message);
                         model.session.pending_retry = Some(Box::new(operation));
                         model.session.save_state = SaveState::RetryRequired { change_id };
                         // Resolve mutations leave the dispute visible while pending.
@@ -2272,7 +2380,8 @@ impl App for BorrowChecker {
                     }
                     SaveOutcome::Absent if storage_version == candidate.expected_version => {
                         model.session.save_state = SaveState::RetryRequired { change_id };
-                        model.session.recovery_error = Some(SAVE_ERROR.to_string());
+                        let message = confirmed_save_error(model, &candidate);
+                        model.session.recovery_error = Some(message);
                         render::render()
                     }
                     SaveOutcome::Absent => {
@@ -2556,7 +2665,8 @@ impl App for BorrowChecker {
                         .collect();
                     model.session.screen = Screen::GroupDetail;
                     // Only now is the partial model safe to merge and persist.
-                    persist_only(model)
+                    // Keep the destination even if this session-only write fails.
+                    persist_selection(model, ledger_id)
                 } else {
                     // A newer switch superseded this response.
                     render::render()
@@ -2775,6 +2885,7 @@ impl App for BorrowChecker {
                     model.session.error = Some(format!("{name} is already in this group."));
                     return render::render();
                 }
+                model.session.error = None;
                 let continuation = ManagementContinuation {
                     change_id: Uuid::new_v4(),
                     kind: ManagementOperationKind::AddMember,
@@ -3065,6 +3176,7 @@ impl App for BorrowChecker {
             }
             Event::SetDraftPayer(id) => {
                 model.session.draft.paid_by = id;
+                refresh_open_draft_error(model);
                 bump_draft_revision(model);
                 render::render()
             }
@@ -3072,8 +3184,10 @@ impl App for BorrowChecker {
                 if model.session.draft.split_mode != split_mode
                     && let Some(message) = open_draft_membership_error(model)
                 {
-                    // Do not materialize either representation over stale
-                    // values. Repair in the current mode before converting.
+                    // Switching is allowed while impacted, but never materialize
+                    // one representation over stale values in the other. Save
+                    // remains blocked until every impact is explicitly repaired.
+                    model.session.draft.split_mode = split_mode;
                     model.session.draft.error = Some(message);
                     bump_draft_revision(model);
                     return render::render();
@@ -3097,8 +3211,21 @@ impl App for BorrowChecker {
                     }
                 } else {
                     model.session.draft.split_among.retain(|p| *p != id);
+                    let stale_membership = model.session.current_ledger.is_some_and(|ledger_id| {
+                        !editable_participants(model, ledger_id).contains(&id)
+                    });
+                    if stale_membership {
+                        // Explicit deselection repairs both representations of a
+                        // removed person without choosing a replacement share.
+                        model
+                            .session
+                            .draft
+                            .custom
+                            .retain(|share| share.entity_id != id);
+                    }
                 }
                 dedup_draft(&mut model.session.draft);
+                refresh_open_draft_error(model);
                 bump_draft_revision(model);
                 render::render()
             }
@@ -3119,15 +3246,30 @@ impl App for BorrowChecker {
                         .push(CustomShareDraft { entity_id, input });
                 }
                 dedup_draft(&mut model.session.draft);
+                refresh_open_draft_error(model);
                 bump_draft_revision(model);
                 render::render()
             }
             Event::RemoveDraftCustomRow { entity_id } => {
+                // Explicit row removal is also an explicit equal-selection repair,
+                // so either mode can resolve the same stale membership.
                 model
                     .session
                     .draft
                     .custom
                     .retain(|share| share.entity_id != entity_id);
+                let stale_membership = model.session.current_ledger.is_some_and(|ledger_id| {
+                    !editable_participants(model, ledger_id).contains(&entity_id)
+                });
+                if stale_membership {
+                    model
+                        .session
+                        .draft
+                        .split_among
+                        .retain(|id| *id != entity_id);
+                }
+                dedup_draft(&mut model.session.draft);
+                refresh_open_draft_error(model);
                 bump_draft_revision(model);
                 render::render()
             }
@@ -7475,5 +7617,107 @@ mod tests {
             checked: false,
         });
         assert!(!core.view().editor.can_save);
+    }
+
+    #[test]
+    fn selection_save_failure_has_typed_copy_and_retries_only_the_session_write() {
+        let core = setup_two_entities();
+        let first = core.view().ledgers[0].id;
+        core.process_event(Event::RenameLedger {
+            ledger_id: first,
+            new_display_name: "First".to_string(),
+        });
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        core.process_event(Event::SetNewLedgerName("Second".to_string()));
+        for id in [ana, bo] {
+            core.process_event(Event::ToggleNewLedgerParticipant { id, checked: true });
+        }
+        core.process_event(Event::CreateLedger);
+        let second = core.view().ledgers[1].id;
+        assert_eq!(core.view().group.unwrap().id, second);
+
+        let effects = core.process_event_raw(Event::SwitchLedger(first));
+        let generation = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::ReadLedger(operation) => Some(operation.operation.generation),
+                _ => None,
+            })
+            .unwrap();
+        let operation = raw_persist_effects(
+            &core,
+            Event::LedgerLoaded {
+                ledger_id: first,
+                generation,
+                data: LedgerData {
+                    expenses: vec![],
+                    settlements: vec![],
+                },
+            },
+        )
+        .remove(0);
+        assert!(operation.events.is_empty());
+        assert_eq!(core.view().group.unwrap().id, first);
+
+        core.process_event(save_failed(&core, &operation));
+        let vm = core.view();
+        assert_eq!(
+            vm.group.unwrap().id,
+            first,
+            "the verified destination is retained"
+        );
+        assert_eq!(
+            vm.selection_save_error.as_deref(),
+            Some("Opened First, but couldn't save your selection. Try again.")
+        );
+        assert_eq!(vm.recovery_message, vm.selection_save_error);
+
+        let retry = raw_persist_effects(&core, Event::RetrySave).remove(0);
+        assert_same_frozen_change(&retry, &operation);
+        assert!(retry.events.is_empty());
+        core.process_event(save_succeeded(&core, &retry));
+        assert_eq!(core.view().selection_save_error, None);
+        assert_eq!(core.view().recovery_message, None);
+    }
+
+    #[test]
+    fn management_outcome_distinguishes_published_from_cancelled() {
+        let core = setup_two_entities();
+        let ledger_id = core.view().ledgers[0].id;
+        let published = raw_persist_effects(
+            &core,
+            Event::RenameLedger {
+                ledger_id,
+                new_display_name: "Renamed".to_string(),
+            },
+        )
+        .remove(0);
+        core.process_event(save_succeeded(&core, &published));
+        let outcome = core.view().management_outcome.unwrap();
+        assert_eq!(outcome.change_id, published.change_id);
+        assert_eq!(outcome.kind, ManagementOperationKind::RenameGroup);
+        assert_eq!(outcome.target_id, ledger_id);
+        assert_eq!(outcome.outcome, ManagementOutcome::Published);
+
+        let authoritative = published.model.clone();
+        let stale = raw_persist_effects(
+            &core,
+            Event::RenameLedger {
+                ledger_id,
+                new_display_name: "Stale".to_string(),
+            },
+        )
+        .remove(0);
+        assert_eq!(core.view().management_outcome, None);
+        core.process_event(save_failed(&core, &stale));
+        core.process_event_raw(Event::CancelSave);
+        core.process_event(reconciled(&core, authoritative));
+
+        let outcome = core.view().management_outcome.unwrap();
+        assert_eq!(outcome.change_id, stale.change_id);
+        assert_eq!(outcome.kind, ManagementOperationKind::RenameGroup);
+        assert_eq!(outcome.outcome, ManagementOutcome::Cancelled);
+        assert_eq!(core.view().group.unwrap().display_name, "Renamed");
     }
 }

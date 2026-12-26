@@ -9,12 +9,14 @@ slint::include_modules!();
 mod persist;
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use borrowchecker_core::domain::{Screen, SplitMode};
 use borrowchecker_core::{
-    BalanceDirection, BorrowChecker, Effect, EntityVm, Event, HeaderKind, SaveFailure, SaveOutcome,
-    ViewModel, YourShareKind,
+    BalanceDirection, BorrowChecker, Effect, EntityVm, Event, GroupSettingsMemberVm, HeaderKind,
+    ManagementOperationKind, ManagementOutcome, ManagementOutcomeVm, ParticipantOptionVm,
+    RecoveryAction, SaveFailure, SaveOutcome, SaveState, StagedPersonVm, ViewModel, YourShareKind,
 };
 use borrowchecker_storage::{JsonFile, LookupOutcome, StorageError};
 use crux_core::Core;
@@ -23,12 +25,26 @@ use uuid::Uuid;
 
 #[doc(hidden)]
 pub type SharedCore = Rc<RefCell<Core<BorrowChecker>>>;
+#[derive(Clone, Default)]
+struct ManagementFormState {
+    rename_value: String,
+    rename_active: bool,
+    rename_editor_open: bool,
+    add_person_name: String,
+    add_person_search: String,
+    add_person_editor_open: bool,
+}
+
 #[doc(hidden)]
 pub struct FormContext {
     page: String,
     editing: String,
     equal_split: bool,
     recovery_toast: Option<String>,
+    management: HashMap<String, ManagementFormState>,
+    group_id: String,
+    custom_rows: Vec<String>,
+    handled_management_outcome: Option<Uuid>,
 }
 
 impl FormContext {
@@ -38,6 +54,10 @@ impl FormContext {
             editing: String::new(),
             equal_split: true,
             recovery_toast: None,
+            management: HashMap::new(),
+            group_id: String::new(),
+            custom_rows: Vec::new(),
+            handled_management_outcome: None,
         }
     }
 }
@@ -45,6 +65,8 @@ impl FormContext {
 fn page_for_screen(screen: Screen) -> &'static str {
     match screen {
         Screen::Onboarding => "onboarding",
+        Screen::GroupNew => "group-new",
+        Screen::GroupSettings => "group-settings",
         Screen::Editor => "editor",
         Screen::Dispute => "review",
         // Groups/Me/Settle/Friends/Activity remain core-compatible headless
@@ -53,9 +75,23 @@ fn page_for_screen(screen: Screen) -> &'static str {
     }
 }
 
+fn management_kind_name(kind: ManagementOperationKind) -> &'static str {
+    match kind {
+        ManagementOperationKind::SelectIdentity => "SelectIdentity",
+        ManagementOperationKind::CreateIdentity => "CreateIdentity",
+        ManagementOperationKind::CreateGroup => "CreateGroup",
+        ManagementOperationKind::RenameGroup => "RenameGroup",
+        ManagementOperationKind::AddMember => "AddMember",
+        ManagementOperationKind::AddPersonToGroup => "AddPersonToGroup",
+        ManagementOperationKind::RemoveMember => "RemoveMember",
+    }
+}
+
 fn screen_for_page(page: &str) -> Screen {
     match page {
         "onboarding" => Screen::Onboarding,
+        "group-new" => Screen::GroupNew,
+        "group-settings" => Screen::GroupSettings,
         "editor" => Screen::Editor,
         "review" => Screen::Dispute,
         _ => Screen::GroupDetail,
@@ -97,6 +133,11 @@ fn avatar_color(index: u8) -> slint::Color {
 }
 
 fn entity_item(entity: &EntityVm) -> EntityItem {
+    let display_label = if entity.removed {
+        format!("{} (removed)", entity.display_name)
+    } else {
+        entity.display_name.clone()
+    };
     EntityItem {
         id: ss(entity.id.to_string()),
         name: ss(entity.display_name.clone()),
@@ -104,6 +145,9 @@ fn entity_item(entity: &EntityVm) -> EntityItem {
         avatar_color: avatar_color(entity.color_index),
         removed: entity.removed,
         selected: entity.is_selected,
+        action_label: ss(entity.action_label.clone()),
+        display_label: ss(display_label.clone()),
+        accessible_label: ss(display_label),
     }
 }
 
@@ -114,6 +158,56 @@ fn participant_item(id: Uuid, name: &str, checked: bool, color_index: u8) -> Par
         initial: initial(name),
         avatar_color: avatar_color(color_index),
         checked,
+        accessible_label: ss(name),
+        valid: true,
+        impact: ss(""),
+    }
+}
+
+fn new_group_participant_item(participant: &ParticipantOptionVm) -> NewGroupParticipantItem {
+    NewGroupParticipantItem {
+        id: ss(participant.id.to_string()),
+        name: ss(participant.display_name.clone()),
+        label: ss(participant.label.clone()),
+        initial: initial(&participant.display_name),
+        avatar_color: avatar_color(participant.color_index),
+        checked: participant.checked,
+        locked: participant.locked,
+        is_self: participant.is_self,
+    }
+}
+
+fn staged_person_item(person: &StagedPersonVm) -> StagedPersonItem {
+    StagedPersonItem {
+        id: ss(person.temp_id.to_string()),
+        name: ss(person.display_name.clone()),
+        initial: initial(&person.display_name),
+        avatar_color: avatar_color(person.color_index),
+        checked: person.checked,
+        edit_label: ss(person.edit_label.clone()),
+    }
+}
+
+fn settings_member_item(vm: &ViewModel, member: &GroupSettingsMemberVm) -> SettingsMemberItem {
+    SettingsMemberItem {
+        id: ss(member.id.to_string()),
+        name: ss(member.display_name.clone()),
+        group_name: ss(vm
+            .group_settings
+            .group
+            .as_ref()
+            .map(|group| group.display_name.clone())
+            .unwrap_or_default()),
+        label: ss(member.label.clone()),
+        initial: initial(&member.display_name),
+        avatar_color: avatar_color(member.color_index),
+        is_self: member.is_self,
+        can_remove: member.can_remove,
+        removal_reason: ss(member.removal_reason_text.clone().unwrap_or_default()),
+        removal_scope: ss(member.removal_scope.clone()),
+        manage_label: ss(member.manage_label.clone()),
+        remove_label: ss(member.remove_label.clone()),
+        draft_warning: ss(member.draft_warning.clone()),
     }
 }
 
@@ -155,6 +249,10 @@ fn expense_item(expense: &borrowchecker_core::ExpenseRowVm) -> ExpenseItem {
         share_text,
         share_lent,
         approximate,
+        accessible_label: ss(format!(
+            "{} · {} · {}",
+            expense.description, expense.meta, expense.total_text
+        )),
     }
 }
 
@@ -179,6 +277,8 @@ fn activity_item(activity: &borrowchecker_core::ActivityVm) -> ActivityItem {
         summary: ss(activity.summary.clone()),
         text: ss(activity.text.clone()),
         pending: activity.pending,
+        pending_label: ss(if activity.pending { "Pending" } else { "" }),
+        pending_count_text: ss(if activity.pending { "1" } else { "0" }),
     }
 }
 
@@ -198,15 +298,24 @@ fn dispute_item(dispute: &borrowchecker_core::DisputeVm) -> DisputeItem {
         choices: mrc(dispute
             .choices
             .iter()
-            .map(|choice| ChoiceItem {
-                version: ss(choice.version_id.to_string()),
-                author: ss(choice.author_name.clone()),
-                time: ss(choice.time_text.clone()),
-                amount: ss(choice.amount_text.clone().unwrap_or_default()),
-                summary: ss(choice.summary.clone()),
-                avatar_color: avatar_color(choice.color_index),
-                initial: initial(&choice.author_name),
-                is_deleted: choice.amount_text.is_none(),
+            .map(|choice| {
+                let meta_label = format!("{} · {}", choice.author_name, choice.time_text);
+                let accessible_label = match &choice.amount_text {
+                    Some(amount) => format!("{} · {} · {}", meta_label, choice.summary, amount),
+                    None => format!("{} · {}", meta_label, choice.summary),
+                };
+                ChoiceItem {
+                    version: ss(choice.version_id.to_string()),
+                    author: ss(choice.author_name.clone()),
+                    time: ss(choice.time_text.clone()),
+                    amount: ss(choice.amount_text.clone().unwrap_or_default()),
+                    summary: ss(choice.summary.clone()),
+                    avatar_color: avatar_color(choice.color_index),
+                    initial: initial(&choice.author_name),
+                    is_deleted: choice.amount_text.is_none(),
+                    accessible_label: ss(accessible_label),
+                    meta_label: ss(meta_label),
+                }
             })
             .collect()),
         selected: ss(dispute.picked.map(|id| id.to_string()).unwrap_or_default()),
@@ -223,6 +332,7 @@ fn custom_share_item(share: &borrowchecker_core::CustomShareVm) -> CustomShareIt
         valid: share.valid,
         impact: ss(share.impact.clone().unwrap_or_default()),
         remove_label: ss(share.remove_label.clone()),
+        field_label: ss(format!("{} share", share.name)),
     }
 }
 
@@ -258,6 +368,29 @@ fn set_editor_view(ui: &AppWindow, vm: &ViewModel) {
                 .map(|option| option.display_name.clone())
         })
         .unwrap_or_else(|| "Choose payer".to_string());
+    let currency = if editor.currency.is_empty() {
+        vm.group
+            .as_ref()
+            .map(|group| group.currency.clone())
+            .unwrap_or_else(|| "EUR".to_string())
+    } else {
+        editor.currency.clone()
+    };
+    let split_name = if editor.split_mode == SplitMode::Equal {
+        "equally"
+    } else {
+        "custom"
+    };
+    ui.set_amount_field_label(ss(format!("Amount in {currency}")));
+    ui.set_payer_button_label(ss(format!("Paid by {payer_name}")));
+    ui.set_split_mode_button_label(ss(format!("and split {split_name}")));
+    ui.set_split_mode_equal_label(ss("and split equally"));
+    ui.set_split_mode_custom_label(ss("and split custom"));
+    ui.set_editor_split_accessible_label(ss(format!(
+        "Paid by {payer_name} and split {split_name}"
+    )));
+    ui.set_editor_split_equal_label(ss(format!("Paid by {payer_name} and split equally")));
+    ui.set_editor_split_custom_label(ss(format!("Paid by {payer_name} and split custom")));
     ui.set_editing_version(ss(editor
         .editing
         .map(|id| id.to_string())
@@ -267,12 +400,16 @@ fn set_editor_view(ui: &AppWindow, vm: &ViewModel) {
         .payer_options
         .iter()
         .map(|option| {
-            participant_item(
+            let mut item = participant_item(
                 option.id,
                 &option.display_name,
                 option.checked,
                 option.color_index,
-            )
+            );
+            item.accessible_label = ss(format!("Payer {}", option.display_name));
+            item.valid = option.valid;
+            item.impact = ss(option.impact.clone().unwrap_or_default());
+            item
         })
         .collect()));
     ui.set_form_payer_id(ss(editor
@@ -285,12 +422,15 @@ fn set_editor_view(ui: &AppWindow, vm: &ViewModel) {
         .equal_participants
         .iter()
         .map(|option| {
-            participant_item(
+            let mut item = participant_item(
                 option.id,
                 &option.display_name,
                 option.checked,
                 option.color_index,
-            )
+            );
+            item.valid = option.valid;
+            item.impact = ss(option.impact.clone().unwrap_or_default());
+            item
         })
         .collect()));
     ui.set_empty_split(editor.split_mode == SplitMode::Equal && !editor.can_save);
@@ -325,26 +465,143 @@ fn set_editor_view(ui: &AppWindow, vm: &ViewModel) {
         .collect()));
 }
 
+fn has_new_group_draft(ui: &AppWindow, vm: &ViewModel) -> bool {
+    vm.group_new.has_meaningful_draft
+        || ui.get_new_group_person_draft_active()
+        || !ui.get_new_group_person_name().trim().is_empty()
+}
+
+fn sync_management_form_context(ui: &AppWindow, vm: &ViewModel, context: &RefCell<FormContext>) {
+    let new_group_id = vm
+        .group_settings
+        .group
+        .as_ref()
+        .map(|group| group.id.to_string())
+        .unwrap_or_default();
+    if ui.get_settings_group_id().as_str() == new_group_id {
+        return;
+    }
+    let old_rename_id = ui.get_rename_group_id().to_string();
+    let old_add_person_id = ui.get_add_person_group_id().to_string();
+    let restored = {
+        let mut context = context.borrow_mut();
+        if !old_rename_id.is_empty() && old_rename_id != new_group_id {
+            let state = context.management.entry(old_rename_id).or_default();
+            state.rename_value = ui.get_rename_draft_value().to_string();
+            state.rename_active = ui.get_rename_draft_active();
+            state.rename_editor_open = ui.get_rename_editor_open();
+        }
+        if !old_add_person_id.is_empty() && old_add_person_id != new_group_id {
+            let state = context.management.entry(old_add_person_id).or_default();
+            state.add_person_name = ui.get_add_person_name().to_string();
+            state.add_person_search = ui.get_add_person_search().to_string();
+            state.add_person_editor_open = ui.get_add_person_editor_open();
+        }
+        context.management.get(&new_group_id).cloned()
+    };
+
+    ui.set_rename_group_id(ss(new_group_id.clone()));
+    ui.set_add_person_group_id(ss(new_group_id.clone()));
+    ui.set_settings_rename_error(ss(""));
+    ui.set_add_person_error(ss(""));
+    if let Some(state) = restored {
+        ui.set_rename_draft_value(ss(state.rename_value.clone()));
+        ui.set_rename_draft_active(state.rename_active);
+        ui.set_rename_editor_open(state.rename_active && state.rename_editor_open);
+        if state.rename_active {
+            update_rename_local(ui, vm, &state.rename_value);
+        } else {
+            ui.set_settings_can_save_rename(false);
+            ui.set_settings_duplicate_message(ss(""));
+            ui.set_settings_duplicate_open_id(ss(""));
+            ui.set_settings_has_multiple_duplicates(false);
+        }
+        ui.set_add_person_editor_open(state.add_person_editor_open);
+        ui.set_add_person_search(ss(state.add_person_search));
+        update_add_person_name(ui, vm, &state.add_person_name);
+    } else {
+        ui.set_rename_draft_value(ss(vm
+            .group_settings
+            .group
+            .as_ref()
+            .map(|group| group.display_name.clone())
+            .unwrap_or_default()));
+        ui.set_rename_draft_active(false);
+        ui.set_rename_editor_open(false);
+        ui.set_settings_can_save_rename(false);
+        ui.set_settings_duplicate_message(ss(""));
+        ui.set_settings_duplicate_open_id(ss(""));
+        ui.set_settings_has_multiple_duplicates(false);
+        ui.set_add_person_editor_open(false);
+        ui.set_add_person_search(ss(""));
+        update_add_person_name(ui, vm, "");
+    }
+}
+
 fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormContext>) {
+    let verified_group_id = vm
+        .group
+        .as_ref()
+        .map(|group| group.id.to_string())
+        .unwrap_or_default();
+    {
+        let mut context = last_form_context.borrow_mut();
+        if !verified_group_id.is_empty() && context.group_id != verified_group_id {
+            // Only a verified loaded/acknowledged destination resets Home.
+            ui.set_tab(0);
+            ui.set_home_scroll_offset(0.0);
+        }
+        context.group_id = verified_group_id;
+    }
+    sync_management_form_context(ui, vm, last_form_context);
     let page = page_for_screen(vm.screen);
     if ui.get_page().as_str() != page {
         ui.set_sheet(ss(""));
     }
     ui.set_page(ss(page));
     ui.set_pending(i32::try_from(vm.pending).unwrap_or(i32::MAX));
-    let error_text = if vm.recovery_action.is_some() {
+    let recovery_visible = vm.recovery_action.is_some()
+        || matches!(
+            vm.save_state,
+            SaveState::CheckingOutcome { .. }
+                | SaveState::Reconciling { .. }
+                | SaveState::IntegrityError { .. }
+        );
+    let error_text = if recovery_visible {
         vm.recovery_message.clone().or_else(|| vm.error.clone())
     } else {
         vm.error.clone()
     };
     ui.set_error_text(ss(error_text.unwrap_or_default()));
     ui.set_error_retry_visible(vm.recovery_action.is_some());
+    ui.set_save_pending(matches!(vm.save_state, SaveState::Saving { .. }));
+    ui.set_write_locked(vm.save_state != SaveState::Idle || vm.loading_ledger);
+    ui.set_recovery_retry_label(ss(match vm.recovery_action {
+        Some(RecoveryAction::RetrySave) => "Retry save",
+        Some(RecoveryAction::CheckSaveOutcome) | Some(RecoveryAction::ReloadModel) | None => {
+            "Retry"
+        }
+    }));
+    let operation = vm.management_operation.as_ref();
+    ui.set_recovery_operation_kind(ss(operation
+        .map(|operation| management_kind_name(operation.kind))
+        .unwrap_or("")));
+    ui.set_recovery_target_id(ss(operation
+        .map(|operation| operation.target_id.to_string())
+        .unwrap_or_default()));
+    ui.set_recovery_entity_id(ss(operation
+        .and_then(|operation| operation.entity_id)
+        .map(|id| id.to_string())
+        .unwrap_or_default()));
+    ui.set_recovery_change_id(ss(operation
+        .map(|operation| operation.change_id.to_string())
+        .unwrap_or_default()));
 
     // Status/review copy without an available action uses the toast, not a
     // stale Retry banner. Track it separately from ordinary notifications.
     {
         let mut context = last_form_context.borrow_mut();
-        if vm.recovery_action.is_none() && vm.error.is_none() {
+        if !recovery_visible && vm.error.is_none() {
             match (&context.recovery_toast, &vm.recovery_message) {
                 (Some(previous), Some(message)) if previous == message => {}
                 (_, Some(message)) => {
@@ -382,9 +639,18 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
     ui.set_identity_inputs_locked(vm.identity_inputs_locked);
     ui.set_cancel_save_visible(vm.can_cancel_save);
     ui.set_debug(cfg!(debug_assertions));
+    ui.set_has_groups(!vm.ledgers.is_empty());
+    let has_new_group_draft = has_new_group_draft(ui, vm);
+    ui.set_new_group_action_label(ss(if has_new_group_draft {
+        "Resume new group"
+    } else {
+        "New group"
+    }));
+    ui.set_has_new_group_draft(has_new_group_draft);
 
     let group = vm.group.as_ref();
     ui.set_has_group(group.is_some());
+    ui.set_expense_action_enabled(group.is_some_and(|group| !group.participants.is_empty()));
     ui.set_group_title(ss(group
         .map(|group| group.display_name.clone())
         .unwrap_or_else(|| "Choose group".to_string())));
@@ -409,11 +675,34 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
                 .join(" · ")
         })
         .unwrap_or_default()));
+    let participant_count = group.map_or(0, |group| group.participants.len());
+    let overflow = participant_count.saturating_sub(3);
+    ui.set_participant_overflow(ss(if overflow > 0 {
+        format!("+{overflow}")
+    } else {
+        String::new()
+    }));
+    ui.set_participant_overflow_label(ss(match overflow {
+        0 => String::new(),
+        1 => "1 more member".to_string(),
+        count => format!("{count} more members"),
+    }));
+    ui.set_empty_expenses_text(ss(
+        if group.is_some_and(|group| group.participants.is_empty()) {
+            "No expenses yet."
+        } else {
+            "No expenses yet — tap + to add one"
+        },
+    ));
+    ui.set_pending_label(ss(format!("{} pending", vm.pending)));
+    ui.set_pending_count_text(ss(vm.pending.to_string()));
+    ui.set_selection_save_error(ss(vm.selection_save_error.clone().unwrap_or_default()));
     ui.set_participants(mrc(group
         .map(|group| {
             group
                 .participants
                 .iter()
+                .take(3)
                 .map(|participant| {
                     participant_item(
                         participant.id,
@@ -446,15 +735,165 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
     ui.set_selected_entity_name(ss(vm.selected_entity_name.clone()));
     ui.set_ledgers(mrc(vm.ledgers.iter().map(ledger_item).collect()));
 
+    let new_group = &vm.group_new;
+    ui.set_new_group_name(ss(new_group.name.clone()));
+    ui.set_new_group_can_create(new_group.can_create);
+    ui.set_new_group_name_error(ss(new_group.name_error.clone().unwrap_or_default()));
+    ui.set_new_group_members_error(ss(new_group.members_error.clone().unwrap_or_default()));
+    ui.set_new_group_person_error(ss(new_group.person_error.clone().unwrap_or_default()));
+    if !ui.get_new_group_person_editor_open() {
+        ui.set_new_group_person_match_id(ss(""));
+        ui.set_new_group_person_match_label(ss(""));
+    }
+    ui.set_new_group_members_hint(ss(new_group.members_hint.clone()));
+    ui.set_new_group_selection_hint(ss(new_group.selection_hint.clone()));
+    ui.set_new_group_participants(mrc(new_group
+        .participants
+        .iter()
+        .map(new_group_participant_item)
+        .collect()));
+    ui.set_staged_people(mrc(new_group
+        .staged_people
+        .iter()
+        .map(staged_person_item)
+        .collect()));
+    if let Some(duplicate) = &new_group.duplicate_group {
+        ui.set_new_group_duplicate_message(ss(duplicate.message.clone()));
+        ui.set_new_group_duplicate_open_id(ss(duplicate
+            .open_existing_group
+            .map(|id| id.to_string())
+            .unwrap_or_default()));
+        ui.set_new_group_has_multiple_duplicates(duplicate.matches.len() > 1);
+    } else {
+        ui.set_new_group_duplicate_message(ss(""));
+        ui.set_new_group_duplicate_open_id(ss(""));
+        ui.set_new_group_has_multiple_duplicates(false);
+    }
+
+    let settings = &vm.group_settings;
+    let settings_group_id = settings
+        .group
+        .as_ref()
+        .map(|group| group.id.to_string())
+        .unwrap_or_default();
+    let settings_group_name = settings
+        .group
+        .as_ref()
+        .map(|group| group.display_name.clone())
+        .unwrap_or_default();
+    ui.set_settings_group_id(ss(settings_group_id.clone()));
+    ui.set_settings_group_name(ss(settings_group_name.clone()));
+    ui.set_settings_rename_value(ss(settings.rename_value.clone()));
+    ui.set_settings_can_rename(settings.can_rename);
+    ui.set_settings_members_title(ss(format!("Members ({})", settings.members.len())));
+    ui.set_settings_add_subtitle(ss(if settings.group.is_some() {
+        format!("Add someone to {settings_group_name}.")
+    } else {
+        String::new()
+    }));
+    let rename_draft_here =
+        ui.get_rename_draft_active() && ui.get_rename_group_id().as_str() == settings_group_id;
+    ui.set_settings_rename_error(ss(
+        if !rename_draft_here && settings.rename_value == settings_group_name {
+            String::new()
+        } else {
+            settings.rename_error.clone().unwrap_or_default()
+        },
+    ));
+    if !rename_draft_here {
+        ui.set_settings_can_save_rename(settings.can_save_rename);
+        if let Some(duplicate) = &settings.duplicate_group {
+            ui.set_settings_duplicate_message(ss(duplicate.message.clone()));
+            ui.set_settings_duplicate_open_id(ss(duplicate
+                .open_existing_group
+                .map(|id| id.to_string())
+                .unwrap_or_default()));
+            ui.set_settings_has_multiple_duplicates(duplicate.matches.len() > 1);
+        } else {
+            ui.set_settings_duplicate_message(ss(""));
+            ui.set_settings_duplicate_open_id(ss(""));
+            ui.set_settings_has_multiple_duplicates(false);
+        }
+    }
+    let members = settings
+        .members
+        .iter()
+        .map(|member| settings_member_item(vm, member))
+        .collect::<Vec<_>>();
+    let selected_member_id = ui.get_selected_member().id;
+    if let Some(updated) = members
+        .iter()
+        .find(|member| member.id == selected_member_id)
+    {
+        ui.set_selected_member(updated.clone());
+    }
+    ui.set_settings_members(mrc(members));
+    ui.set_past_members(mrc(settings
+        .past_members
+        .iter()
+        .map(|entity| {
+            let mut item = entity_item(entity);
+            if entity.action_label.is_empty() {
+                item.action_label = ss(format!("{} Removed", entity.display_name));
+            }
+            item
+        })
+        .collect::<Vec<_>>()));
+
+    let query = ui.get_add_person_search();
+    let normalized_query = query.trim().to_lowercase();
+    let addable = settings
+        .addable_people
+        .iter()
+        .filter(|entity| {
+            normalized_query.is_empty()
+                || entity
+                    .display_name
+                    .to_lowercase()
+                    .contains(&normalized_query)
+        })
+        .map(entity_item)
+        .collect::<Vec<_>>();
+    ui.set_addable_people_count(i32::try_from(settings.addable_people.len()).unwrap_or(i32::MAX));
+    ui.set_addable_people(mrc(addable));
+    ui.set_add_person_no_match(ss(
+        if query.is_empty() || ui.get_addable_people().row_count() > 0 {
+            String::new()
+        } else {
+            format!("No people match \"{query}\".")
+        },
+    ));
+    ui.set_add_person_empty(ss("Everyone is already in this group."));
+    ui.set_add_person_error(ss(settings.new_person_error.clone().unwrap_or_default()));
+    if !ui.get_add_person_editor_open() {
+        ui.set_add_person_name(ss(settings.new_person_name.clone()));
+        ui.set_add_person_consequence(ss(settings.new_person_consequence.clone()));
+        ui.set_add_person_can_submit(settings.can_rename && !ui.get_write_locked());
+        ui.set_add_person_match_id(ss(""));
+        ui.set_add_person_match_label(ss(""));
+    } else {
+        let draft_name = ui.get_add_person_name().to_string();
+        update_add_person_name(ui, vm, &draft_name);
+    }
+
     let editing = vm
         .editor
         .editing
         .map(|id| id.to_string())
         .unwrap_or_default();
     let equal_split = vm.editor.split_mode == SplitMode::Equal;
+    let custom_rows = vm
+        .editor
+        .custom_shares
+        .iter()
+        .map(|share| share.entity_id.to_string())
+        .collect::<Vec<_>>();
     let form_changed = {
         let context = last_form_context.borrow();
-        context.page != page || context.editing != editing || context.equal_split != equal_split
+        context.page != page
+            || context.editing != editing
+            || context.equal_split != equal_split
+            || context.custom_rows != custom_rows
     };
     if form_changed {
         {
@@ -462,6 +901,7 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
             context.page = page.to_string();
             context.editing = editing;
             context.equal_split = equal_split;
+            context.custom_rows = custom_rows;
         }
         // This also covers non-text mode actions: the stored previous mode is
         // compared, not the already-updated local control, so materialized
@@ -472,6 +912,109 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
     // Preview/selection/error fields always refresh. Ordinary raw text and
     // custom inputs are otherwise written only when the form context changes.
     set_editor_view(ui, vm);
+}
+
+fn complete_management_ui(ui: &AppWindow, completion: &ManagementOutcomeVm) -> Option<String> {
+    if completion.outcome != ManagementOutcome::Published {
+        return None;
+    }
+    let target_id = completion.target_id.to_string();
+    let settings_target = ui.get_settings_group_id().as_str() == target_id;
+    match completion.kind {
+        ManagementOperationKind::CreateGroup => {
+            ui.set_new_group_person_editor_open(false);
+            ui.set_new_group_person_draft_active(false);
+            ui.set_new_group_person_editing_id(ss(""));
+            ui.set_new_group_person_name(ss(""));
+            ui.set_new_group_person_error(ss(""));
+            ui.set_new_group_person_can_submit(false);
+            ui.set_new_group_person_match_id(ss(""));
+            ui.set_new_group_person_match_label(ss(""));
+            Some("group-chooser".to_string())
+        }
+        ManagementOperationKind::RenameGroup if settings_target => {
+            ui.set_rename_editor_open(false);
+            ui.set_rename_draft_active(false);
+            ui.set_settings_can_save_rename(false);
+            ui.set_settings_rename_error(ss(""));
+            ui.set_settings_duplicate_message(ss(""));
+            ui.set_settings_duplicate_open_id(ss(""));
+            ui.set_settings_has_multiple_duplicates(false);
+            Some("rename".to_string())
+        }
+        ManagementOperationKind::AddMember
+            if settings_target && ui.get_sheet().as_str() == "add-member" =>
+        {
+            if ui.get_add_person_editor_open() {
+                // An existing-person addition is independent of unfinished new-person input.
+                Some("add-person-name".to_string())
+            } else {
+                ui.set_sheet(ss(""));
+                Some(
+                    completion
+                        .entity_id
+                        .map(|id| id.to_string())
+                        .unwrap_or_else(|| "add-member".to_string()),
+                )
+            }
+        }
+        ManagementOperationKind::AddPersonToGroup
+            if ui.get_add_person_group_id().as_str() == target_id =>
+        {
+            ui.set_add_person_editor_open(false);
+            ui.set_add_person_name(ss(""));
+            ui.set_add_person_can_submit(false);
+            ui.set_add_person_error(ss(""));
+            ui.set_add_person_search(ss(""));
+            ui.set_add_person_no_match(ss(""));
+            ui.set_add_person_match_id(ss(""));
+            ui.set_add_person_match_label(ss(""));
+            if settings_target && ui.get_sheet().as_str() == "add-member" {
+                ui.set_sheet(ss(""));
+                completion.entity_id.map(|id| id.to_string())
+            } else {
+                None
+            }
+        }
+        ManagementOperationKind::RemoveMember
+            if settings_target
+                && ui.get_sheet().as_str() == "member"
+                && completion
+                    .entity_id
+                    .is_some_and(|id| ui.get_selected_member().id.as_str() == id.to_string()) =>
+        {
+            let members = ui.get_settings_members();
+            let ids = (0..members.row_count())
+                .filter_map(|index| members.row_data(index))
+                .map(|member| member.id.to_string())
+                .collect::<Vec<_>>();
+            let removed_id = completion
+                .entity_id
+                .map(|id| id.to_string())
+                .unwrap_or_default();
+            let position = ids.iter().position(|id| id == &removed_id);
+            let next = position
+                .and_then(|index| {
+                    if index + 1 < ids.len() {
+                        ids.get(index + 1)
+                    } else if index > 0 {
+                        ids.get(index - 1)
+                    } else {
+                        None
+                    }
+                })
+                .cloned()
+                .unwrap_or_else(|| "add-member".to_string());
+            ui.set_sheet(ss(""));
+            Some(next)
+        }
+        ManagementOperationKind::SelectIdentity
+        | ManagementOperationKind::CreateIdentity
+        | ManagementOperationKind::RenameGroup
+        | ManagementOperationKind::AddMember
+        | ManagementOperationKind::AddPersonToGroup
+        | ManagementOperationKind::RemoveMember => None,
+    }
 }
 
 fn dispatch(
@@ -497,7 +1040,7 @@ fn dispatch(
     // synchronous in this MVP, but the UI still receives the loading state
     // rather than only the completed success/failure state.
     let in_flight = core.borrow().view();
-    if in_flight.loading_ledger {
+    if projects_in_flight_view(&in_flight) {
         push_view(ui, &in_flight, last_form_context);
     }
     for effect in effects {
@@ -737,7 +1280,22 @@ fn dispatch(
         }
     }
     let vm = core.borrow().view();
+    let focus_target = {
+        let mut context = last_form_context.borrow_mut();
+        match vm.management_outcome.as_ref() {
+            Some(completion)
+                if context.handled_management_outcome != Some(completion.change_id) =>
+            {
+                context.handled_management_outcome = Some(completion.change_id);
+                complete_management_ui(ui, completion)
+            }
+            _ => None,
+        }
+    };
     push_view(ui, &vm, last_form_context);
+    if let Some(target) = focus_target {
+        ui.invoke_request_focus(ss(target));
+    }
 }
 
 fn back_action(
@@ -746,8 +1304,25 @@ fn back_action(
     storage: &JsonFile,
     last_form_context: &RefCell<FormContext>,
 ) -> bool {
+    if ui.get_keyboard_height() > 0.0 && !ui.get_ime_back_consumed() {
+        ui.invoke_hide_ime();
+        return true;
+    }
     if !ui.get_sheet().is_empty() {
-        ui.set_sheet(ss(""));
+        ui.invoke_close_sheet();
+        return true;
+    }
+    if ui.get_page().as_str() == "group-new" && ui.get_new_group_person_editor_open() {
+        ui.set_new_group_person_editor_open(false);
+        if ui.get_new_group_person_name().is_empty()
+            && ui.get_new_group_person_editing_id().is_empty()
+        {
+            ui.set_new_group_person_draft_active(false);
+        }
+        return true;
+    }
+    if ui.get_page().as_str() == "group-settings" && ui.get_rename_editor_open() {
+        ui.set_rename_editor_open(false);
         return true;
     }
     let (core_screen, dispute_return_screen) = {
@@ -816,6 +1391,167 @@ fn set_participant_local(ui: &AppWindow, entity_id: &str, checked: bool) {
     }
 }
 
+fn update_new_group_person_name(ui: &AppWindow, vm: &ViewModel, text: &str) {
+    ui.set_new_group_person_name(ss(text));
+    ui.set_new_group_person_can_submit(!ui.get_write_locked());
+    let trimmed = text.trim();
+    let existing = vm.entities.iter().find(|entity| {
+        !entity.removed
+            && entity.display_name == trimmed
+            && !vm
+                .group_new
+                .participants
+                .iter()
+                .any(|participant| participant.id == entity.id && participant.checked)
+    });
+    ui.set_new_group_person_match_id(ss(existing
+        .map(|entity| entity.id.to_string())
+        .unwrap_or_default()));
+    ui.set_new_group_person_match_label(ss(existing
+        .map(|entity| format!("Select {}", entity.display_name))
+        .unwrap_or_default()));
+}
+
+fn update_rename_local(ui: &AppWindow, vm: &ViewModel, text: &str) {
+    ui.set_rename_draft_value(ss(text));
+    let trimmed = text.trim();
+    let group = vm.group_settings.group.as_ref();
+    let group_name = group.map(|group| group.display_name.as_str()).unwrap_or("");
+    ui.set_settings_can_save_rename(
+        !trimmed.is_empty() && trimmed != group_name && vm.group_settings.can_rename,
+    );
+    let matches = vm
+        .ledgers
+        .iter()
+        .filter(|ledger| {
+            Some(ledger.id) != group.map(|group| group.id) && ledger.display_name == trimmed
+        })
+        .collect::<Vec<_>>();
+    ui.set_settings_duplicate_message(ss(if trimmed.is_empty() || matches.is_empty() {
+        String::new()
+    } else {
+        format!("A group named {trimmed} already exists.")
+    }));
+    ui.set_settings_duplicate_open_id(ss(if matches.len() == 1 {
+        matches[0].id.to_string()
+    } else {
+        String::new()
+    }));
+    ui.set_settings_has_multiple_duplicates(matches.len() > 1);
+}
+
+fn update_add_person_name(ui: &AppWindow, vm: &ViewModel, text: &str) {
+    ui.set_add_person_name(ss(text));
+    let trimmed = text.trim();
+    let group_name = vm
+        .group_settings
+        .group
+        .as_ref()
+        .map(|group| group.display_name.as_str())
+        .unwrap_or("");
+    ui.set_add_person_can_submit(
+        !group_name.is_empty() && vm.group_settings.can_rename && !ui.get_write_locked(),
+    );
+    let existing = vm
+        .group_settings
+        .addable_people
+        .iter()
+        .find(|entity| entity.display_name == trimmed);
+    ui.set_add_person_match_id(ss(existing
+        .map(|entity| entity.id.to_string())
+        .unwrap_or_default()));
+    ui.set_add_person_match_label(ss(existing
+        .map(|entity| {
+            if entity.action_label.is_empty() {
+                format!("Add {} to {}", entity.display_name, group_name)
+            } else {
+                entity.action_label.clone()
+            }
+        })
+        .unwrap_or_default()));
+    ui.set_add_person_consequence(ss(if group_name.is_empty() {
+        String::new()
+    } else if trimmed.is_empty() {
+        format!("This adds a new person to {group_name}. You can add them to other groups later.")
+    } else {
+        format!("This adds {trimmed} to {group_name}. You can add them to other groups later.")
+    }));
+}
+
+fn update_add_person_search(ui: &AppWindow, vm: &ViewModel, text: &str) {
+    ui.set_add_person_search(ss(text));
+    let normalized = text.trim().to_lowercase();
+    let filtered = vm
+        .group_settings
+        .addable_people
+        .iter()
+        .filter(|entity| {
+            normalized.is_empty() || entity.display_name.to_lowercase().contains(&normalized)
+        })
+        .map(entity_item)
+        .collect::<Vec<_>>();
+    let no_match = !text.is_empty() && filtered.is_empty();
+    ui.set_addable_people_count(
+        i32::try_from(vm.group_settings.addable_people.len()).unwrap_or(i32::MAX),
+    );
+    ui.set_addable_people(mrc(filtered));
+    ui.set_add_person_no_match(ss(if no_match {
+        format!("No people match \"{text}\".")
+    } else {
+        String::new()
+    }));
+}
+
+fn projects_in_flight_view(vm: &ViewModel) -> bool {
+    vm.loading_ledger || matches!(vm.save_state, SaveState::Saving { .. })
+}
+
+fn recovery_matches_ui(ui: &AppWindow, vm: &ViewModel) -> bool {
+    let sheet = ui.get_sheet();
+    if sheet.is_empty() {
+        return true;
+    }
+    let Some(operation) = vm.management_operation.as_ref() else {
+        return false;
+    };
+    let target_matches =
+        operation.target_id.to_string().as_str() == ui.get_settings_group_id().as_str();
+    match sheet.as_str() {
+        "member" => {
+            operation.kind == ManagementOperationKind::RemoveMember
+                && target_matches
+                && operation
+                    .entity_id
+                    .is_some_and(|id| ui.get_selected_member().id.as_str() == id.to_string())
+        }
+        "add-member" => {
+            target_matches
+                && match operation.kind {
+                    ManagementOperationKind::AddMember => true,
+                    ManagementOperationKind::AddPersonToGroup => {
+                        ui.get_add_person_group_id().as_str() == operation.target_id.to_string()
+                    }
+                    _ => false,
+                }
+        }
+        _ => false,
+    }
+}
+
+fn recovery_event(vm: &ViewModel) -> Option<Event> {
+    match vm.recovery_action {
+        Some(RecoveryAction::RetrySave) => Some(Event::RetrySave),
+        Some(RecoveryAction::CheckSaveOutcome) => vm
+            .save_state
+            .change_id()
+            .map(|change_id| Event::CheckSaveOutcome { change_id }),
+        // The core's RetrySave event is also the typed entry point for its
+        // authoritative reconciliation read.
+        Some(RecoveryAction::ReloadModel) => Some(Event::RetrySave),
+        None => None,
+    }
+}
+
 fn wire_callbacks(
     ui: &AppWindow,
     core: &SharedCore,
@@ -848,16 +1584,15 @@ fn wire_callbacks(
         let last_form_context = last_form_context.clone();
         ui.on_retry_save(move || {
             if let Some(ui) = ui_handle.upgrade() {
-                if core.borrow().view().recovery_action.is_none() {
+                let vm = core.borrow().view();
+                if !recovery_matches_ui(&ui, &vm) {
                     return;
                 }
-                dispatch(
-                    &ui,
-                    &core,
-                    &storage,
-                    Event::RetrySave,
-                    last_form_context.as_ref(),
-                );
+                let event = recovery_event(&vm);
+                let Some(event) = event else {
+                    return;
+                };
+                dispatch(&ui, &core, &storage, event, last_form_context.as_ref());
             }
         });
     }
@@ -894,7 +1629,71 @@ fn wire_callbacks(
             display_name: name.to_string(),
         }
     });
-    wire!(on_ledger_selected, (id), {
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_ledger_selected(move |id| {
+            if let Some(ui) = ui_handle.upgrade() {
+                if ui.get_settings_group_id() == id {
+                    return;
+                }
+                let Some(id) = parse_id(&id) else {
+                    return;
+                };
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::SwitchLedger(id),
+                    last_form_context.as_ref(),
+                );
+            }
+        });
+    }
+    wire!(on_group_settings_clicked, (), {
+        Event::Navigate(Screen::GroupSettings)
+    });
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_add_member_clicked(move || {
+            if let Some(ui) = ui_handle.upgrade() {
+                if core.borrow().view().screen != Screen::GroupSettings {
+                    dispatch(
+                        &ui,
+                        &core,
+                        &storage,
+                        Event::Navigate(Screen::GroupSettings),
+                        last_form_context.as_ref(),
+                    );
+                }
+                ui.invoke_show_add_member();
+            }
+        });
+    }
+    wire!(on_new_group_name_changed, (text), {
+        Event::SetNewGroupName(text.to_string())
+    });
+    wire!(on_new_group_participant_toggled, (id, checked), {
+        let Some(id) = parse_id(&id) else {
+            return;
+        };
+        Event::ToggleNewGroupMember { id, checked }
+    });
+    wire!(on_staged_person_toggled, (id, checked), {
+        let Some(temp_id) = parse_id(&id) else {
+            return;
+        };
+        Event::ToggleStagedPerson { temp_id, checked }
+    });
+    wire!(on_cancel_new_person_editor, (), {
+        Event::CancelInlineEditor
+    });
+    wire!(on_open_existing_group, (id), {
         let Some(id) = parse_id(&id) else {
             return;
         };
@@ -930,6 +1729,338 @@ fn wire_callbacks(
             version_id,
         }
     });
+
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_new_group_clicked(move || {
+            if let Some(ui) = ui_handle.upgrade() {
+                let event = if has_new_group_draft(&ui, &core.borrow().view()) {
+                    Event::ResumeGroupDraft
+                } else {
+                    Event::Navigate(Screen::GroupNew)
+                };
+                dispatch(&ui, &core, &storage, event, last_form_context.as_ref());
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_create_group_clicked(move || {
+            if let Some(ui) = ui_handle.upgrade() {
+                if ui.get_write_locked() || ui.get_new_group_person_draft_active() {
+                    return;
+                }
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::CreateGroup,
+                    last_form_context.as_ref(),
+                );
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_discard_group_draft(move || {
+            if let Some(ui) = ui_handle.upgrade() {
+                if ui.get_write_locked() {
+                    return;
+                }
+                ui.set_new_group_person_editor_open(false);
+                ui.set_new_group_person_draft_active(false);
+                ui.set_new_group_person_editing_id(ss(""));
+                ui.set_new_group_person_name(ss(""));
+                ui.set_new_group_person_error(ss(""));
+                ui.set_new_group_person_can_submit(false);
+                ui.set_new_group_person_match_id(ss(""));
+                ui.set_new_group_person_match_label(ss(""));
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::DiscardGroupDraft,
+                    last_form_context.as_ref(),
+                );
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        ui.on_new_group_person_name_changed(move |text| {
+            if let Some(ui) = ui_handle.upgrade() {
+                let vm = core.borrow().view();
+                update_new_group_person_name(&ui, &vm, text.as_str());
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_new_group_person_submitted(move |id, name| {
+            if let Some(ui) = ui_handle.upgrade() {
+                if ui.get_write_locked() {
+                    return;
+                }
+                let temp_id = if id.is_empty() {
+                    None
+                } else {
+                    let Some(temp_id) = parse_id(&id) else {
+                        return;
+                    };
+                    Some(temp_id)
+                };
+                let previous_count = core.borrow().view().group_new.staged_people.len();
+                let event = match temp_id {
+                    Some(temp_id) => Event::EditStagedPerson {
+                        temp_id,
+                        name: name.to_string(),
+                    },
+                    None => Event::StageNewPerson {
+                        name: name.to_string(),
+                    },
+                };
+                dispatch(&ui, &core, &storage, event, last_form_context.as_ref());
+                let vm = core.borrow().view();
+                let saved = match temp_id {
+                    Some(temp_id) => vm.group_new.staged_people.iter().any(|person| {
+                        person.temp_id == temp_id && person.display_name == name.trim()
+                    }),
+                    None => vm.group_new.staged_people.len() > previous_count,
+                };
+                if saved && vm.group_new.person_error.is_none() {
+                    ui.set_new_group_person_editor_open(false);
+                    ui.set_new_group_person_draft_active(false);
+                    ui.set_new_group_person_editing_id(ss(""));
+                    ui.set_new_group_person_name(ss(""));
+                    ui.set_new_group_person_error(ss(""));
+                    ui.set_new_group_person_can_submit(false);
+                    ui.set_new_group_person_match_id(ss(""));
+                    ui.set_new_group_person_match_label(ss(""));
+                }
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        ui.on_rename_value_changed(move |text| {
+            if let Some(ui) = ui_handle.upgrade() {
+                let vm = core.borrow().view();
+                update_rename_local(&ui, &vm, text.as_str());
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_rename_submitted(move |id, name| {
+            if let Some(ui) = ui_handle.upgrade() {
+                if ui.get_write_locked() {
+                    return;
+                }
+                {
+                    let vm = core.borrow().view();
+                    update_rename_local(&ui, &vm, name.as_str());
+                }
+                if !name.trim().is_empty() && !ui.get_settings_can_save_rename() {
+                    return;
+                }
+                let Some(ledger_id) = parse_id(&id) else {
+                    return;
+                };
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::RenameLedger {
+                        ledger_id,
+                        new_display_name: name.to_string(),
+                    },
+                    last_form_context.as_ref(),
+                );
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_member_remove_clicked(move |id| {
+            if let Some(ui) = ui_handle.upgrade() {
+                if ui.get_write_locked() {
+                    return;
+                }
+                let (Some(ledger_id), Some(entity_id)) =
+                    (parse_id(&ui.get_settings_group_id()), parse_id(&id))
+                else {
+                    return;
+                };
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::RemoveLedgerParticipant {
+                        ledger_id,
+                        entity_id,
+                    },
+                    last_form_context.as_ref(),
+                );
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_add_existing_person(move |id| {
+            if let Some(ui) = ui_handle.upgrade() {
+                if ui.get_write_locked() {
+                    return;
+                }
+                let (Some(ledger_id), Some(entity_id)) =
+                    (parse_id(&ui.get_settings_group_id()), parse_id(&id))
+                else {
+                    return;
+                };
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::AddLedgerParticipant {
+                        ledger_id,
+                        entity_id,
+                    },
+                    last_form_context.as_ref(),
+                );
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_new_group_person_match_selected(move |id| {
+            if let Some(ui) = ui_handle.upgrade() {
+                let Some(id) = parse_id(&id) else {
+                    return;
+                };
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::ToggleNewGroupMember { id, checked: true },
+                    last_form_context.as_ref(),
+                );
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::CancelInlineEditor,
+                    last_form_context.as_ref(),
+                );
+                ui.set_new_group_person_editor_open(false);
+                ui.set_new_group_person_draft_active(false);
+                ui.set_new_group_person_editing_id(ss(""));
+                ui.set_new_group_person_name(ss(""));
+                ui.set_new_group_person_error(ss(""));
+                ui.set_new_group_person_can_submit(false);
+                ui.set_new_group_person_match_id(ss(""));
+                ui.set_new_group_person_match_label(ss(""));
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_add_person_match_selected(move |id| {
+            if let Some(ui) = ui_handle.upgrade() {
+                if ui.get_write_locked() {
+                    return;
+                }
+                let (Some(ledger_id), Some(entity_id)) =
+                    (parse_id(&ui.get_settings_group_id()), parse_id(&id))
+                else {
+                    return;
+                };
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::AddLedgerParticipant {
+                        ledger_id,
+                        entity_id,
+                    },
+                    last_form_context.as_ref(),
+                );
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        ui.on_add_person_name_changed(move |text| {
+            if let Some(ui) = ui_handle.upgrade() {
+                let vm = core.borrow().view();
+                update_add_person_name(&ui, &vm, text.as_str());
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        ui.on_add_person_search_changed(move |text| {
+            if let Some(ui) = ui_handle.upgrade() {
+                let vm = core.borrow().view();
+                update_add_person_search(&ui, &vm, text.as_str());
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_add_person_submitted(move |name| {
+            if let Some(ui) = ui_handle.upgrade() {
+                if ui.get_write_locked() {
+                    return;
+                }
+                let Some(ledger_id) = parse_id(&ui.get_settings_group_id()) else {
+                    return;
+                };
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::AddPersonToGroup {
+                        ledger_id,
+                        name: name.to_string(),
+                    },
+                    last_form_context.as_ref(),
+                );
+            }
+        });
+    }
 
     // Add/resume and row editing deliberately share the core's draft identity
     // rules; OpenExpenseForm itself remains the resetting operation.
@@ -1046,6 +2177,9 @@ fn wire_callbacks(
 
     // Local-only sheet/tab callbacks still have Rust entry points for fixture
     // spies and for hosts that invoke callbacks directly.
+    ui.on_ime_dismiss(move || {
+        // Platform hosts can add native IME dismissal here.
+    });
     {
         let ui_handle = ui.as_weak();
         ui.on_tab_selected(move |index| {
@@ -1270,9 +2404,30 @@ fn wire_callbacks(
     }
 }
 
+fn clear_loading_after_first_render(ui: &AppWindow) {
+    let notifier_ui = ui.as_weak();
+    let fallback_ui = ui.as_weak();
+    let notifier = ui.window().set_rendering_notifier(move |state, _| {
+        if matches!(state, slint::RenderingState::AfterRendering)
+            && let Some(ui) = notifier_ui.upgrade()
+        {
+            ui.set_initial_loading(false);
+        }
+    });
+    if notifier.is_err() {
+        // Backends without a rendering notifier still get at least one frame.
+        slint::Timer::single_shot(std::time::Duration::from_millis(16), move || {
+            if let Some(ui) = fallback_ui.upgrade() {
+                ui.set_initial_loading(false);
+            }
+        });
+    }
+}
+
 /// Create the window, wire it to a fresh (or restored) core, and run Slint.
 pub fn run() {
     let ui = AppWindow::new().expect("failed to create the Slint window");
+    ui.set_initial_loading(true);
     let storage = persist::storage();
     let (model, startup_error) = match persist::load_strict(&storage) {
         Ok(model) => (model.unwrap_or_default(), None),
@@ -1325,6 +2480,9 @@ pub fn run() {
 
     let vm = core.borrow().view();
     push_view(&ui, &vm, last_form_context.as_ref());
+    clear_loading_after_first_render(&ui);
+    ui.show().expect("failed to show the Slint window");
+    ui.set_spinner_started(true);
     ui.run().expect("failed to run the Slint event loop");
 }
 
@@ -1369,6 +2527,10 @@ pub mod testing {
         super::push_view(ui, vm, context);
     }
 
+    pub fn clear_loading_after_first_render(ui: &AppWindow) {
+        super::clear_loading_after_first_render(ui);
+    }
+
     pub fn wire(
         ui: &AppWindow,
         core: &SharedCore,
@@ -1396,16 +2558,58 @@ mod tests {
     fn poc_pages_map_to_core_screens_without_invented_destinations() {
         assert_eq!(page_for_screen(Screen::Onboarding), "onboarding");
         assert_eq!(page_for_screen(Screen::GroupDetail), "home");
-        assert_eq!(page_for_screen(Screen::GroupNew), "home");
-        assert_eq!(page_for_screen(Screen::GroupSettings), "home");
+        assert_eq!(page_for_screen(Screen::GroupNew), "group-new");
+        assert_eq!(page_for_screen(Screen::GroupSettings), "group-settings");
         assert_eq!(page_for_screen(Screen::Editor), "editor");
         assert_eq!(page_for_screen(Screen::Dispute), "review");
         assert_eq!(page_for_screen(Screen::Groups), "home");
         assert_eq!(page_for_screen(Screen::Me), "home");
         assert_eq!(page_for_screen(Screen::Settle), "home");
         assert_eq!(screen_for_page("home"), Screen::GroupDetail);
+        assert_eq!(screen_for_page("group-new"), Screen::GroupNew);
+        assert_eq!(screen_for_page("group-settings"), Screen::GroupSettings);
         assert_eq!(screen_for_page("editor"), Screen::Editor);
         assert_eq!(screen_for_page("review"), Screen::Dispute);
         assert_eq!(screen_for_page("onboarding"), Screen::Onboarding);
+    }
+
+    #[test]
+    fn recovery_actions_map_to_lookup_write_or_reconciliation() {
+        let core = Core::new_with(BorrowChecker, borrowchecker_core::Model::default());
+        let mut vm = core.view();
+        let change_id = Uuid::new_v4();
+
+        vm.recovery_action = Some(RecoveryAction::CheckSaveOutcome);
+        vm.save_state = SaveState::CheckingOutcome { change_id };
+        assert!(matches!(
+            recovery_event(&vm),
+            Some(Event::CheckSaveOutcome { change_id: actual }) if actual == change_id
+        ));
+
+        vm.recovery_action = Some(RecoveryAction::ReloadModel);
+        vm.save_state = SaveState::Reconciling { change_id };
+        assert!(matches!(recovery_event(&vm), Some(Event::RetrySave)));
+
+        vm.recovery_action = Some(RecoveryAction::RetrySave);
+        vm.save_state = SaveState::RetryRequired { change_id };
+        assert!(matches!(recovery_event(&vm), Some(Event::RetrySave)));
+
+        vm.recovery_action = None;
+        vm.save_state = SaveState::Idle;
+        assert!(recovery_event(&vm).is_none());
+    }
+
+    #[test]
+    fn saving_is_projected_before_storage_effects() {
+        let core = Core::new_with(BorrowChecker, borrowchecker_core::Model::default());
+        let mut vm = core.view();
+        assert!(!projects_in_flight_view(&vm));
+        vm.save_state = SaveState::Saving {
+            change_id: Uuid::new_v4(),
+        };
+        assert!(projects_in_flight_view(&vm));
+        vm.save_state = SaveState::Idle;
+        vm.loading_ledger = true;
+        assert!(projects_in_flight_view(&vm));
     }
 }

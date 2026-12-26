@@ -124,6 +124,8 @@ pub struct GroupSettingsMemberVm {
     pub removal_scope: String,
     pub manage_label: String,
     pub remove_label: String,
+    #[serde(default)]
+    pub draft_warning: String,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -151,6 +153,26 @@ pub struct ManagementOperationVm {
     pub entity_id: Option<Uuid>,
     pub created_entity_ids: Vec<Uuid>,
     pub draft_revision: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ManagementOutcome {
+    Published,
+    Cancelled,
+    Retired,
+}
+
+/// Correlated completion of a management continuation. Shell cleanup is driven
+/// by this typed outcome, never by comparing visible names or membership.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ManagementOutcomeVm {
+    pub change_id: Uuid,
+    pub kind: ManagementOperationKind,
+    pub target_id: Uuid,
+    pub entity_id: Option<Uuid>,
+    pub created_entity_ids: Vec<Uuid>,
+    pub draft_revision: u64,
+    pub outcome: ManagementOutcome,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -393,6 +415,10 @@ pub struct ViewModel {
     pub addable_entities: Vec<EntityVm>,
     #[serde(default)]
     pub management_operation: Option<ManagementOperationVm>,
+    #[serde(default)]
+    pub management_outcome: Option<ManagementOutcomeVm>,
+    #[serde(default)]
+    pub selection_save_error: Option<String>,
     #[serde(default)]
     pub remove_rejection: Option<RemoveRejection>,
     #[serde(default)]
@@ -1164,8 +1190,7 @@ fn build_editor(model: &Model) -> EditorVm {
                 .find(|share| share.entity_id == *id)
                 .map(|share| share.input.clone())
                 .unwrap_or_default();
-            let show_impact =
-                invalid(*id) && (draft.split_mode == SplitMode::Custom || !input.trim().is_empty());
+            let show_impact = invalid(*id);
             CustomShareVm {
                 entity_id: *id,
                 color_index: avatar_color_index(&name),
@@ -1201,10 +1226,7 @@ fn build_editor(model: &Model) -> EditorVm {
             name,
         });
     }
-    for share in draft.custom.iter().filter(|share| {
-        invalid(share.entity_id)
-            && (draft.split_mode == SplitMode::Custom || !share.input.trim().is_empty())
-    }) {
+    for share in draft.custom.iter().filter(|share| invalid(share.entity_id)) {
         let name = name_of(model, share.entity_id);
         draft_impacts.push(DraftImpactVm {
             field: DraftImpactField::CustomShare,
@@ -1448,7 +1470,25 @@ fn build_group_new(model: &Model) -> GroupNewVm {
         }
         .to_string(),
         members_hint: "Choose who shares expenses in this group.".to_string(),
-        selection_hint: "New people are saved when you create the group.".to_string(),
+        selection_hint: "Only selected new people are saved when you create the group.".to_string(),
+    }
+}
+
+fn removal_draft_warning(model: &Model, ledger_id: Uuid, entity_id: Uuid) -> String {
+    if model.session.draft_open.is_none() || model.session.draft_ledger != Some(ledger_id) {
+        return String::new();
+    }
+    let draft = &model.session.draft;
+    let affected = draft.paid_by == Some(entity_id)
+        || draft.split_among.contains(&entity_id)
+        || draft
+            .custom
+            .iter()
+            .any(|share| share.entity_id == entity_id);
+    if affected {
+        "You'll need to update an unfinished expense.".to_string()
+    } else {
+        String::new()
     }
 }
 
@@ -1488,6 +1528,7 @@ fn build_group_settings(model: &Model) -> GroupSettingsVm {
                 removal_scope: format!("This removes {name} from {} only.", ledger.display_name),
                 manage_label: format!("Manage {name}"),
                 remove_label: format!("Remove {name} from {}", ledger.display_name),
+                draft_warning: removal_draft_warning(model, ledger.id, *id),
             }
         })
         .collect();
@@ -1684,18 +1725,18 @@ pub fn build(model: &Model) -> ViewModel {
         None
     };
 
-    let recovery_message =
-        model
-            .session
-            .recovery_error
-            .clone()
-            .or_else(|| match model.session.save_state {
-                SaveState::RetryRequired { .. } => Some(SAVE_ERROR.to_string()),
-                SaveState::CheckingOutcome { .. } => Some(CHECKING_SAVE_OUTCOME.to_string()),
-                SaveState::Reconciling { .. } => Some(SAVED_DATA_CHANGED.to_string()),
-                SaveState::IntegrityError { .. } => Some(SAVE_INTEGRITY_ERROR.to_string()),
-                SaveState::Idle | SaveState::Saving { .. } => None,
-            });
+    let recovery_message = model
+        .session
+        .recovery_error
+        .clone()
+        .or_else(|| model.session.selection_save_error.clone())
+        .or_else(|| match model.session.save_state {
+            SaveState::RetryRequired { .. } => Some(SAVE_ERROR.to_string()),
+            SaveState::CheckingOutcome { .. } => Some(CHECKING_SAVE_OUTCOME.to_string()),
+            SaveState::Reconciling { .. } => Some(SAVED_DATA_CHANGED.to_string()),
+            SaveState::IntegrityError { .. } => Some(SAVE_INTEGRITY_ERROR.to_string()),
+            SaveState::Idle | SaveState::Saving { .. } => None,
+        });
     let recovery_action = match model.session.save_state {
         SaveState::RetryRequired { .. } if model.session.active_attempt.is_none() => {
             Some(RecoveryAction::RetrySave)
@@ -1757,6 +1798,8 @@ pub fn build(model: &Model) -> ViewModel {
         group_settings,
         addable_entities,
         management_operation,
+        management_outcome: model.session.management_outcome.clone(),
+        selection_save_error: model.session.selection_save_error.clone(),
         remove_rejection: model.session.remove_rejection.clone(),
         group_chooser_label,
         group_settings_label,

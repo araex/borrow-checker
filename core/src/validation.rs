@@ -392,10 +392,10 @@ pub fn remove_block_reason_copy(reason: RemoveBlockReason, name: &str) -> String
     }
 }
 
-/// Return the first field-level membership error in an open draft. Equal and
-/// meaningful custom inputs are checked even when their mode is inactive, so
-/// switching modes cannot hide a removed person or bypass explicit repair.
-/// Blank inactive custom placeholders are preserved without blocking Save.
+/// Return the first field-level membership error in an open draft. Payer,
+/// equal selections and every custom row are checked in both modes, including
+/// inactive selections and blank rows, so switching modes cannot hide a removed
+/// person or bypass explicit repair.
 pub fn draft_membership_error(
     model: &Model,
     ledger_id: Uuid,
@@ -438,10 +438,11 @@ pub fn draft_membership_error(
             name(id)
         ));
     }
-    if let Some(share) = draft.custom.iter().find(|share| {
-        !active.contains(&share.entity_id)
-            && (draft.split_mode == SplitMode::Custom || !share.input.trim().is_empty())
-    }) {
+    if let Some(share) = draft
+        .custom
+        .iter()
+        .find(|share| !active.contains(&share.entity_id))
+    {
         return Some(format!(
             "{} is no longer in this group. Review the split before saving.",
             name(share.entity_id)

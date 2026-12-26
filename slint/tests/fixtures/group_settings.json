@@ -1,0 +1,61 @@
+{
+  "page": "group-settings",
+  "settings-group-id": "10000000-0000-0000-0000-000000000001",
+  "settings-group-name": "Lisbon",
+  "settings-rename-value": "Lisbon",
+  "settings-can-rename": true,
+  "settings-can-save-rename": false,
+  "settings-members-title": "Members (2)",
+  "settings-add-subtitle": "Add someone to Lisbon.",
+  "addable-people-count": 1,
+  "disputed": true,
+  "settings-members": [
+    {
+      "id": "20000000-0000-0000-0000-000000000001",
+      "name": "Ana",
+      "group_name": "Lisbon",
+      "label": "Ana (you)",
+      "initial": "A",
+      "color_index": 0,
+      "is_self": true,
+      "can_remove": false,
+      "removal_reason": "You can't remove yourself from this group.",
+      "removal_scope": "This removes Ana from Lisbon only.",
+      "manage_label": "Manage Ana",
+      "remove_label": "Remove Ana from Lisbon"
+    },
+    {
+      "id": "20000000-0000-0000-0000-000000000002",
+      "name": "Bo",
+      "group_name": "Lisbon",
+      "label": "Bo",
+      "initial": "B",
+      "color_index": 1,
+      "is_self": false,
+      "can_remove": false,
+      "removal_reason": "Bo is included in an expense in this group.",
+      "removal_scope": "This removes Bo from Lisbon only.",
+      "manage_label": "Manage Bo",
+      "remove_label": "Remove Bo from Lisbon"
+    }
+  ],
+  "past-members": [
+    {
+      "id": "20000000-0000-0000-0000-000000000004",
+      "name": "Dee",
+      "initial": "D",
+      "color_index": 3,
+      "removed": true,
+      "action_label": "Dee Removed"
+    }
+  ],
+  "addable-people": [
+    {
+      "id": "20000000-0000-0000-0000-000000000003",
+      "name": "Jo",
+      "initial": "J",
+      "color_index": 2,
+      "action_label": "Add Jo to Lisbon"
+    }
+  ]
+}

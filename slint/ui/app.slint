@@ -1,7 +1,8 @@
 import { Colors, Metrics } from "theme.slint";
 import {
     ActivityItem, BalanceItem, ChoiceItem, CustomShareItem, DisputeItem,
-    EntityItem, ExpenseItem, LedgerItem, ParticipantItem, SplitSegment
+    EntityItem, ExpenseItem, LedgerItem, NewGroupParticipantItem, ParticipantItem,
+    SettingsMemberItem, SplitSegment, StagedPersonItem
 } from "model.slint";
 
 component Body inherits Text {
@@ -64,18 +65,38 @@ component Card inherits Rectangle {
 
 component Target inherits Rectangle {
     in property <bool> enabled: true;
+    in property <bool> autofocus: false;
+    in property <string> focus-id: "";
+    in property <string> requested-focus-id: "";
+    in property <int> focus-generation: 0;
+    changed focus-generation => {
+        if root.focus-id != "" && root.focus-id == root.requested-focus-id {
+            root.request-focus();
+        }
+    }
     callback clicked();
     min-height: Metrics.touch;
     accessible-role: button;
+    accessible-delegate-focus: -1;
     accessible-enabled: root.enabled;
     accessible-action-default => { if root.enabled { root.clicked(); } }
     out property <bool> pressed: touch.pressed;
     out property <bool> hovered: touch.has-hover || keys.has-focus;
     forward-focus: keys;
+    public function request-focus() {
+        if root.enabled {
+            keys.focus();
+        }
+    }
+    init => {
+        if root.autofocus || (root.focus-id != "" && root.focus-id == root.requested-focus-id) {
+            root.request-focus();
+        }
+    }
     keys := FocusScope {
         enabled: root.enabled;
         key-pressed(event) => {
-            if event.text == Key.Space || event.text == Key.Return {
+            if root.enabled && (event.text == Key.Space || event.text == Key.Return) {
                 root.clicked();
                 return accept;
             }
@@ -157,8 +178,10 @@ component Btn inherits Target {
 
 component StatusLine inherits Rectangle {
     in property <string> text;
+    in property <AccessibleLiveness> live-region: AccessibleLiveness.off;
     accessible-role: AccessibleRole.text;
     accessible-label: root.text;
+    accessible-live-region: root.live-region;
     in property <bool> status-ok;
     in property <color> status-color: root.status-ok ? Colors.positive : Colors.negative;
     in property <bool> show-icon: false;
@@ -186,15 +209,17 @@ component StatusLine inherits Rectangle {
 
 component PendingBadge inherits Rectangle {
     in property <int> count;
+    in property <string> label: "";
+    in property <string> count-text: "";
     visible: root.count > 0;
     min-width: 20px;
     height: 20px;
     border-radius: 10px;
     background: Colors.positive;
     accessible-role: text;
-    accessible-label: root.count + " pending";
+    accessible-label: root.label;
     Text {
-        text: root.count + "";
+        text: root.count-text;
         color: Colors.on-positive;
         font-size: 12px;
         font-weight: 600;
@@ -228,6 +253,10 @@ component AppBar inherits Rectangle {
     in property <string> title;
     in property <string> group-chooser-label: "Choose group";
     in property <int> pending;
+    in property <string> pending-label: "";
+    in property <string> pending-count-text: "";
+    in property <string> requested-focus-id: "";
+    in property <int> focus-generation: 0;
     in property <bool> editing;
     in property <bool> save-enabled;
     in property <bool> debug: false;
@@ -248,11 +277,17 @@ component AppBar inherits Rectangle {
             width: Metrics.touch;
             horizontal-stretch: 0;
             accessible-label: "Back";
+            focus-id: "back";
+            requested-focus-id: root.requested-focus-id;
+            focus-generation: root.focus-generation;
             clicked => { root.back-clicked(); }
         }
         if root.page == "home": Target {
             horizontal-stretch: 1;
             accessible-label: root.group-chooser-label;
+            focus-id: "group-chooser";
+            requested-focus-id: root.requested-focus-id;
+            focus-generation: root.focus-generation;
             clicked => { root.ledger-clicked(); }
             HorizontalLayout {
                 spacing: Metrics.s1;
@@ -295,6 +330,8 @@ component AppBar inherits Rectangle {
                 x: parent.width - 20px;
                 y: 2px;
                 count: root.pending;
+                label: root.pending-label;
+                count-text: root.pending-count-text;
             }
         }
         if root.page == "home" && root.debug: Target {
@@ -316,6 +353,17 @@ component AppBar inherits Rectangle {
             filled: true;
             enabled: root.save-enabled;
             width: 72px;
+            horizontal-stretch: 0;
+            clicked => { root.save-clicked(); }
+        }
+        if root.page == "group-new" && root.width >= 360px: Btn {
+            text: "Create group";
+            filled: true;
+            enabled: root.save-enabled;
+            focus-id: "create-group";
+            requested-focus-id: root.requested-focus-id;
+            focus-generation: root.focus-generation;
+            width: 128px;
             horizontal-stretch: 0;
             clicked => { root.save-clicked(); }
         }
@@ -408,7 +456,7 @@ component ExpenseRow inherits Target {
     border-color: Colors.outline;
     border-width: 1px;
     border-radius: Metrics.radius-card;
-    accessible-label: root.item.description + " · " + root.item.meta + " · " + root.item.total;
+    accessible-label: root.item.accessible_label;
     VerticalLayout {
         padding: Metrics.s4;
         spacing: Metrics.s1;
@@ -497,7 +545,8 @@ component ActivityRow inherits Rectangle {
         }
         PendingBadge {
             count: root.item.pending ? 1 : 0;
-            accessible-label: "Pending";
+            label: root.item.pending_label;
+            count-text: root.item.pending_count_text;
         }
     }
 }
@@ -526,8 +575,35 @@ component TextField inherits Rectangle {
     in property <bool> big: false;
     in property <bool> autofocus: false;
     in property <bool> enabled: true;
+    in property <string> focus-id: "";
+    in property <string> requested-focus-id: "";
+    in property <int> focus-generation: 0;
+    in property <length> keyboard-height: 0px;
+    in-out property <length> scroll-offset: 0px;
+    in property <length> viewport-height: 0px;
+    in property <length> viewport-y: 0px;
     in-out property <string> value;
+    public function request-focus() {
+        editor.focus();
+    }
+    function ensure-field-visible() {
+        let y = self.absolute-position.y - root.viewport-y;
+        if y < 0px {
+            root.scroll-offset -= y - Metrics.s2;
+        }
+        if y + self.height > root.viewport-height {
+            root.scroll-offset -= y + self.height - root.viewport-height + Metrics.s2;
+        }
+    }
+    changed focus-generation => {
+        if root.focus-id != "" && root.focus-id == root.requested-focus-id {
+            root.request-focus();
+            root.ensure-field-visible();
+        }
+    }
+    changed keyboard-height => { root.ensure-field-visible(); }
     callback edited(text: string);
+    callback accepted();
     height: root.big ? 80px : 64px;
     horizontal-stretch: 1;
     forward-focus: editor;
@@ -574,6 +650,7 @@ component TextField inherits Rectangle {
                 vertical-alignment: center;
                 horizontal-stretch: 1;
                 edited => { root.edited(root.value); }
+                accepted => { root.accepted(); }
             }
         }
     }
@@ -627,6 +704,7 @@ component DisputeBanner inherits Target {
 
 component ErrorBanner inherits Rectangle {
     in property <string> text;
+    in property <AccessibleLiveness> live-region: AccessibleLiveness.off;
     in property <bool> retry-visible: false;
     in property <bool> dismissible: true;
     in property <string> retry-accessible-label: "Retry";
@@ -647,7 +725,7 @@ component ErrorBanner inherits Rectangle {
         HorizontalLayout {
             spacing: Metrics.s3;
             Icon { kind: "warn"; color: Colors.error; width: 16px; height: 16px; horizontal-stretch: 0; vertical-stretch: 0; }
-            Body { text: root.text; color: Colors.error-ink; horizontal-stretch: 1; accessible-label: root.text; }
+            Body { text: root.text; color: Colors.error-ink; horizontal-stretch: 1; accessible-label: root.text; accessible-live-region: root.live-region; }
             if root.dismissible: Target {
                 width: Metrics.touch;
                 horizontal-stretch: 0;
@@ -674,6 +752,7 @@ component ErrorBanner inherits Rectangle {
 
 component EmptyState inherits Rectangle {
     in property <string> text;
+    in property <string> detail: "";
     min-height: Metrics.s30;
     VerticalLayout {
         padding: Metrics.s6;
@@ -697,22 +776,182 @@ component EmptyState inherits Rectangle {
             horizontal-alignment: center;
             accessible-label: root.text;
         }
+        if root.detail != "": Small {
+            text: root.detail;
+            horizontal-alignment: center;
+            accessible-label: root.detail;
+        }
     }
 }
 
 component LoadingSpinner inherits Rectangle {
     in property <bool> reduced-motion: false;
+    in property <bool> started: false;
     width: Metrics.s6;
     height: Metrics.s6;
     accessible-role: progress-indicator;
     accessible-label: "Loading group";
-    Rectangle {
+    spinner := Rectangle {
         width: 100%; height: 100%;
-        transform-rotation: root.reduced-motion ? 0deg : mod(animation-tick(), 1s) / 1s * 360deg;
+        transform-rotation: root.started ? 360deg : 0deg;
+        animate transform-rotation {
+            duration: 1s;
+            iteration-count: -1;
+            direction: AnimationDirection.alternate;
+            angle-interpolation: AngleInterpolation.linear;
+            easing: linear;
+            enabled: !root.reduced-motion;
+        }
         Path {
             width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
             commands: "M 12 2 A 10 10 0 1 1 2 12";
             stroke: Colors.positive; stroke-width: 2px; fill: transparent;
+        }
+    }
+}
+
+component EnsureVisible inherits Rectangle {
+    in property <length> keyboard-height: 0px;
+    in property <int> focus-generation: 0;
+    in-out property <length> scroll-offset: 0px;
+    in property <length> viewport-height: 0px;
+    in property <length> viewport-y: 0px;
+    function ensure-in-viewport() {
+        let y = self.absolute-position.y - root.viewport-y;
+        if y < 0px {
+            root.scroll-offset -= y - Metrics.s2;
+        }
+        if y + self.height > root.viewport-height {
+            root.scroll-offset -= y + self.height - root.viewport-height + Metrics.s2;
+        }
+    }
+    changed keyboard-height => { root.ensure-in-viewport(); }
+    changed focus-generation => { root.ensure-in-viewport(); }
+    height: content.preferred-height;
+    content := VerticalLayout {
+        width: root.width;
+        @children
+    }
+}
+
+component InlineNameEditor inherits Rectangle {
+    in property <string> label: "Name";
+    in property <string> submit-label: "Add member";
+    in property <string> error: "";
+    in property <AccessibleLiveness> error-live-region: AccessibleLiveness.polite;
+    in property <string> hint: "";
+    in property <string> action-label: "";
+    in property <string> submit-focus-id: "";
+    in property <bool> enabled: true;
+    in property <bool> can-submit: false;
+    in property <string> focus-id: "inline-name";
+    in property <string> requested-focus-id: "";
+    in property <int> focus-generation: 0;
+    in property <length> keyboard-height: 0px;
+    in-out property <length> scroll-offset: 0px;
+    in property <length> viewport-height: 0px;
+    in property <length> viewport-y: 0px;
+    in-out property <string> value;
+    callback edited(text: string);
+    callback cancel();
+    callback submit();
+    callback action();
+    height: content.preferred-height;
+    content := VerticalLayout {
+        width: root.width;
+        spacing: Metrics.s2;
+        TextField {
+            label: root.label;
+            value <=> root.value;
+            enabled: root.enabled;
+            autofocus: true;
+            focus-id: root.focus-id;
+            requested-focus-id: root.requested-focus-id;
+            focus-generation: root.focus-generation;
+            keyboard-height: root.keyboard-height;
+            scroll-offset <=> root.scroll-offset;
+            viewport-height: root.viewport-height;
+            viewport-y: root.viewport-y;
+            edited(text) => { root.edited(text); }
+            accepted => { if root.enabled && root.can-submit { root.submit(); } }
+        }
+        if root.error != "": EnsureVisible {
+            keyboard-height: root.keyboard-height;
+            focus-generation: root.focus-generation;
+            scroll-offset <=> root.scroll-offset;
+            viewport-height: root.viewport-height;
+            viewport-y: root.viewport-y;
+            Small {
+                text: root.error;
+                color: Colors.error;
+                accessible-label: root.error;
+                accessible-live-region: root.error-live-region;
+            }
+        }
+        if root.action-label != "": Btn {
+            text: root.action-label;
+            accessible-label: root.action-label;
+            clicked => { root.action(); }
+        }
+        if root.hint != "": Small {
+            text: root.hint;
+            accessible-label: root.hint;
+        }
+        HorizontalLayout {
+            spacing: Metrics.s2;
+            Btn {
+                text: "Cancel";
+                enabled: root.enabled;
+                horizontal-stretch: 1;
+                clicked => { root.cancel(); }
+            }
+            Btn {
+                text: root.submit-label;
+                filled: true;
+                enabled: root.enabled && root.can-submit;
+                focus-id: root.submit-focus-id;
+                requested-focus-id: root.requested-focus-id;
+                focus-generation: root.focus-generation;
+                horizontal-stretch: 1;
+                clicked => { root.submit(); }
+            }
+        }
+    }
+}
+
+component SettingsMemberRow inherits Target {
+    in property <SettingsMemberItem> member;
+    height: 64px;
+    background: Colors.card;
+    border-color: Colors.outline;
+    border-width: 1px;
+    border-radius: Metrics.radius-card;
+    accessible-label: root.member.manage_label;
+    accessible-description: root.member.is_self ? root.member.label : "";
+    HorizontalLayout {
+        padding: Metrics.s3;
+        spacing: Metrics.s3;
+        Avatar {
+            name: root.member.name;
+            initial: root.member.initial;
+            avatar-color: root.member.avatar_color;
+            accessible-role: none;
+            accessible-label: "";
+        }
+        Body {
+            text: root.member.label;
+            horizontal-stretch: 1;
+            overflow: elide;
+            accessible-label: root.member.label;
+        }
+        Icon {
+            accessible-role: none;
+            kind: "chevron";
+            color: Colors.muted;
+            width: 16px;
+            height: 16px;
+            horizontal-stretch: 0;
+            vertical-stretch: 0;
         }
     }
 }
@@ -725,19 +964,68 @@ component BottomSheet inherits Rectangle {
     in property <[ParticipantItem]> payer-options: [];
     in property <[LedgerItem]> ledgers: [];
     in property <string> groups-title: "Groups";
+    in property <string> new-group-action-label: "New group";
+    in property <bool> has-current-group: false;
+    in property <bool> has-new-group-draft: false;
+    in property <SettingsMemberItem> member;
+    in property <[EntityItem]> addable-people: [];
+    in property <int> addable-people-count: 0;
+    in-out property <string> add-person-search: "";
+    in property <string> add-person-subtitle: "";
+    in property <string> add-person-empty: "Everyone is already in this group.";
+    in property <string> add-person-no-match: "";
+    in property <bool> add-person-editor-open: false;
+    in-out property <string> add-person-name: "";
+    in property <string> add-person-error: "";
+    in property <string> add-person-consequence: "";
+    in property <string> add-person-match-id: "";
+    in property <string> add-person-match-label: "";
+    in property <string> requested-focus-id: "";
+    in property <int> focus-generation: 0;
+    in property <bool> add-person-can-submit: false;
+    in property <bool> write-locked: false;
+    in property <bool> save-pending: false;
+    in property <string> error-text: "";
+    in property <bool> error-retry-visible: false;
+    in property <bool> cancel-save-visible: false;
+    in property <string> retry-accessible-label: "Retry save";
+    in property <string> recovery-operation-kind: "";
+    in property <string> recovery-target-id: "";
+    in property <string> recovery-entity-id: "";
+    in property <string> recovery-change-id: "";
+    in property <string> group-id: "";
+    in property <string> add-person-group-id: "";
+    out property <bool> management-sheet: root.kind == "ledger" || root.kind == "member" || root.kind == "add-member";
+    out property <bool> recovery-matches: root.kind == "member" ? root.recovery-operation-kind == "RemoveMember" && root.recovery-target-id == root.group-id && root.recovery-entity-id == root.member.id : root.kind == "add-member" ? root.recovery-target-id == root.group-id && (root.recovery-operation-kind == "AddMember" || (root.recovery-operation-kind == "AddPersonToGroup" && root.add-person-group-id == root.group-id)) : false;
     in property <length> safe-left;
     in property <length> safe-top;
     in property <length> safe-right;
     in property <length> safe-bottom;
     in property <length> keyboard-height;
+    in-out property <length> scroll-offset: 0px;
     in property <bool> reduced-motion: false;
     callback dismiss();
     callback payer-selected(id: string, name: string);
     callback mode-selected(equal: bool);
     callback ledger-selected(id: string);
+    callback new-group-clicked();
+    callback group-settings-clicked();
+    callback discard-group-draft();
+    callback remove-member(id: string);
+    callback add-existing-person(id: string);
+    callback open-add-person-editor();
+    callback cancel-add-person-editor();
+    callback add-person-submitted(name: string);
+    callback add-person-match-selected(id: string);
+    callback add-person-search-changed(text: string);
+    callback add-person-name-changed(text: string);
+    callback retry();
+    callback dismiss-error();
+    callback cancel-save();
     background: Colors.scrim;
     accessible-role: groupbox;
-    accessible-label: root.kind == "payer" ? "Choose payer" : root.kind == "mode" ? "Choose split mode" : root.groups-title;
+    accessible-label: root.kind == "payer" ? "Choose payer" : root.kind == "mode" ? "Choose split mode" : root.kind == "member" ? root.member.label : root.kind == "add-member" ? "Add member" : root.groups-title;
+    accessible-description: root.kind == "member" && root.member.is_self ? root.member.label : "";
     TouchArea { clicked => { root.dismiss(); } }
     sheet-focus := FocusScope {
         width: 100%; height: 100%;
@@ -746,7 +1034,7 @@ component BottomSheet inherits Rectangle {
             x: root.safe-left;
             y: root.height - max(root.safe-bottom, root.keyboard-height) - self.height;
             width: root.width - root.safe-left - root.safe-right;
-            height: min(320px, max(0px, root.height - root.safe-top - max(root.safe-bottom, root.keyboard-height) - Metrics.s4));
+            height: min(root.kind == "add-member" ? 640px : root.kind == "member" ? 440px : root.kind == "ledger" ? 440px : 320px, max(0px, root.height - root.safe-top - max(root.safe-bottom, root.keyboard-height) - Metrics.s4));
             background: Colors.sheet;
             border-color: Colors.outline;
             border-width: 1px;
@@ -756,13 +1044,40 @@ component BottomSheet inherits Rectangle {
             VerticalLayout {
                 padding: Metrics.s4;
                 spacing: Metrics.s3;
-                Heading {
-                    text: root.kind == "payer" ? "Choose payer" : root.kind == "mode" ? "Choose split mode" : root.groups-title;
-                    accessible-label: self.text;
+                sheet-heading := FocusScope {
+                    height: sheet-heading-text.preferred-height;
+                    vertical-stretch: 0;
+                    accessible-role: groupbox;
+                    accessible-label: root.kind == "payer" ? "Choose payer" : root.kind == "mode" ? "Choose split mode" : root.kind == "member" ? root.member.label : root.kind == "add-member" ? "Add member" : root.groups-title;
+                    init => { self.focus(); }
+                    sheet-heading-text := Heading {
+                        text: root.kind == "payer" ? "Choose payer" : root.kind == "mode" ? "Choose split mode" : root.kind == "member" ? root.member.label : root.kind == "add-member" ? "Add member" : root.groups-title;
+                        accessible-label: self.text;
+                    }
                 }
-                Flickable {
+                if root.management-sheet && root.recovery-matches && root.save-pending: StatusLine {
+                    text: "Saving…";
+                    status-ok: true;
+                    show-icon: false;
+                    live-region: AccessibleLiveness.polite;
+                }
+                if root.management-sheet && root.error-text != "": ErrorBanner {
+                    text: root.error-text;
+                    live-region: root.recovery-matches ? AccessibleLiveness.assertive : AccessibleLiveness.off;
+                    retry-visible: root.error-retry-visible && root.recovery-matches;
+                    dismissible: true;
+                    retry-accessible-label: root.retry-accessible-label;
+                    dismiss => { root.dismiss-error(); }
+                    retry => { root.retry(); }
+                }
+                if root.management-sheet && root.recovery-matches && root.cancel-save-visible: Btn {
+                    text: "Cancel";
+                    clicked => { root.cancel-save(); }
+                }
+                sheet-scroll := Flickable {
                     content-width: self.width;
                     content-height: options.preferred-height;
+                    content-y <=> root.scroll-offset;
                     options := VerticalLayout {
                         width: parent.width;
                         height: self.preferred-height;
@@ -774,7 +1089,7 @@ component BottomSheet inherits Rectangle {
                                 border-color: Colors.outline;
                                 border-width: 1px;
                                 border-radius: Metrics.radius-card;
-                                accessible-label: "Payer " + option.name;
+                                accessible-label: option.accessible_label;
                                 clicked => { root.payer-selected(option.id, option.name); }
                                 HorizontalLayout {
                                     padding: Metrics.s3;
@@ -796,7 +1111,7 @@ component BottomSheet inherits Rectangle {
                                 border-color: Colors.outline;
                                 border-width: 1px;
                                 border-radius: Metrics.radius-card;
-                                accessible-label: "Mode " + name;
+                                accessible-label: index == 0 ? "Mode Equally" : "Mode Custom";
                                 clicked => { root.mode-selected(index == 0); }
                                 HorizontalLayout {
                                     padding: Metrics.s4;
@@ -814,7 +1129,16 @@ component BottomSheet inherits Rectangle {
                                 border-width: 1px;
                                 border-radius: Metrics.radius-card;
                                 accessible-label: ledger.accessible_label;
-                                clicked => { root.ledger-selected(ledger.id); }
+                                accessible-checkable: true;
+                                accessible-checked: ledger.current;
+                                enabled: !root.write-locked;
+                                clicked => {
+                                    if ledger.current {
+                                        root.dismiss();
+                                    } else {
+                                        root.ledger-selected(ledger.id);
+                                    }
+                                }
                                 VerticalLayout {
                                     padding: Metrics.s4;
                                     spacing: Metrics.s1;
@@ -829,6 +1153,169 @@ component BottomSheet inherits Rectangle {
                                     }
                                 }
                             }
+                            Btn {
+                                text: root.new-group-action-label;
+                                leading-icon: "plus";
+                                filled: true;
+                                clicked => { root.new-group-clicked(); }
+                            }
+                            if root.has-current-group: Btn {
+                                text: "Group settings";
+                                clicked => { root.group-settings-clicked(); }
+                            }
+                            if root.has-new-group-draft: Btn {
+                                text: "Discard draft";
+                                enabled: !root.write-locked;
+                                clicked => { root.discard-group-draft(); }
+                            }
+                        }
+                        if root.kind == "member": VerticalLayout {
+                            spacing: Metrics.s3;
+                            HorizontalLayout {
+                                spacing: Metrics.s3;
+                                Avatar {
+                                    name: root.member.name;
+                                    initial: root.member.initial;
+                                    avatar-color: root.member.avatar_color;
+                                }
+                                Body {
+                                    text: root.member.group_name;
+                                    horizontal-stretch: 1;
+                                    accessible-label: root.member.group_name;
+                                }
+                            }
+                            Small {
+                                text: root.member.removal_scope;
+                                accessible-label: root.member.removal_scope;
+                            }
+                            if root.member.draft_warning != "": Small {
+                                text: root.member.draft_warning;
+                                color: Colors.warning-ink;
+                                accessible-label: root.member.draft_warning;
+                                accessible-live-region: AccessibleLiveness.polite;
+                            }
+                            if root.member.removal_reason != "": Small {
+                                text: root.member.removal_reason;
+                                color: Colors.error;
+                                accessible-label: root.member.removal_reason;
+                                accessible-live-region: AccessibleLiveness.polite;
+                            }
+                            if !root.member.is_self: Btn {
+                                text: "Remove from group";
+                                negative: true;
+                                enabled: root.member.can_remove && !root.write-locked;
+                                accessible-label: root.member.remove_label;
+                                clicked => {
+                                    member-close.request-focus();
+                                    root.remove-member(root.member.id);
+                                }
+                            }
+                            member-close := Btn {
+                                text: "Close";
+                                clicked => { root.dismiss(); }
+                            }
+                        }
+                        if root.kind == "add-member": VerticalLayout {
+                            spacing: Metrics.s3;
+                            Body {
+                                text: root.add-person-subtitle;
+                                accessible-label: root.add-person-subtitle;
+                            }
+                            if root.addable-people-count > 8: TextField {
+                                label: "Search people";
+                                value <=> root.add-person-search;
+                                keyboard-height: root.keyboard-height;
+                                scroll-offset <=> root.scroll-offset;
+                                viewport-height: sheet-scroll.height;
+                                viewport-y: sheet-scroll.absolute-position.y;
+                                edited(text) => { root.add-person-search-changed(text); }
+                            }
+                            for person in root.addable-people: Target {
+                                min-height: 64px;
+                                background: Colors.card;
+                                border-color: Colors.outline;
+                                border-width: 1px;
+                                border-radius: Metrics.radius-card;
+                                accessible-label: person.action_label;
+                                enabled: !root.write-locked;
+                                clicked => {
+                                    add-close.request-focus();
+                                    root.add-existing-person(person.id);
+                                }
+                                HorizontalLayout {
+                                    padding: Metrics.s3;
+                                    spacing: Metrics.s3;
+                                    Avatar {
+                                        name: person.name;
+                                        initial: person.initial;
+                                        avatar-color: person.avatar_color;
+                                    }
+                                    Body {
+                                        text: person.name;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                        accessible-label: person.name;
+                                    }
+                                    Icon {
+                                        kind: "plus";
+                                        color: Colors.positive;
+                                        width: 18px;
+                                        height: 18px;
+                                        horizontal-stretch: 0;
+                                        vertical-stretch: 0;
+                                    }
+                                }
+                            }
+                            if root.addable-people-count == 0 && root.add-person-search == "": Small {
+                                text: root.add-person-empty;
+                                accessible-label: root.add-person-empty;
+                            }
+                            if root.addable-people.length == 0 && root.add-person-search != "": EnsureVisible {
+                                keyboard-height: root.keyboard-height;
+                                scroll-offset <=> root.scroll-offset;
+                                viewport-height: sheet-scroll.height;
+                                viewport-y: sheet-scroll.absolute-position.y;
+                                Small {
+                                    text: root.add-person-no-match;
+                                    accessible-label: root.add-person-no-match;
+                                    accessible-live-region: AccessibleLiveness.polite;
+                                }
+                            }
+                            if !root.add-person-editor-open: Btn {
+                                text: "New member";
+                                leading-icon: "plus";
+                                enabled: !root.write-locked;
+                                clicked => { root.open-add-person-editor(); }
+                            }
+                            if root.add-person-editor-open: InlineNameEditor {
+                                label: "Name";
+                                submit-label: "Add member";
+                                value <=> root.add-person-name;
+                                error: root.add-person-error;
+                                error-live-region: AccessibleLiveness.off;
+                                hint: root.add-person-consequence;
+                                action-label: root.add-person-match-label;
+                                enabled: !root.write-locked;
+                                can-submit: root.add-person-can-submit;
+                                focus-id: "add-person-name";
+                                requested-focus-id: root.requested-focus-id;
+                                focus-generation: root.focus-generation;
+                                keyboard-height: root.keyboard-height;
+                                scroll-offset <=> root.scroll-offset;
+                                viewport-height: sheet-scroll.height;
+                                viewport-y: sheet-scroll.absolute-position.y;
+                                action => { root.add-person-match-selected(root.add-person-match-id); }
+                                edited(text) => { root.add-person-name-changed(text); }
+                                cancel => { root.cancel-add-person-editor(); }
+                                submit => {
+                                    add-close.request-focus();
+                                    root.add-person-submitted(root.add-person-name);
+                                }
+                            }
+                            add-close := Btn {
+                                text: "Close";
+                                clicked => { root.dismiss(); }
+                            }
                         }
                     }
                 }
@@ -842,7 +1329,7 @@ component ChoiceRow inherits Target {
     in property <bool> checked;
     min-height: Metrics.s22;
     accessible-role: radio-button;
-    accessible-label: root.item.author + " · " + root.item.time + " · " + root.item.summary + (root.item.is_deleted ? "" : " · " + root.item.amount);
+    accessible-label: root.item.accessible_label;
     accessible-checkable: true;
     accessible-checked: root.checked;
     HorizontalLayout {
@@ -873,7 +1360,7 @@ component ChoiceRow inherits Target {
         VerticalLayout {
             horizontal-stretch: 1;
             spacing: Metrics.s1;
-            Small { text: root.item.author + " · " + root.item.time; color: Colors.warning-ink; accessible-label: root.item.author + " · " + root.item.time; }
+            Small { text: root.item.meta_label; color: Colors.warning-ink; accessible-label: root.item.meta_label; }
             Body { text: root.item.summary; color: root.item.is_deleted ? Colors.negative : Colors.warning-ink; accessible-label: root.item.summary; }
         }
         Body {
@@ -927,11 +1414,92 @@ export component AppWindow inherits Window {
     in-out property <string> balance-caption: "";
     in-out property <string> balance-amount: "All settled";
     in-out property <int> balance-direction: 0;
+    in-out property <bool> has-groups: false;
+    in-out property <bool> save-pending: false;
+    in-out property <bool> write-locked: false;
+    in-out property <string> participant-overflow: "";
+    in-out property <bool> expense-action-enabled: true;
+    in-out property <string> new-group-action-label: "New group";
+    in-out property <bool> has-new-group-draft: false;
+    in-out property <string> recovery-retry-label: "Retry save";
+    in-out property <string> recovery-operation-kind: "";
+    in-out property <string> recovery-target-id: "";
+    in-out property <string> recovery-entity-id: "";
+    in-out property <string> recovery-change-id: "";
+    in-out property <string> selection-save-error: "";
+    in-out property <bool> initial-loading: false;
+    in-out property <string> participant-overflow-label: "";
+    in-out property <string> empty-expenses-text: "No expenses yet — tap + to add one";
+    in-out property <string> pending-label: "";
+    in-out property <string> pending-count-text: "0";
+    in-out property <string> focus-target: "";
+    in-out property <int> focus-generation: 0;
+    in-out property <string> sheet-opener: "";
+
+    in-out property <string> new-group-name: "";
+    in-out property <bool> new-group-can-create: false;
+    in-out property <string> new-group-name-error: "";
+    in-out property <string> new-group-members-error: "";
+    in-out property <string> new-group-person-error: "";
+    in-out property <string> new-group-duplicate-message: "";
+    in-out property <string> new-group-duplicate-open-id: "";
+    in-out property <bool> new-group-has-multiple-duplicates: false;
+    in-out property <string> new-group-members-hint: "Choose who shares expenses in this group.";
+    in-out property <string> new-group-selection-hint: "";
+    in-out property <[NewGroupParticipantItem]> new-group-participants: [];
+    in-out property <[StagedPersonItem]> staged-people: [];
+    in-out property <bool> new-group-person-editor-open: false;
+    in-out property <bool> new-group-person-draft-active: false;
+    in-out property <string> new-group-person-editing-id: "";
+    in-out property <string> new-group-person-name: "";
+    in-out property <bool> new-group-person-can-submit: false;
+    in-out property <string> new-group-person-match-id: "";
+    in-out property <string> new-group-person-match-label: "";
+
+    in-out property <string> settings-group-id: "";
+    in-out property <string> settings-group-name: "";
+    in-out property <string> settings-rename-value: "";
+    in-out property <string> settings-rename-error: "";
+    in-out property <bool> settings-can-rename: false;
+    in-out property <bool> settings-can-save-rename: false;
+    in-out property <string> settings-duplicate-message: "";
+    in-out property <string> settings-duplicate-open-id: "";
+    in-out property <bool> settings-has-multiple-duplicates: false;
+    in-out property <string> settings-members-title: "Members (0)";
+    in-out property <[SettingsMemberItem]> settings-members: [];
+    in-out property <[EntityItem]> past-members: [];
+    in-out property <[EntityItem]> addable-people: [];
+    in-out property <int> addable-people-count: 0;
+    in-out property <string> settings-add-subtitle: "";
+    in-out property <bool> rename-editor-open: false;
+    in-out property <bool> rename-draft-active: false;
+    in-out property <string> rename-group-id: "";
+    in-out property <string> rename-draft-value: "";
+    in-out property <bool> add-person-editor-open: false;
+    in-out property <string> add-person-group-id: "";
+    in-out property <string> add-person-name: "";
+    in-out property <bool> add-person-can-submit: false;
+    in-out property <string> add-person-match-id: "";
+    in-out property <string> add-person-match-label: "";
+    in-out property <string> add-person-error: "";
+    in-out property <string> add-person-consequence: "";
+    in-out property <string> add-person-search: "";
+    in-out property <string> add-person-no-match: "";
+    in-out property <string> add-person-empty: "Everyone is already in this group.";
+    in-out property <SettingsMemberItem> selected-member;
 
     in-out property <string> form-description: "";
     in-out property <string> form-amount: "";
     in-out property <string> form-currency: "EUR";
+    in-out property <string> amount-field-label: "Amount in EUR";
     in-out property <string> form-payer: "Choose payer";
+    in-out property <string> payer-button-label: "Paid by Ana";
+    in-out property <string> split-mode-button-label: "and split equally";
+    in-out property <string> split-mode-equal-label: "and split equally";
+    in-out property <string> split-mode-custom-label: "and split custom";
+    in-out property <string> editor-split-accessible-label: "Paid by Ana and split equally";
+    in-out property <string> editor-split-equal-label: "Paid by Ana and split equally";
+    in-out property <string> editor-split-custom-label: "Paid by Ana and split custom";
     in-out property <string> form-payer-id: "";
     in-out property <[ParticipantItem]> payer-options: [];
     in-out property <string> editing-version: "";
@@ -955,11 +1523,18 @@ export component AppWindow inherits Window {
     in-out property <bool> assigned-ok: false;
     in-out property <[SplitSegment]> split-segments: [];
     in-out property <length> home-scroll-offset: 0px;
+    in-out property <length> new-group-scroll-offset: 0px;
+    in-out property <length> settings-scroll-offset: 0px;
     in-out property <string> last-event: "";
     in-out property <string> toast: "";
     in property <bool> debug: false;
+    // Slint 1.19 applies the backend motion preference to declarative animations.
+    // It exposes no public getter; this property is only a manual/fixture override.
     in property <bool> reduced-motion: false;
-    in property <length> keyboard-height: root.virtual-keyboard-size.height;
+    in-out property <bool> spinner-started: false;
+    in-out property <length> keyboard-height: root.virtual-keyboard-size.height;
+    in-out property <bool> ime-back-consumed: false;
+    changed keyboard-height => { root.ime-back-consumed = false; }
 
     callback sync-clicked();
     callback add-clicked();
@@ -995,18 +1570,172 @@ export component AppWindow inherits Window {
     callback add-entity(name: string);
     callback inject-test-dispute();
     callback dismiss-toast();
+    callback new-group-clicked();
+    callback group-settings-clicked();
+    callback new-group-name-changed(text: string);
+    callback new-group-participant-toggled(id: string, checked: bool);
+    callback staged-person-toggled(id: string, checked: bool);
+    callback new-group-person-name-changed(text: string);
+    callback cancel-new-person-editor();
+    callback new-group-person-submitted(id: string, name: string);
+    callback create-group-clicked();
+    callback open-existing-group(id: string);
+    callback discard-group-draft();
+    callback rename-value-changed(text: string);
+    callback rename-submitted(id: string, name: string);
+    callback member-remove-clicked(id: string);
+    callback add-existing-person(id: string);
+    callback add-person-name-changed(text: string);
+    callback add-person-search-changed(text: string);
+    callback add-person-submitted(name: string);
+    callback new-group-person-match-selected(id: string);
+    callback add-person-match-selected(id: string);
+    callback add-member-clicked();
+    callback ime-dismiss();
     callback back-pressed() -> bool;
 
     function record-event(name: string) {
         root.last-event = name;
     }
 
-    function show-sheet(kind: string) {
+    function show-sheet(kind: string, opener: string) {
+        root.sheet-opener = opener;
         root.sheet = kind;
     }
 
-    function close-sheet() {
-        root.sheet = "";
+    public function request-focus(target: string) {
+        root.focus-target = target;
+        root.focus-generation += 1;
+    }
+
+    public function close-sheet() {
+        if root.sheet != "" {
+            root.sheet = "";
+            if root.sheet-opener != "" {
+                root.request-focus(root.sheet-opener);
+            }
+        }
+    }
+
+    public function hide-ime() {
+        root.ime-back-consumed = true;
+        back_scope.clear-focus();
+        root.ime-dismiss();
+    }
+
+    function open-new-person() {
+        if !root.write-locked {
+            if !root.new-group-person-draft-active {
+                root.new-group-person-editing-id = "";
+                root.new-group-person-name = "";
+                root.new-group-person-error = "";
+            }
+            root.new-group-person-draft-active = true;
+            root.new-group-person-editor-open = true;
+            root.new-group-person-can-submit = !root.write-locked;
+            root.new-group-person-name-changed(root.new-group-person-name);
+        }
+    }
+
+    function edit-staged-person(id: string, name: string) {
+        if !root.write-locked {
+            root.new-group-person-editing-id = id;
+            root.new-group-person-name = name;
+            root.new-group-person-error = "";
+            root.new-group-person-draft-active = true;
+            root.new-group-person-editor-open = true;
+            root.new-group-person-can-submit = !root.write-locked;
+            root.new-group-person-name-changed(name);
+        }
+    }
+
+    function dismiss-new-person() {
+        root.new-group-person-editor-open = false;
+        if root.new-group-person-name == "" && root.new-group-person-editing-id == "" {
+            root.new-group-person-draft-active = false;
+        }
+    }
+
+    function cancel-new-person() {
+        root.new-group-person-editor-open = false;
+        root.new-group-person-draft-active = false;
+        root.new-group-person-editing-id = "";
+        root.new-group-person-name = "";
+        root.new-group-person-error = "";
+        root.new-group-person-can-submit = false;
+        root.cancel-new-person-editor();
+    }
+
+    function open-rename() {
+        if !root.write-locked {
+            if !root.rename-draft-active || root.rename-group-id != root.settings-group-id {
+                root.rename-group-id = root.settings-group-id;
+                root.rename-draft-value = root.settings-group-name;
+                root.settings-rename-error = "";
+                root.settings-duplicate-message = "";
+                root.settings-duplicate-open-id = "";
+                root.settings-has-multiple-duplicates = false;
+                root.settings-can-save-rename = false;
+            }
+            root.rename-draft-active = true;
+            root.rename-editor-open = true;
+            root.rename-value-changed(root.rename-draft-value);
+        }
+    }
+
+    function dismiss-rename() {
+        root.rename-editor-open = false;
+    }
+
+    function cancel-rename() {
+        root.rename-editor-open = false;
+        root.rename-draft-active = false;
+        root.rename-draft-value = root.settings-group-name;
+        root.settings-rename-error = "";
+        root.settings-duplicate-message = "";
+        root.settings-duplicate-open-id = "";
+        root.settings-has-multiple-duplicates = false;
+        root.settings-can-save-rename = false;
+    }
+
+    public function show-add-member() {
+        if root.add-person-group-id != root.settings-group-id {
+            root.add-person-editor-open = false;
+            root.add-person-name = "";
+            root.add-person-can-submit = false;
+            root.add-person-error = "";
+            root.add-person-search = "";
+            root.add-person-no-match = "";
+        } else if !root.add-person-editor-open {
+            root.add-person-name = "";
+            root.add-person-can-submit = false;
+            root.add-person-error = "";
+        }
+        root.add-person-group-id = root.settings-group-id;
+        root.show-sheet("add-member", "add-member");
+        if !root.add-person-editor-open {
+            root.add-person-name-changed(root.add-person-name);
+        }
+    }
+
+    function open-add-person() {
+        if !root.write-locked {
+            if root.add-person-name == "" && root.addable-people.length == 0 && root.add-person-search != "" {
+                root.add-person-name = root.add-person-search;
+            }
+            root.add-person-error = "";
+            root.add-person-editor-open = true;
+            root.add-person-can-submit = !root.write-locked;
+            root.add-person-name-changed(root.add-person-name);
+        }
+    }
+
+    function cancel-add-person() {
+        root.add-person-editor-open = false;
+        root.add-person-name = "";
+        root.add-person-error = "";
+        root.add-person-can-submit = false;
+        root.add-person-name-changed("");
     }
 
     function select-tab(index: int) {
@@ -1015,9 +1744,18 @@ export component AppWindow inherits Window {
     }
 
     back-pressed => {
-        if root.sheet != "" {
+        if root.keyboard-height > 0px && !root.ime-back-consumed {
+            root.hide-ime();
+            true
+        } else if root.sheet != "" {
             root.close-sheet();
             root.dismiss-sheet();
+            true
+        } else if root.page == "group-new" && root.new-group-person-editor-open {
+            root.dismiss-new-person();
+            true
+        } else if root.page == "group-settings" && root.rename-editor-open {
+            root.dismiss-rename();
             true
         } else if root.page == "onboarding" || root.page == "home" {
             false
@@ -1028,20 +1766,26 @@ export component AppWindow inherits Window {
     }
 
     changed page => {
-        root.sheet = "";
+        if root.page == "group-new" && root.new-group-person-draft-active {
+            root.new-group-person-editor-open = true;
+        }
+        if root.page == "group-settings" && root.rename-draft-active && root.rename-group-id == root.settings-group-id {
+            root.rename-editor-open = true;
+        }
     }
 
     back_scope := FocusScope {
         width: 100%; height: 100%;
         key-pressed(event) => {
-            if event.text == Key.Back {
+            if event.text == Key.Back || event.text == Key.Escape {
                 return root.back-pressed() ? accept : reject;
             }
             return reject;
         }
         content := FocusScope {
             width: 100%; height: 100%;
-            enabled: root.sheet == "";
+            enabled: root.sheet == "" && !root.initial-loading;
+            visible: root.sheet == "" && !root.initial-loading;
             global-banners := VerticalLayout {
                 x: root.safe-area-insets.left;
                 y: root.safe-area-insets.top;
@@ -1055,21 +1799,47 @@ export component AppWindow inherits Window {
                         padding-left: Metrics.s4;
                         padding-right: Metrics.s4;
                         spacing: Metrics.s3;
-                        LoadingSpinner { reduced-motion: root.reduced-motion; }
+                        LoadingSpinner {
+                            reduced-motion: root.reduced-motion;
+                            started: root.spinner-started;
+                        }
                         Text {
                             text: root.loading-group-label;
                             color: Colors.muted;
                             font-size: 14px;
                             vertical-alignment: center;
                             accessible-label: root.loading-group-label;
+                            accessible-live-region: root.sheet == "" ? AccessibleLiveness.polite : AccessibleLiveness.off;
+                        }
+                    }
+                }
+                if root.save-pending: Rectangle {
+                    height: Metrics.touch;
+                    background: Colors.card;
+                    HorizontalLayout {
+                        padding-left: Metrics.s4;
+                        padding-right: Metrics.s4;
+                        spacing: Metrics.s3;
+                        LoadingSpinner {
+                            reduced-motion: root.reduced-motion;
+                            started: root.spinner-started;
+                        }
+                        Text {
+                            text: "Saving…";
+                            color: Colors.muted;
+                            font-size: 14px;
+                            vertical-alignment: center;
+                            accessible-label: "Saving…";
+                            accessible-live-region: root.sheet == "" ? AccessibleLiveness.polite : AccessibleLiveness.off;
                         }
                     }
                 }
                 if root.error-text != "": ErrorBanner {
                     text: root.error-text;
+                    live-region: root.sheet == "" ? AccessibleLiveness.assertive : AccessibleLiveness.off;
                     retry-visible: root.error-retry-visible;
                     dismissible: true;
-                    retry-accessible-label: "Retry save";
+                    retry-accessible-label: root.recovery-retry-label;
                     dismiss => { root.record-event("dismiss_error"); root.dismiss-error(); }
                     retry => { root.record-event("retry_save"); root.retry-save(); }
                 }
@@ -1080,6 +1850,7 @@ export component AppWindow inherits Window {
                 }
                 if root.load-error-text != "": ErrorBanner {
                     text: root.load-error-text;
+                    live-region: root.sheet == "" ? AccessibleLiveness.assertive : AccessibleLiveness.off;
                     retry-visible: true;
                     dismissible: false;
                     retry-accessible-label: "Retry load";
@@ -1087,6 +1858,7 @@ export component AppWindow inherits Window {
                 }
                 if root.ledger-error-text != "": ErrorBanner {
                     text: root.ledger-error-text;
+                    live-region: root.sheet == "" ? AccessibleLiveness.assertive : AccessibleLiveness.off;
                     retry-visible: true;
                     dismissible: false;
                     retry-accessible-label: root.retry-group-load-label;
@@ -1122,7 +1894,7 @@ export component AppWindow inherits Window {
                             border-color: Colors.outline;
                             border-width: 1px;
                             border-radius: Metrics.radius-card;
-                            accessible-label: entity.name + (entity.removed ? " (removed)" : "");
+                            accessible-label: entity.accessible_label;
                             enabled: !entity.removed && !root.identity-inputs-locked;
                             clicked => { root.record-event("select_entity"); root.select-entity(entity.id); }
                             HorizontalLayout {
@@ -1134,7 +1906,7 @@ export component AppWindow inherits Window {
                                     avatar-color: entity.avatar_color;
                                 }
                                 Body {
-                                    text: entity.name + (entity.removed ? " (removed)" : "");
+                                    text: entity.display_label;
                                     color: entity.removed ? Colors.disabled : Colors.ink;
                                     horizontal-stretch: 1;
                                     overflow: elide;
@@ -1186,30 +1958,95 @@ export component AppWindow inherits Window {
                             title: root.group-title;
                             group-chooser-label: root.group-chooser-label;
                             pending: root.pending;
+                            pending-label: root.pending-label;
+                            pending-count-text: root.pending-count-text;
+                            requested-focus-id: root.focus-target;
+                            focus-generation: root.focus-generation;
                             debug: root.debug;
                             sync-clicked => { root.record-event("sync"); root.sync-clicked(); }
-                            ledger-clicked => { root.record-event("open_ledger"); root.show-sheet("ledger"); root.open-ledger(); }
+                            ledger-clicked => { root.record-event("open_ledger"); root.show-sheet("ledger", "group-chooser"); root.open-ledger(); }
                             inject-clicked => { root.record-event("inject_test_dispute"); root.inject-test-dispute(); }
                         }
-                        if !root.has-group: EmptyState { text: "No groups yet."; }
+                        if !root.has-groups && !root.has-group: VerticalLayout {
+                            spacing: Metrics.s3;
+                            EmptyState {
+                                text: "No groups yet.";
+                                detail: "Create a group to start sharing expenses.";
+                            }
+                            Btn {
+                                text: root.new-group-action-label;
+                                leading-icon: "plus";
+                                filled: true;
+                                clicked => { root.record-event("new_group"); root.new-group-clicked(); }
+                            }
+                            if root.has-new-group-draft: Btn {
+                                text: "Discard draft";
+                                enabled: !root.write-locked;
+                                clicked => { root.record-event("discard_group_draft"); root.discard-group-draft(); }
+                            }
+                        }
+                        if root.has-groups && !root.has-group: VerticalLayout {
+                            spacing: Metrics.s3;
+                            EmptyState { text: "Choose a group to see its expenses."; }
+                            Btn {
+                                text: "Choose group";
+                                filled: true;
+                                focus-id: "choose-group";
+                                requested-focus-id: root.focus-target;
+                                focus-generation: root.focus-generation;
+                                clicked => { root.record-event("open_ledger"); root.show-sheet("ledger", "choose-group"); root.open-ledger(); }
+                            }
+                        }
                         if root.has-group: VerticalLayout {
                             spacing: Metrics.s4;
-                            HorizontalLayout {
-                                spacing: Metrics.s2;
+                            Target {
                                 height: Metrics.touch;
-                                accessible-role: groupbox;
                                 accessible-label: root.group-settings-label;
-                                for participant in root.participants: Avatar {
-                                    name: participant.name;
-                                    initial: participant.initial;
-                                    avatar-color: participant.avatar_color;
+                                focus-id: "home-members";
+                                requested-focus-id: root.focus-target;
+                                focus-generation: root.focus-generation;
+                                clicked => { root.record-event("group_settings"); root.group-settings-clicked(); }
+                                HorizontalLayout {
+                                    width: parent.width;
+                                    height: parent.height;
+                                    spacing: Metrics.s2;
+                                    for participant in root.participants: Avatar {
+                                        name: participant.name;
+                                        initial: participant.initial;
+                                        avatar-color: participant.avatar_color;
+                                    }
+                                    Body {
+                                        text: root.participant-names;
+                                        color: Colors.muted;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                        accessible-label: root.participant-names;
+                                    }
+                                    if root.participant-overflow != "": Small {
+                                        text: root.participant-overflow;
+                                        horizontal-stretch: 0;
+                                        accessible-label: root.participant-overflow-label;
+                                    }
+                                    Icon {
+                                        kind: "chevron";
+                                        color: Colors.muted;
+                                        width: 16px;
+                                        height: 16px;
+                                        horizontal-stretch: 0;
+                                        vertical-stretch: 0;
+                                    }
                                 }
-                                Body {
-                                    text: root.participant-names;
-                                    color: Colors.muted;
-                                    horizontal-stretch: 1;
-                                    overflow: elide;
-                                    accessible-label: root.participant-names;
+                            }
+                            if root.participants.length == 0: VerticalLayout {
+                                spacing: Metrics.s2;
+                                EmptyState { text: "This group has no active members."; }
+                                Btn {
+                                    text: "Add member";
+                                    leading-icon: "plus";
+                                    focus-id: "add-member";
+                                    requested-focus-id: root.focus-target;
+                                    focus-generation: root.focus-generation;
+                                    clicked => { root.add-member-clicked(); }
                                 }
                             }
                             if root.can-resume-draft: Btn {
@@ -1234,7 +2071,7 @@ export component AppWindow inherits Window {
                             }
                             if root.tab == 0: VerticalLayout {
                                 spacing: Metrics.s3;
-                                if root.expenses.length == 0: EmptyState { text: "No expenses yet — tap + to add one"; }
+                                if root.expenses.length == 0: EmptyState { text: root.empty-expenses-text; }
                                 for expense in root.expenses: ExpenseRow {
                                     item: expense;
                                     clicked => { root.record-event("edit_expense"); root.edit-clicked(expense.version); }
@@ -1261,6 +2098,393 @@ export component AppWindow inherits Window {
                     }
                 }
 
+                if root.page == "group-new": new-group-scroll := Flickable {
+                    x: root.safe-area-insets.left;
+                    y: root.safe-area-insets.top + global-banners.height;
+                    width: root.width - self.x - root.safe-area-insets.right;
+                    height: root.height - self.y - max(root.safe-area-insets.bottom, root.keyboard-height);
+                    content-width: self.width;
+                    content-height: new-group-body.preferred-height + Metrics.s8;
+                    content-y <=> root.new-group-scroll-offset;
+                    new-group-body := VerticalLayout {
+                        x: (new-group-scroll.width - self.width) / 2;
+                        y: Metrics.s4;
+                        width: min(600px, new-group-scroll.width - 32px);
+                        height: self.preferred-height;
+                        spacing: Metrics.s4;
+                        AppBar {
+                            page: "group-new";
+                            requested-focus-id: root.focus-target;
+                            focus-generation: root.focus-generation;
+                            title: "New group";
+                            save-enabled: root.new-group-can-create && !root.write-locked && !root.new-group-person-draft-active;
+                            back-clicked => { root.record-event("cancel_form"); root.back-pressed(); }
+                            save-clicked => { root.record-event("create_group"); root.create-group-clicked(); }
+                        }
+                        if root.new-group-person-draft-active: Small {
+                            text: "Save or cancel the open name editor before creating the group.";
+                            color: Colors.warning-ink;
+                            accessible-label: "Save or cancel the open name editor before creating the group.";
+                            accessible-live-region: AccessibleLiveness.polite;
+                        }
+                        group-name-field := TextField {
+                            label: "Group name";
+                            value <=> root.new-group-name;
+                            enabled: !root.write-locked;
+                            autofocus: true;
+                            focus-id: "group-name";
+                            requested-focus-id: root.focus-target;
+                            focus-generation: root.focus-generation;
+                            keyboard-height: root.keyboard-height;
+                            scroll-offset <=> root.new-group-scroll-offset;
+                            viewport-height: new-group-scroll.height;
+                            viewport-y: new-group-scroll.absolute-position.y;
+                            edited(text) => { root.record-event("set_new_group_name"); root.new-group-name-changed(text); }
+                            accepted => { root.create-group-clicked(); }
+                        }
+                        new-group-name-error-view := EnsureVisible {
+                            keyboard-height: root.keyboard-height;
+                            focus-generation: root.focus-generation;
+                            scroll-offset <=> root.new-group-scroll-offset;
+                            viewport-height: new-group-scroll.height;
+                            viewport-y: new-group-scroll.absolute-position.y;
+                            if root.new-group-name-error != "": Small {
+                                text: root.new-group-name-error;
+                                color: Colors.error;
+                                accessible-label: root.new-group-name-error;
+                                accessible-live-region: AccessibleLiveness.polite;
+                            }
+                        }
+                        if root.new-group-duplicate-message != "": VerticalLayout {
+                            spacing: Metrics.s2;
+                            Small {
+                                text: root.new-group-duplicate-message;
+                                color: Colors.warning-ink;
+                                accessible-label: root.new-group-duplicate-message;
+                                accessible-live-region: AccessibleLiveness.polite;
+                            }
+                            if root.new-group-duplicate-open-id != "": Btn {
+                                text: "Open existing group";
+                                clicked => { root.record-event("open_existing_group"); root.open-existing-group(root.new-group-duplicate-open-id); }
+                            }
+                            if root.new-group-has-multiple-duplicates: Btn {
+                                text: "Choose group";
+                                focus-id: "choose-group";
+                                requested-focus-id: root.focus-target;
+                                focus-generation: root.focus-generation;
+                                clicked => { root.show-sheet("ledger", "choose-group"); root.open-ledger(); }
+                            }
+                        }
+                        Heading { text: "Members"; accessible-label: "Members"; }
+                        Small {
+                            text: root.new-group-members-hint;
+                            accessible-label: root.new-group-members-hint;
+                        }
+                        for participant in root.new-group-participants: VerticalLayout {
+                            if root.new-group-participants.length == 1 && participant.is_self && root.staged-people.length == 0: Small {
+                                text: "Add someone now or later.";
+                                accessible-label: "Add someone now or later.";
+                            }
+                        }
+                        FlexboxLayout {
+                            flex-wrap: wrap;
+                            spacing-horizontal: Metrics.s2;
+                            spacing-vertical: Metrics.s2;
+                            for participant in root.new-group-participants: Btn {
+                                text: participant.label;
+                                leading-icon: "check";
+                                leading-icon-visible: participant.checked;
+                                chip: true;
+                                filled: participant.checked;
+                                enabled: !participant.locked && !root.write-locked;
+                                horizontal-stretch: 0;
+                                vertical-stretch: 0;
+                                accessible-label: participant.label;
+                                accessible-checkable: true;
+                                accessible-checked: participant.checked;
+                                clicked => {
+                                    participant.checked = !participant.checked;
+                                    root.record-event("toggle_new_group_member");
+                                    root.new-group-participant-toggled(participant.id, participant.checked);
+                                }
+                            }
+                            for person in root.staged-people: VerticalLayout {
+                                spacing: Metrics.s1;
+                                horizontal-stretch: 0;
+                                vertical-stretch: 0;
+                                Btn {
+                                    text: person.name;
+                                    leading-icon: "check";
+                                    leading-icon-visible: person.checked;
+                                    chip: true;
+                                    filled: person.checked;
+                                    enabled: !root.write-locked;
+                                    horizontal-stretch: 0;
+                                    accessible-label: person.name;
+                                    accessible-checkable: true;
+                                    accessible-checked: person.checked;
+                                    clicked => {
+                                        person.checked = !person.checked;
+                                        root.record-event("toggle_staged_person");
+                                        root.staged-person-toggled(person.id, person.checked);
+                                    }
+                                }
+                                Btn {
+                                    text: "Edit name";
+                                    enabled: !root.write-locked;
+                                    horizontal-stretch: 0;
+                                    accessible-label: person.edit_label;
+                                    clicked => { root.record-event("edit_staged_person"); root.edit-staged-person(person.id, person.name); }
+                                }
+                            }
+                        }
+                        if root.new-group-members-error != "": Small {
+                            text: root.new-group-members-error;
+                            color: Colors.error;
+                            accessible-label: root.new-group-members-error;
+                            accessible-live-region: AccessibleLiveness.polite;
+                        }
+                        new-group-inline := VerticalLayout {
+                            if root.new-group-person-editor-open: InlineNameEditor {
+                            label: "Name";
+                            submit-label: root.new-group-person-editing-id != "" ? "Save" : "Add member";
+                            value <=> root.new-group-person-name;
+                            error: root.new-group-person-error;
+                            action-label: root.new-group-person-match-label;
+                            enabled: !root.write-locked;
+                            can-submit: root.new-group-person-can-submit;
+                            focus-id: "new-group-person-name";
+                            requested-focus-id: root.focus-target;
+                            focus-generation: root.focus-generation;
+                            keyboard-height: root.keyboard-height;
+                            scroll-offset <=> root.new-group-scroll-offset;
+                            viewport-height: new-group-scroll.height;
+                            viewport-y: new-group-scroll.absolute-position.y;
+                            action => { root.new-group-person-match-selected(root.new-group-person-match-id); }
+                            edited(text) => {
+                                root.new-group-person-error = "";
+                                root.new-group-person-name-changed(text);
+                            }
+                            cancel => { root.record-event("cancel_inline_editor"); root.cancel-new-person(); }
+                            submit => {
+                                root.record-event("save_staged_person");
+                                root.new-group-person-submitted(root.new-group-person-editing-id, root.new-group-person-name);
+                            }
+                            }
+                        }
+                        if !root.new-group-person-editor-open: Btn {
+                            text: "New member";
+                            leading-icon: "plus";
+                            enabled: !root.write-locked;
+                            clicked => { root.record-event("new_group_member"); root.open-new-person(); }
+                        }
+                        if !root.new-group-person-editor-open && root.new-group-person-error != "": Small {
+                            text: root.new-group-person-error;
+                            color: Colors.error;
+                            accessible-label: root.new-group-person-error;
+                            accessible-live-region: AccessibleLiveness.polite;
+                        }
+                        Small {
+                            text: root.new-group-selection-hint;
+                            accessible-label: root.new-group-selection-hint;
+                        }
+                        if root.has-new-group-draft: Btn {
+                            text: "Discard draft";
+                            enabled: !root.write-locked;
+                            clicked => { root.record-event("discard_group_draft"); root.discard-group-draft(); }
+                        }
+                        if new-group-body.width < 360px: Btn {
+                            text: "Create group";
+                            filled: true;
+                            enabled: root.new-group-can-create && !root.write-locked && !root.new-group-person-draft-active;
+                            focus-id: "create-group";
+                            requested-focus-id: root.focus-target;
+                            focus-generation: root.focus-generation;
+                            clicked => { root.record-event("create_group"); root.create-group-clicked(); }
+                        }
+                    }
+                }
+
+                if root.page == "group-settings": settings-scroll := Flickable {
+                    x: root.safe-area-insets.left;
+                    y: root.safe-area-insets.top + global-banners.height;
+                    width: root.width - self.x - root.safe-area-insets.right;
+                    height: root.height - self.y - max(root.safe-area-insets.bottom, root.keyboard-height);
+                    content-width: self.width;
+                    content-height: settings-body.preferred-height + Metrics.s8;
+                    content-y <=> root.settings-scroll-offset;
+                    settings-body := VerticalLayout {
+                        x: (settings-scroll.width - self.width) / 2;
+                        y: Metrics.s4;
+                        width: min(600px, settings-scroll.width - 32px);
+                        height: self.preferred-height;
+                        spacing: Metrics.s4;
+                        AppBar {
+                            page: "group-settings";
+                            requested-focus-id: root.focus-target;
+                            focus-generation: root.focus-generation;
+                            title: "Group settings";
+                            back-clicked => { root.record-event("cancel_form"); root.back-pressed(); }
+                        }
+                        if root.settings-group-id == "": VerticalLayout {
+                            spacing: Metrics.s3;
+                            EmptyState { text: "This group is no longer available. Choose another group."; }
+                            Btn {
+                                text: "Choose group";
+                                filled: true;
+                                focus-id: "choose-group";
+                                requested-focus-id: root.focus-target;
+                                focus-generation: root.focus-generation;
+                                clicked => { root.show-sheet("ledger", "choose-group"); root.open-ledger(); }
+                            }
+                        }
+                        if !root.rename-editor-open: Card {
+                            Small { text: "Group name"; accessible-label: "Group name"; }
+                            HorizontalLayout {
+                                spacing: Metrics.s3;
+                                Body {
+                                    text: root.settings-group-name;
+                                    horizontal-stretch: 1;
+                                    overflow: elide;
+                                    accessible-label: root.settings-group-name;
+                                }
+                                Btn {
+                                    text: "Rename";
+                                    enabled: root.settings-can-rename && !root.write-locked;
+                                    focus-id: "rename";
+                                    requested-focus-id: root.focus-target;
+                                    focus-generation: root.focus-generation;
+                                    horizontal-stretch: 0;
+                                    clicked => { root.record-event("rename_group"); root.open-rename(); }
+                                }
+                            }
+                        }
+                        rename-inline := VerticalLayout {
+                            if root.rename-editor-open: InlineNameEditor {
+                            label: "Group name";
+                            submit-label: "Save";
+                            submit-focus-id: "rename-save";
+                            value <=> root.rename-draft-value;
+                            error: root.settings-rename-error;
+                            enabled: !root.write-locked;
+                            can-submit: root.settings-can-save-rename;
+                            focus-id: "rename-name";
+                            requested-focus-id: root.focus-target;
+                            focus-generation: root.focus-generation;
+                            keyboard-height: root.keyboard-height;
+                            scroll-offset <=> root.settings-scroll-offset;
+                            viewport-height: settings-scroll.height;
+                            viewport-y: settings-scroll.absolute-position.y;
+                            edited(text) => {
+                                root.settings-rename-error = "";
+                                root.rename-value-changed(text);
+                            }
+                            cancel => { root.record-event("cancel_rename"); root.cancel-rename(); }
+                            submit => {
+                                root.record-event("save_rename");
+                                root.rename-submitted(root.settings-group-id, root.rename-draft-value);
+                            }
+                            }
+                        }
+                        if root.settings-duplicate-message != "": VerticalLayout {
+                            spacing: Metrics.s2;
+                            Small {
+                                text: root.settings-duplicate-message;
+                                color: Colors.warning-ink;
+                                accessible-label: root.settings-duplicate-message;
+                                accessible-live-region: AccessibleLiveness.polite;
+                            }
+                            if root.settings-duplicate-open-id != "": Btn {
+                                text: "Open existing group";
+                                clicked => { root.record-event("open_existing_group"); root.open-existing-group(root.settings-duplicate-open-id); }
+                            }
+                            if root.settings-has-multiple-duplicates: Btn {
+                                text: "Choose group";
+                                focus-id: "choose-group";
+                                requested-focus-id: root.focus-target;
+                                focus-generation: root.focus-generation;
+                                clicked => { root.show-sheet("ledger", "choose-group"); root.open-ledger(); }
+                            }
+                        }
+                        if root.disputed: VerticalLayout {
+                            spacing: Metrics.s2;
+                            DisputeBanner {
+                                text: "Balances are hidden while a conflict is open";
+                                accessible-label: "Review conflict";
+                                clicked => { root.record-event("review_dispute"); root.review-clicked(); }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: Metrics.s3;
+                            Heading {
+                                text: root.settings-members-title;
+                                horizontal-stretch: 1;
+                                accessible-label: root.settings-members-title;
+                            }
+                            Btn {
+                                text: "Add member";
+                                leading-icon: "plus";
+                                enabled: root.settings-can-rename && !root.write-locked;
+                                focus-id: "add-member";
+                                requested-focus-id: root.focus-target;
+                                focus-generation: root.focus-generation;
+                                horizontal-stretch: 0;
+                                clicked => { root.record-event("add_member"); root.show-add-member(); }
+                            }
+                        }
+                        for member in root.settings-members: VerticalLayout {
+                            spacing: Metrics.s2;
+                            if root.settings-members.length == 1 && member.is_self: Small {
+                                text: "You're the only member in this group.";
+                                accessible-label: "You're the only member in this group.";
+                            }
+                            SettingsMemberRow {
+                                member: member;
+                                focus-id: member.id;
+                                requested-focus-id: root.focus-target;
+                                focus-generation: root.focus-generation;
+                                clicked => {
+                                    root.selected-member = member;
+                                    root.record-event("manage_member");
+                                    root.show-sheet("member", member.id);
+                                }
+                            }
+                        }
+                        if root.settings-members.length == 0: EmptyState {
+                            text: "This group has no active members.";
+                        }
+                        if root.past-members.length > 0: VerticalLayout {
+                            spacing: Metrics.s2;
+                            Heading { text: "Past members"; accessible-label: "Past members"; }
+                            for person in root.past-members: Rectangle {
+                                min-height: 64px;
+                                background: Colors.card;
+                                border-color: Colors.outline;
+                                border-width: 1px;
+                                border-radius: Metrics.radius-card;
+                                accessible-role: groupbox;
+                                accessible-label: person.action_label;
+                                HorizontalLayout {
+                                    padding: Metrics.s3;
+                                    spacing: Metrics.s3;
+                                    Avatar {
+                                        name: person.name;
+                                        initial: person.initial;
+                                        avatar-color: person.avatar_color;
+                                    }
+                                    Body {
+                                        text: person.name;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                        accessible-label: person.name;
+                                    }
+                                    Small { text: "Removed"; accessible-label: "Removed"; horizontal-stretch: 0; }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 if root.page == "editor": editor-scroll := Flickable {
                     x: root.safe-area-insets.left;
                     y: root.safe-area-insets.top + global-banners.height;
@@ -1276,6 +2500,8 @@ export component AppWindow inherits Window {
                         spacing: Metrics.s4;
                         AppBar {
                             page: "editor";
+                            requested-focus-id: root.focus-target;
+                            focus-generation: root.focus-generation;
                             title: root.editing ? "Edit expense" : "Add expense";
                             editing: root.editing;
                             save-enabled: root.save-enabled;
@@ -1285,10 +2511,11 @@ export component AppWindow inherits Window {
                         }
                         if root.editor-error != "": ErrorBanner {
                             text: root.editor-error;
+                            live-region: root.sheet == "" ? AccessibleLiveness.assertive : AccessibleLiveness.off;
                             dismissible: false;
                         }
                         TextField {
-                            label: "Amount in " + root.form-currency;
+                            label: root.amount-field-label;
                             prefix: root.form-currency;
                             input-type: InputType.decimal;
                             big: true;
@@ -1305,7 +2532,7 @@ export component AppWindow inherits Window {
                         VerticalLayout {
                             spacing: Metrics.s2;
                             accessible-role: groupbox;
-                            accessible-label: "Paid by " + root.form-payer + " and split " + (root.equal-split ? "equally" : "custom");
+                            accessible-label: root.editor-split-accessible-label;
                             HorizontalLayout {
                                 spacing: Metrics.s2;
                                 Body { text: "Paid by"; horizontal-stretch: 0; vertical-alignment: center; }
@@ -1314,8 +2541,11 @@ export component AppWindow inherits Window {
                                     trailing-icon: "caret";
                                     chip: true;
                                     horizontal-stretch: 0;
-                                    accessible-label: "Paid by " + root.form-payer;
-                                    clicked => { root.record-event("open_payer"); root.show-sheet("payer"); root.open-payer(); }
+                                    accessible-label: root.payer-button-label;
+                                    focus-id: "payer";
+                                    requested-focus-id: root.focus-target;
+                                    focus-generation: root.focus-generation;
+                                    clicked => { root.record-event("open_payer"); root.show-sheet("payer", "payer"); root.open-payer(); }
                                 }
                             }
                             HorizontalLayout {
@@ -1327,8 +2557,11 @@ export component AppWindow inherits Window {
                                     trailing-icon: "caret";
                                     chip: true;
                                     horizontal-stretch: 0;
-                                    accessible-label: "and split " + (root.equal-split ? "equally" : "custom");
-                                    clicked => { root.record-event("open_mode"); root.show-sheet("mode"); root.open-mode(); }
+                                    accessible-label: root.split-mode-button-label;
+                                    focus-id: "mode";
+                                    requested-focus-id: root.focus-target;
+                                    focus-generation: root.focus-generation;
+                                    clicked => { root.record-event("open_mode"); root.show-sheet("mode", "mode"); root.open-mode(); }
                                 }
                             }
                         }
@@ -1336,19 +2569,37 @@ export component AppWindow inherits Window {
                             spacing: Metrics.s3;
                             accessible-role: groupbox;
                             accessible-label: "Split equally";
-                            HorizontalLayout {
-                                spacing: Metrics.s2;
-                                for participant in root.equal-participants: Btn {
-                                    text: participant.name;
-                                    leading-icon: "check";
-                                    leading-icon-visible: participant.checked;
-                                    chip: true;
-                                    filled: participant.checked;
-                                    horizontal-stretch: 1;
-                                    accessible-label: participant.name;
-                                    clicked => {
-                                        participant.checked = !participant.checked;
-                                        root.participant-toggled(participant.id, participant.checked);
+                            FlexboxLayout {
+                                flex-wrap: wrap;
+                                spacing-horizontal: Metrics.s2;
+                                spacing-vertical: Metrics.s2;
+                                for participant in root.equal-participants: VerticalLayout {
+                                    spacing: Metrics.s1;
+                                    horizontal-stretch: 0;
+                                    vertical-stretch: 0;
+                                    Btn {
+                                        text: participant.name;
+                                        leading-icon: "check";
+                                        leading-icon-visible: participant.checked;
+                                        chip: true;
+                                        filled: participant.checked && participant.valid;
+                                        negative: !participant.valid;
+                                        enabled: !root.write-locked;
+                                        horizontal-stretch: 0;
+                                        accessible-label: participant.accessible_label;
+                                        accessible-description: participant.impact;
+                                        accessible-checkable: true;
+                                        accessible-checked: participant.checked;
+                                        clicked => {
+                                            participant.checked = !participant.checked;
+                                            root.participant-toggled(participant.id, participant.checked);
+                                        }
+                                    }
+                                    if !participant.valid: Small {
+                                        text: participant.impact;
+                                        color: Colors.error;
+                                        accessible-label: participant.impact;
+                                        accessible-live-region: AccessibleLiveness.polite;
                                     }
                                 }
                             }
@@ -1367,7 +2618,7 @@ export component AppWindow inherits Window {
                             for share in root.custom-shares: VerticalLayout {
                                 spacing: Metrics.s1;
                                 TextField {
-                                    label: share.name + " share";
+                                    label: share.field_label;
                                     value <=> share.input;
                                     edited(text) => { root.record-event("set_custom_share"); root.custom-share-changed(share.entity_id, text); }
                                 }
@@ -1406,6 +2657,8 @@ export component AppWindow inherits Window {
                         spacing: Metrics.s4;
                         AppBar {
                             page: "review";
+                            requested-focus-id: root.focus-target;
+                            focus-generation: root.focus-generation;
                             title: "Conflict review";
                             back-clicked => { root.record-event("cancel_review"); root.cancel-clicked(); }
                         }
@@ -1440,9 +2693,34 @@ export component AppWindow inherits Window {
                 }
         }
 
-        if root.toast != "": Rectangle {
+        if root.initial-loading: Rectangle {
+            width: root.width;
+            height: root.height;
+            background: Colors.surface;
+            accessible-role: groupbox;
+            accessible-label: "Loading…";
+            TouchArea { clicked => { } }
+            VerticalLayout {
+                alignment: center;
+                spacing: Metrics.s3;
+                LoadingSpinner {
+                            reduced-motion: root.reduced-motion;
+                            started: root.spinner-started;
+                        }
+                Text {
+                    text: "Loading…";
+                    color: Colors.muted;
+                    font-size: 14px;
+                    horizontal-alignment: center;
+                    accessible-label: "Loading…";
+                    accessible-live-region: AccessibleLiveness.polite;
+                }
+            }
+        }
+
+        if root.toast != "" && root.sheet == "": Rectangle {
             x: root.safe-area-insets.left + Metrics.s4;
-            y: root.safe-area-insets.top + global-banners.height + Metrics.s2;
+            y: root.safe-area-insets.top + global-banners.height + 88px;
             width: root.width - root.safe-area-insets.left - root.safe-area-insets.right - 2 * Metrics.s4;
             height: max(Metrics.touch, toast-content.preferred-height);
             background: Colors.sheet;
@@ -1453,9 +2731,10 @@ export component AppWindow inherits Window {
                 width: parent.width;
                 padding: Metrics.s3;
                 spacing: Metrics.s2;
-                Body { text: root.toast; horizontal-stretch: 1; accessible-label: root.toast; }
+                Body { text: root.toast; horizontal-stretch: 1; accessible-label: root.toast; accessible-live-region: AccessibleLiveness.polite; }
                 Target {
                     width: Metrics.touch;
+                    enabled: root.sheet == "";
                     accessible-label: "Dismiss notification";
                     clicked => { root.toast = ""; root.dismiss-toast(); }
                     Icon { kind: "x"; color: Colors.ink; width: 16px; height: 16px; }
@@ -1463,8 +2742,8 @@ export component AppWindow inherits Window {
             }
         }
 
-        if root.page == "home" && root.has-group: Fab {
-            enabled: root.sheet == "";
+        if root.page == "home" && root.has-group && root.expense-action-enabled && root.sheet == "": Fab {
+            enabled: true;
             x: root.width - root.safe-area-insets.right - self.width - Metrics.s4;
             y: root.height - max(root.safe-area-insets.bottom, root.keyboard-height) - self.height - Metrics.s4;
             clicked => { root.record-event("open_expense_form"); root.add-clicked(); }
@@ -1480,6 +2759,37 @@ export component AppWindow inherits Window {
             payer-options: root.payer-options;
             ledgers: root.ledgers;
             groups-title: root.groups-sheet-title;
+            new-group-action-label: root.new-group-action-label;
+            has-current-group: root.has-group;
+            has-new-group-draft: root.has-new-group-draft;
+            member: root.selected-member;
+            addable-people: root.addable-people;
+            addable-people-count: root.addable-people-count;
+            add-person-search <=> root.add-person-search;
+            add-person-subtitle: root.settings-add-subtitle;
+            add-person-empty: root.add-person-empty;
+            add-person-no-match: root.add-person-no-match;
+            add-person-editor-open: root.add-person-editor-open;
+            add-person-name <=> root.add-person-name;
+            add-person-error: root.add-person-error;
+            add-person-consequence: root.add-person-consequence;
+            add-person-match-id: root.add-person-match-id;
+            add-person-match-label: root.add-person-match-label;
+            add-person-can-submit: root.add-person-can-submit;
+            requested-focus-id: root.focus-target;
+            focus-generation: root.focus-generation;
+            recovery-operation-kind: root.recovery-operation-kind;
+            recovery-target-id: root.recovery-target-id;
+            recovery-entity-id: root.recovery-entity-id;
+            recovery-change-id: root.recovery-change-id;
+            group-id: root.settings-group-id;
+            add-person-group-id: root.add-person-group-id;
+            write-locked: root.write-locked;
+            save-pending: root.save-pending;
+            error-text: root.error-text;
+            error-retry-visible: root.error-retry-visible;
+            cancel-save-visible: root.cancel-save-visible;
+            retry-accessible-label: root.recovery-retry-label;
             safe-left: root.safe-area-insets.left;
             safe-top: root.safe-area-insets.top;
             safe-right: root.safe-area-insets.right;
@@ -1496,6 +2806,8 @@ export component AppWindow inherits Window {
             }
             mode-selected(equal) => {
                 root.equal-split = equal;
+                root.split-mode-button-label = equal ? root.split-mode-equal-label : root.split-mode-custom-label;
+                root.editor-split-accessible-label = equal ? root.editor-split-equal-label : root.editor-split-custom-label;
                 root.close-sheet();
                 root.record-event("set_draft_split_mode");
                 root.change-mode(equal);
@@ -1505,6 +2817,43 @@ export component AppWindow inherits Window {
                 root.record-event("open_ledger");
                 root.ledger-selected(id);
             }
+            new-group-clicked => {
+                root.close-sheet();
+                root.record-event("new_group");
+                root.new-group-clicked();
+            }
+            group-settings-clicked => {
+                root.close-sheet();
+                root.record-event("group_settings");
+                root.group-settings-clicked();
+            }
+            discard-group-draft => {
+                root.record-event("discard_group_draft");
+                root.discard-group-draft();
+            }
+            remove-member(id) => {
+                root.record-event("remove_member");
+                root.member-remove-clicked(id);
+            }
+            add-existing-person(id) => {
+                root.record-event("add_existing_member");
+                root.add-existing-person(id);
+            }
+            open-add-person-editor => { root.open-add-person(); }
+            cancel-add-person-editor => { root.cancel-add-person(); }
+            add-person-submitted(name) => {
+                root.record-event("add_person_to_group");
+                root.add-person-submitted(name);
+            }
+            add-person-match-selected(id) => { root.add-person-match-selected(id); }
+            add-person-search-changed(text) => { root.add-person-search-changed(text); }
+            add-person-name-changed(text) => {
+                root.add-person-error = "";
+                root.add-person-name-changed(text);
+            }
+            retry => { root.record-event("retry_save"); root.retry-save(); }
+            dismiss-error => { root.record-event("dismiss_error"); root.dismiss-error(); }
+            cancel-save => { root.record-event("cancel_save"); root.cancel-save(); }
         }
     }
 

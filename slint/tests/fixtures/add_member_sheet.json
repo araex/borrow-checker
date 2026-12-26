@@ -1,0 +1,25 @@
+{
+  "page": "group-settings",
+  "sheet": "add-member",
+  "settings-group-id": "10000000-0000-0000-0000-000000000001",
+  "settings-group-name": "Lisbon",
+  "settings-add-subtitle": "Add someone to Lisbon.",
+  "addable-people-count": 9,
+  "add-person-consequence": "This adds a new person to Lisbon. You can add them to other groups later.",
+  "addable-people": [
+    {
+      "id": "20000000-0000-0000-0000-000000000003",
+      "name": "Jo",
+      "initial": "J",
+      "color_index": 2,
+      "action_label": "Add Jo to Lisbon"
+    },
+    {
+      "id": "20000000-0000-0000-0000-000000000004",
+      "name": "Dee",
+      "initial": "D",
+      "color_index": 3,
+      "action_label": "Add Dee to Lisbon"
+    }
+  ]
+}

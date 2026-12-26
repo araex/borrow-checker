@@ -912,7 +912,7 @@ fn removal_command_and_vm_share_typed_reasons_and_readable_copy() {
 }
 
 #[test]
-fn acknowledged_removal_projects_equal_draft_impacts_until_explicit_repair() {
+fn acknowledged_removal_projects_equal_and_blank_custom_impacts_until_explicit_repair() {
     let harness = setup_group(&["Ana", "Bo", "Cy"]);
     let ana = entity_id(&harness.view(), "Ana");
     let bo = entity_id(&harness.view(), "Bo");
@@ -976,10 +976,20 @@ fn acknowledged_removal_projects_equal_draft_impacts_until_explicit_repair() {
         Some("Bo is no longer in this group. Choose another payer.")
     );
     harness.ok(Event::SetDraftPayer(Some(ana)));
-    assert_eq!(harness.view().editor.draft_impacts.len(), 1);
-    assert_eq!(
-        harness.view().editor.draft_impacts[0].field,
-        DraftImpactField::EqualSelection
+    assert_eq!(harness.view().editor.draft_impacts.len(), 2);
+    assert!(
+        harness
+            .view()
+            .editor
+            .draft_impacts
+            .iter()
+            .any(|impact| impact.field == DraftImpactField::EqualSelection)
+    );
+    assert!(
+        harness.view().editor.draft_impacts.iter().any(|impact| {
+            impact.field == DraftImpactField::CustomShare && impact.entity_id == bo
+        }),
+        "blank custom rows remain projected in the inactive representation"
     );
     let effects = harness.raw(Event::SubmitExpense);
     assert!(persist_operations(effects).is_empty());
@@ -992,7 +1002,10 @@ fn acknowledged_removal_projects_equal_draft_impacts_until_explicit_repair() {
         id: bo,
         checked: false,
     });
-    assert!(harness.view().editor.draft_impacts.is_empty());
+    assert!(
+        harness.view().editor.draft_impacts.is_empty(),
+        "explicit deselection in Equal mode repairs both stale representations"
+    );
     let submitted = harness.operation(Event::SubmitExpense);
     let saved = submitted.model.expenses.last().unwrap();
     assert_eq!(saved.paid_by, ana);
@@ -1064,18 +1077,10 @@ fn custom_draft_impact_requires_explicit_row_and_share_review() {
     let effects = harness.raw(Event::SubmitExpense);
     assert!(persist_operations(effects).is_empty());
     harness.ok(Event::RemoveDraftCustomRow { entity_id: bo });
-    assert_eq!(harness.view().editor.draft_impacts.len(), 1);
-    assert_eq!(
-        harness.view().editor.draft_impacts[0].field,
-        DraftImpactField::EqualSelection
+    assert!(
+        harness.view().editor.draft_impacts.is_empty(),
+        "explicit row removal in Custom mode repairs both stale representations"
     );
-    let effects = harness.raw(Event::SubmitExpense);
-    assert!(persist_operations(effects).is_empty());
-    harness.ok(Event::ToggleDraftParticipant {
-        id: bo,
-        checked: false,
-    });
-    assert!(harness.view().editor.draft_impacts.is_empty());
 
     // The remaining fixed shares are not redistributed implicitly.
     let effects = harness.raw(Event::SubmitExpense);
@@ -1403,7 +1408,7 @@ fn settings_review_back_and_acknowledged_resolution_restore_settings() {
 }
 
 #[test]
-fn mode_switch_guard_preserves_impacted_values_in_both_directions() {
+fn mode_switch_preserves_impacted_values_in_both_directions() {
     for initial_mode in [SplitMode::Custom, SplitMode::Equal] {
         let harness = setup_group(&["Ana", "Bo", "Cy"]);
         let ana = entity_id(&harness.view(), "Ana");
@@ -1437,13 +1442,13 @@ fn mode_switch_guard_preserves_impacted_values_in_both_directions() {
             SplitMode::Custom
         };
         harness.ok(Event::SetDraftSplitMode(destination));
-        let blocked = harness.view().editor;
-        assert_eq!(blocked.split_mode, initial_mode);
-        assert_eq!(blocked.paid_by, before.paid_by);
-        assert_eq!(blocked.custom_shares, before.custom_shares);
-        assert_eq!(blocked.equal_participants, before.equal_participants);
-        assert_eq!(blocked.draft_impacts, before.draft_impacts);
-        assert!(!blocked.can_save);
+        let switched = harness.view().editor;
+        assert_eq!(switched.split_mode, destination);
+        assert_eq!(switched.paid_by, before.paid_by);
+        assert_eq!(switched.custom_shares, before.custom_shares);
+        assert_eq!(switched.equal_participants, before.equal_participants);
+        assert_eq!(switched.draft_impacts, before.draft_impacts);
+        assert!(!switched.can_save);
 
         // Explicit repairs work in the active mode and only then conversion opens.
         harness.ok(Event::SetDraftPayer(Some(ana)));

@@ -1,0 +1,28 @@
+{
+  "page": "group-settings",
+  "settings-group-id": "10000000-0000-0000-0000-000000000001",
+  "settings-group-name": "Lisbon",
+  "settings-can-rename": false,
+  "error-text": "Couldn't save locally — the change wasn't saved. Try again.",
+  "error-retry-visible": true,
+  "recovery-retry-label": "Retry save",
+  "recovery-operation-kind": "RemoveMember",
+  "recovery-target-id": "10000000-0000-0000-0000-000000000001",
+  "recovery-entity-id": "20000000-0000-0000-0000-000000000002",
+  "recovery-change-id": "90000000-0000-0000-0000-000000000001",
+  "cancel-save-visible": true,
+  "selected-member": {
+    "id": "20000000-0000-0000-0000-000000000002",
+    "name": "Bo",
+    "group_name": "Lisbon",
+    "label": "Bo",
+    "initial": "B",
+    "color_index": 1,
+    "is_self": false,
+    "can_remove": false,
+    "removal_reason": "Bo is included in an expense in this group.",
+    "removal_scope": "This removes Bo from Lisbon only.",
+    "manage_label": "Manage Bo",
+    "remove_label": "Remove Bo from Lisbon"
+  }
+}

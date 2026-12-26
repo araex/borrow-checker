@@ -12,6 +12,7 @@ export struct ExpenseItem {
     share_text: string,
     share_lent: bool,
     approximate: bool,
+    accessible_label: string,
 }
 
 export struct BalanceItem {
@@ -29,6 +30,8 @@ export struct ActivityItem {
     summary: string,
     text: string,
     pending: bool,
+    pending_label: string,
+    pending_count_text: string,
 }
 
 export struct ChoiceItem {
@@ -40,6 +43,8 @@ export struct ChoiceItem {
     avatar_color: color,
     initial: string,
     is_deleted: bool,
+    accessible_label: string,
+    meta_label: string,
 }
 
 export struct DisputeItem {
@@ -56,6 +61,9 @@ export struct ParticipantItem {
     initial: string,
     avatar_color: color,
     checked: bool,
+    accessible_label: string,
+    valid: bool,
+    impact: string,
 }
 
 export struct CustomShareItem {
@@ -67,6 +75,7 @@ export struct CustomShareItem {
     valid: bool,
     impact: string,
     remove_label: string,
+    field_label: string,
 }
 
 export struct SplitSegment {
@@ -92,4 +101,43 @@ export struct EntityItem {
     avatar_color: color,
     removed: bool,
     selected: bool,
+    action_label: string,
+    display_label: string,
+    accessible_label: string,
+}
+
+export struct NewGroupParticipantItem {
+    id: string,
+    name: string,
+    label: string,
+    initial: string,
+    avatar_color: color,
+    checked: bool,
+    locked: bool,
+    is_self: bool,
+}
+
+export struct StagedPersonItem {
+    id: string,
+    name: string,
+    initial: string,
+    avatar_color: color,
+    checked: bool,
+    edit_label: string,
+}
+
+export struct SettingsMemberItem {
+    id: string,
+    name: string,
+    group_name: string,
+    label: string,
+    initial: string,
+    avatar_color: color,
+    is_self: bool,
+    can_remove: bool,
+    removal_reason: string,
+    removal_scope: string,
+    manage_label: string,
+    remove_label: string,
+    draft_warning: string,
 }

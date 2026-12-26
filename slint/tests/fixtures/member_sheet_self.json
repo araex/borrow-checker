@@ -1,0 +1,20 @@
+{
+  "page": "group-settings",
+  "sheet": "member",
+  "settings-group-id": "10000000-0000-0000-0000-000000000001",
+  "settings-group-name": "Lisbon",
+  "selected-member": {
+    "id": "20000000-0000-0000-0000-000000000001",
+    "name": "Ana",
+    "group_name": "Lisbon",
+    "label": "Ana (you)",
+    "initial": "A",
+    "color_index": 0,
+    "is_self": true,
+    "can_remove": false,
+    "removal_reason": "",
+    "removal_scope": "This removes Ana from Lisbon only.",
+    "manage_label": "Manage Ana",
+    "remove_label": "Remove Ana from Lisbon"
+  }
+}
