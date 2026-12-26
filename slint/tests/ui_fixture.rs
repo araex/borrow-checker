@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use borrowchecker_core::domain::Screen;
-use borrowchecker_core::{ChoiceVm, DisputeVm, Event, Model};
+use borrowchecker_core::{ChoiceVm, DisputeVm, Event, Model, SaveState};
 use borrowchecker_slint::testing;
 use borrowchecker_slint::{
     ActivityItem, AppWindow, BalanceItem, ChoiceItem, CustomShareItem, DisputeItem, EntityItem,
@@ -198,6 +198,7 @@ fn fixture(name: &str) -> AppWindow {
     string_property!("page", set_page);
     string_property!("sheet", set_sheet);
     string_property!("error-text", set_error_text);
+    bool_property!("error-retry-visible", set_error_retry_visible);
     string_property!("load-error-text", set_load_error_text);
     string_property!("ledger-error-text", set_ledger_error_text);
     string_property!("ledger-error-id", set_ledger_error_id);
@@ -1130,6 +1131,53 @@ fn shell_review_maps_all_disputes_and_deleted_pick_flag() {
             .row_data(0)
             .unwrap()
             .selected_is_deleted
+    );
+}
+
+#[test]
+fn idle_generic_error_has_no_retry_button() {
+    i_slint_backend_testing::init_no_event_loop();
+    let fixture = ShellFixture::new("save-retry");
+    let mut vm = fixture.core.borrow().view();
+    vm.save_state = SaveState::Idle;
+    vm.recovery_action = None;
+    vm.recovery_message = None;
+    vm.error = Some("Something went wrong. Try again.".into());
+
+    testing::push(&fixture.app, &vm, fixture.context.as_ref());
+    assert_eq!(
+        fixture.app.get_error_text(),
+        "Something went wrong. Try again."
+    );
+    assert!(!fixture.app.get_error_retry_visible());
+    assert!(
+        ElementHandle::find_by_accessible_label(&fixture.app, "Retry save")
+            .next()
+            .is_none()
+    );
+}
+
+#[test]
+fn idle_recovery_message_has_no_retry_banner() {
+    i_slint_backend_testing::init_no_event_loop();
+    let fixture = ShellFixture::new("save-retry");
+    let mut vm = fixture.core.borrow().view();
+    vm.save_state = SaveState::Idle;
+    vm.recovery_action = None;
+    vm.error = None;
+    vm.recovery_message = Some("Saved data changed. Review your changes and try again.".into());
+
+    testing::push(&fixture.app, &vm, fixture.context.as_ref());
+    assert_eq!(fixture.app.get_error_text(), "");
+    assert!(!fixture.app.get_error_retry_visible());
+    assert!(
+        ElementHandle::find_by_accessible_label(&fixture.app, "Retry save")
+            .next()
+            .is_none()
+    );
+    assert_eq!(
+        fixture.app.get_toast(),
+        "Saved data changed. Review your changes and try again."
     );
 }
 

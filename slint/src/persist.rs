@@ -8,10 +8,12 @@
 use std::path::PathBuf;
 
 use borrowchecker_core::domain::{DomainEvent, EventEnvelope};
-use borrowchecker_core::{LedgerData, Model};
+use borrowchecker_core::{LedgerData, Model, PersistOperation, SaveFailure};
 use borrowchecker_storage::{
-    Change, HistoryEntry, HistoryScope, JsonFile, Storage, StorageError, VersionedState,
+    Change, HistoryEntry, HistoryScope, JsonFile, LookupOutcome, Storage, StorageError,
+    VersionedState,
 };
+#[cfg(test)]
 use uuid::Uuid;
 
 /// The JSON-file backend used by the app.
@@ -24,26 +26,38 @@ pub fn storage() -> JsonFile {
 
 /// Load the full persisted model from disk (lenient: any problem → `None`).
 fn load_full(storage: &JsonFile) -> Option<Model> {
-    let VersionedState { state, .. } = storage.load().ok()??;
-    serde_json::from_value(state).ok()
+    let VersionedState { version, state } = storage.load().ok()??;
+    serde_json::from_value(state).ok().map(|mut model: Model| {
+        model.set_authoritative_version(version);
+        model
+    })
 }
 
 /// Like `load_full`, but reports corruption instead of silently treating the
 /// document as absent — a commit must never overwrite a damaged document.
 fn load_full_strict(storage: &JsonFile) -> Result<Option<Model>, StorageError> {
     match storage.load()? {
-        Some(VersionedState { state, .. }) => serde_json::from_value(state)
-            .map(Some)
+        Some(VersionedState { version, state }) => serde_json::from_value(state)
+            .map(|mut model: Model| {
+                model.set_authoritative_version(version);
+                Some(model)
+            })
             .map_err(|e| StorageError::Corrupt(e.to_string())),
         None => Ok(None),
     }
+}
+
+/// Load the complete persisted model for reconciliation. The core restricts
+/// records after it has preserved the live selection and editable intent.
+pub fn load_reconciliation(storage: &JsonFile) -> Result<Option<Model>, StorageError> {
+    load_full_strict(storage)
 }
 
 /// Load the persisted model, keeping only the current ledger's records in
 /// memory — the rest stays on disk and is loaded on demand. Corruption and I/O
 /// failures are returned so the shell can expose a typed Retry state.
 pub fn load_strict(storage: &JsonFile) -> Result<Option<Model>, StorageError> {
-    let Some(mut model) = load_full_strict(storage)? else {
+    let Some(mut model) = load_reconciliation(storage)? else {
         return Ok(None);
     };
     model.restrict_to_current_ledger();
@@ -116,22 +130,17 @@ fn merge_with_disk(disk: Model, partial: Model) -> Model {
     merged
 }
 
-/// Commit state + new history entries through the storage backend.
-pub fn commit(
-    storage: &JsonFile,
-    change_id: Uuid,
-    expected_version: u64,
-    model: &Model,
-    events: &[EventEnvelope],
-) -> Result<u64, StorageError> {
-    // Merge with the full document on disk first: the in-memory model only
-    // holds the current ledger's records (see `merge_with_disk`). A corrupt
-    // disk document must fail the commit, never be overwritten.
-    let model = match load_full_strict(storage)? {
-        Some(disk) => merge_with_disk(disk, model.clone()),
-        None => model.clone(),
-    };
-    let entries: Result<Vec<HistoryEntry>, StorageError> = events
+/// Translate an exact, prepared operation into the storage change. Preparing
+/// freezes the merged snapshot so a later lookup cannot accidentally hash a
+/// newer disk merge instead of the content originally attempted.
+fn change_from_prepared(operation: &PersistOperation) -> Result<Change, StorageError> {
+    if !operation.model.session.storage_snapshot_complete {
+        return Err(StorageError::Corrupt(
+            "save operation was not prepared by the shell".to_string(),
+        ));
+    }
+    let entries: Result<Vec<HistoryEntry>, StorageError> = operation
+        .events
         .iter()
         .map(|e| {
             Ok(HistoryEntry {
@@ -145,14 +154,99 @@ pub fn commit(
             })
         })
         .collect();
-    let change = Change {
-        change_id,
-        expected_version,
-        state: serde_json::to_value(&model)
+    Ok(Change {
+        change_id: operation.change_id,
+        expected_version: operation.expected_version,
+        state: serde_json::to_value(&operation.model)
             .map_err(|err| StorageError::Corrupt(err.to_string()))?,
         events: entries?,
+    })
+}
+
+/// Merge and freeze the exact snapshot for commit, lookup and identical retry.
+/// Errors here happen before the storage commit and are confirmed failures.
+pub fn prepare_operation(
+    storage: &JsonFile,
+    operation: &PersistOperation,
+) -> Result<PersistOperation, StorageError> {
+    let mut prepared = operation.clone();
+    if prepared.model.session.storage_snapshot_complete {
+        return Ok(prepared);
+    }
+    // A corrupt disk document must fail before commit, never be overwritten.
+    prepared.model = match load_full_strict(storage)? {
+        Some(disk) => merge_with_disk(disk, prepared.model),
+        None => prepared.model,
     };
-    storage.commit(&change)
+    prepared.model.session.storage_snapshot_complete = true;
+    Ok(prepared)
+}
+
+/// Commit an already frozen operation and return the authoritative version.
+pub fn commit_prepared(
+    storage: &JsonFile,
+    operation: &PersistOperation,
+) -> Result<u64, StorageError> {
+    storage.commit(&change_from_prepared(operation)?)
+}
+
+/// Look up the exact frozen content and read the authoritative version.
+pub fn lookup_change(
+    storage: &JsonFile,
+    operation: &PersistOperation,
+) -> Result<(Option<LookupOutcome>, u64), StorageError> {
+    let outcome = storage.lookup_change(&change_from_prepared(operation)?)?;
+    let version = storage.current_version()?;
+    Ok((outcome, version))
+}
+
+/// Commit state + new history entries through the storage backend.
+#[cfg(test)]
+pub fn commit(
+    storage: &JsonFile,
+    change_id: Uuid,
+    expected_version: u64,
+    model: &Model,
+    events: &[EventEnvelope],
+) -> Result<u64, StorageError> {
+    let operation = PersistOperation {
+        change_id,
+        attempt_id: 0,
+        staging: borrowchecker_core::SaveStaging::LegacyOptimistic,
+        expected_version,
+        model: model.clone(),
+        events: events.to_vec(),
+    };
+    let prepared = prepare_operation(storage, &operation)?;
+    commit_prepared(storage, &prepared)
+}
+
+/// Map storage failures to core's typed, non-raw error contract.
+pub fn save_failure(error: &StorageError) -> SaveFailure {
+    match error {
+        StorageError::Io(_) => SaveFailure::Io,
+        StorageError::Corrupt(_) => SaveFailure::Corrupt,
+        StorageError::VersionMismatch { expected, actual } => SaveFailure::VersionMismatch {
+            expected: *expected,
+            actual: *actual,
+        },
+        StorageError::DuplicateChange {
+            change_id,
+            differing_content: true,
+        } => SaveFailure::IntegrityError {
+            change_id: *change_id,
+        },
+        StorageError::DuplicateChange {
+            change_id,
+            differing_content: false,
+        } => SaveFailure::DuplicateChange {
+            change_id: *change_id,
+            differing_content: false,
+        },
+        StorageError::UnsupportedFormatVersion { found } => {
+            SaveFailure::UnsupportedFormatVersion { found: *found }
+        }
+    }
 }
 
 /// Read the event history from storage, mapped into core envelopes.
@@ -182,13 +276,21 @@ pub fn read_history(storage: &JsonFile) -> Result<Vec<EventEnvelope>, StorageErr
 mod tests {
     use super::*;
     use borrowchecker_core::domain::{CustomShareDraft, ExpenseDraft};
-    use borrowchecker_core::{BorrowChecker, Effect, Event};
+    use borrowchecker_core::{
+        BorrowChecker, Effect, Event, RecoveryAction, SaveOutcome, SaveState,
+    };
     use crux_core::Core;
 
     #[derive(Default)]
     struct DriveOptions {
         fail_next_persist: bool,
+        lose_next_ack: bool,
+        advance_before_lookup: bool,
+        different_next_lookup: bool,
+        missing_next_reload: bool,
         fail_ledger_reads: bool,
+        persist_calls: usize,
+        lookup_calls: usize,
     }
 
     /// Drive a core exactly like the shell does: persist results and read
@@ -206,28 +308,228 @@ mod tests {
     ) {
         for effect in core.process_event(event) {
             match effect {
-                Effect::Persist(op) => {
-                    let op = op.operation;
-                    let result = if options.fail_next_persist {
+                Effect::Persist(request) => {
+                    let original = request.operation;
+                    if options.fail_next_persist {
                         options.fail_next_persist = false;
-                        Err(StorageError::Corrupt("injected save failure".to_string()))
-                    } else {
-                        commit(
-                            storage,
-                            op.change_id,
-                            op.expected_version,
-                            &op.model,
-                            &op.events,
-                        )
-                    };
-                    match result {
-                        Ok(_) => drive_with_options(
+                        let attempt_id = original.attempt_id;
+                        drive_with_options(
                             core,
                             storage,
-                            Event::SaveSucceeded(op.change_id),
+                            Event::SaveFailed {
+                                attempt_id,
+                                operation: original,
+                                failure: SaveFailure::Corrupt,
+                            },
+                            options,
+                        );
+                        continue;
+                    }
+                    let op = match prepare_operation(storage, &original) {
+                        Ok(op) => op,
+                        Err(error) => {
+                            let attempt_id = original.attempt_id;
+                            drive_with_options(
+                                core,
+                                storage,
+                                Event::SaveFailed {
+                                    attempt_id,
+                                    operation: original,
+                                    failure: save_failure(&error),
+                                },
+                                options,
+                            );
+                            continue;
+                        }
+                    };
+                    options.persist_calls += 1;
+                    match commit_prepared(storage, &op) {
+                        Ok(_) if options.lose_next_ack => {
+                            options.lose_next_ack = false;
+                            let change_id = op.change_id;
+                            let attempt_id = op.attempt_id;
+                            drive_with_options(
+                                core,
+                                storage,
+                                Event::SaveUnknown {
+                                    operation: op,
+                                    attempt_id,
+                                },
+                                options,
+                            );
+                            drive_with_options(
+                                core,
+                                storage,
+                                Event::CheckSaveOutcome { change_id },
+                                options,
+                            );
+                        }
+                        Ok(version) => drive_with_options(
+                            core,
+                            storage,
+                            Event::SaveSucceeded {
+                                change_id: op.change_id,
+                                version,
+                                attempt_id: op.attempt_id,
+                            },
                             options,
                         ),
-                        Err(_) => drive_with_options(core, storage, Event::SaveFailed(op), options),
+                        Err(StorageError::Io(_)) => {
+                            let change_id = op.change_id;
+                            let attempt_id = op.attempt_id;
+                            drive_with_options(
+                                core,
+                                storage,
+                                Event::SaveUnknown {
+                                    operation: op,
+                                    attempt_id,
+                                },
+                                options,
+                            );
+                            drive_with_options(
+                                core,
+                                storage,
+                                Event::CheckSaveOutcome { change_id },
+                                options,
+                            );
+                        }
+                        Err(error) => drive_with_options(
+                            core,
+                            storage,
+                            Event::SaveFailed {
+                                attempt_id: op.attempt_id,
+                                operation: op,
+                                failure: save_failure(&error),
+                            },
+                            options,
+                        ),
+                    }
+                }
+                Effect::LookupChange(request) => {
+                    options.lookup_calls += 1;
+                    if options.advance_before_lookup {
+                        options.advance_before_lookup = false;
+                        let VersionedState { version, mut state } =
+                            storage.load().unwrap().expect("committed state");
+                        state["version"] = serde_json::json!(version + 1);
+                        storage
+                            .commit(&Change {
+                                change_id: Uuid::new_v4(),
+                                expected_version: version,
+                                state,
+                                events: Vec::new(),
+                            })
+                            .unwrap();
+                    }
+                    let op = request.operation;
+                    let change_id = op.change_id;
+                    let attempt_id = op.attempt_id;
+                    if options.different_next_lookup {
+                        options.different_next_lookup = false;
+                        let mut document = storage.export().unwrap();
+                        let change_id_text = change_id.to_string();
+                        let committed = document["changes"]
+                            .as_array_mut()
+                            .unwrap()
+                            .iter_mut()
+                            .find(|change| {
+                                change["change_id"].as_str() == Some(change_id_text.as_str())
+                            })
+                            .unwrap();
+                        let content_hash = committed["content_hash"].as_u64().unwrap();
+                        committed["content_hash"] = serde_json::json!(content_hash ^ 1);
+                        storage.import(document).unwrap();
+                    }
+                    match lookup_change(storage, &op.operation) {
+                        Ok((Some(LookupOutcome::CommittedIdentical), storage_version)) => {
+                            drive_with_options(
+                                core,
+                                storage,
+                                Event::SaveOutcomeChecked {
+                                    change_id,
+                                    outcome: SaveOutcome::Committed,
+                                    storage_version,
+                                    attempt_id,
+                                },
+                                options,
+                            );
+                        }
+                        Ok((None, storage_version)) => drive_with_options(
+                            core,
+                            storage,
+                            Event::SaveOutcomeChecked {
+                                change_id,
+                                outcome: SaveOutcome::Absent,
+                                storage_version,
+                                attempt_id,
+                            },
+                            options,
+                        ),
+                        Ok((Some(LookupOutcome::CommittedDifferent), _)) => {
+                            eprintln!(
+                                "save integrity error: change {change_id} was committed with different content"
+                            );
+                            drive_with_options(
+                                core,
+                                storage,
+                                Event::SaveFailed {
+                                    attempt_id,
+                                    operation: op.operation,
+                                    failure: SaveFailure::IntegrityError { change_id },
+                                },
+                                options,
+                            );
+                        }
+                        Err(_) => drive_with_options(
+                            core,
+                            storage,
+                            Event::SaveOutcomeCheckFailed {
+                                change_id,
+                                attempt_id,
+                            },
+                            options,
+                        ),
+                    }
+                }
+                Effect::ReloadModel(request) => {
+                    let change_id = request.operation.change_id;
+                    let attempt_id = request.operation.attempt_id;
+                    let allow_empty = request.operation.allow_empty;
+                    if options.missing_next_reload {
+                        options.missing_next_reload = false;
+                        storage.clear().unwrap();
+                    }
+                    match load_reconciliation(storage) {
+                        Ok(Some(model)) => drive_with_options(
+                            core,
+                            storage,
+                            Event::Reconciled(Box::new(model), attempt_id),
+                            options,
+                        ),
+                        Ok(None) if allow_empty => drive_with_options(
+                            core,
+                            storage,
+                            Event::Reconciled(Box::default(), attempt_id),
+                            options,
+                        ),
+                        Ok(None) => drive_with_options(
+                            core,
+                            storage,
+                            Event::ReconcileFailed {
+                                change_id,
+                                attempt_id,
+                            },
+                            options,
+                        ),
+                        Err(_) => drive_with_options(
+                            core,
+                            storage,
+                            Event::ReconcileFailed {
+                                change_id,
+                                attempt_id,
+                            },
+                            options,
+                        ),
                     }
                 }
                 Effect::ReadLedger(op) => {
@@ -272,7 +574,9 @@ mod tests {
 
     fn disk_model(storage: &JsonFile) -> Model {
         let vs = storage.load().unwrap().expect("document exists");
-        serde_json::from_value(vs.state).unwrap()
+        let mut model: Model = serde_json::from_value(vs.state).unwrap();
+        model.set_authoritative_version(vs.version);
+        model
     }
 
     fn create_ledger(core: &mut Core<BorrowChecker>, storage: &JsonFile, name: &str) -> Uuid {
@@ -461,7 +765,7 @@ mod tests {
             for effect in effects {
                 if let borrowchecker_core::Effect::Persist(op) = effect {
                     let op = op.operation;
-                    commit(
+                    let version = commit(
                         &storage,
                         op.change_id,
                         op.expected_version,
@@ -469,7 +773,11 @@ mod tests {
                         &op.events,
                     )
                     .unwrap();
-                    core.process_event(Event::SaveSucceeded(op.change_id));
+                    core.process_event(Event::SaveSucceeded {
+                        change_id: op.change_id,
+                        version,
+                        attempt_id: op.attempt_id,
+                    });
                 }
             }
         }
@@ -496,7 +804,7 @@ mod tests {
             for effect in core.process_event(event) {
                 if let borrowchecker_core::Effect::Persist(op) = effect {
                     let op = op.operation;
-                    commit(
+                    let version = commit(
                         storage,
                         op.change_id,
                         op.expected_version,
@@ -504,7 +812,11 @@ mod tests {
                         &op.events,
                     )
                     .unwrap();
-                    core.process_event(Event::SaveSucceeded(op.change_id));
+                    core.process_event(Event::SaveSucceeded {
+                        change_id: op.change_id,
+                        version,
+                        attempt_id: op.attempt_id,
+                    });
                 }
             }
         };
@@ -575,6 +887,299 @@ mod tests {
     }
 
     #[test]
+    fn shell_lost_ack_lookup_publishes_without_a_second_write() {
+        let dir =
+            std::env::temp_dir().join(format!("borrowchecker-lost-ack-test-{}", Uuid::new_v4()));
+        let storage = JsonFile::new(dir.join("state.json"));
+        let mut core = Core::<BorrowChecker>::new();
+        let mut options = DriveOptions::default();
+        drive_with_options(
+            &mut core,
+            &storage,
+            Event::AddEntity {
+                display_name: "Ana".into(),
+            },
+            &mut options,
+        );
+        assert_eq!(options.persist_calls, 1);
+
+        // The JSON commit succeeds, but its acknowledgment is lost. The shell
+        // must look up the frozen change ID instead of writing it again.
+        options.lose_next_ack = true;
+        drive_with_options(
+            &mut core,
+            &storage,
+            Event::AddEntity {
+                display_name: "Bo".into(),
+            },
+            &mut options,
+        );
+        assert_eq!(options.persist_calls, 2);
+        assert_eq!(options.lookup_calls, 1);
+        assert_eq!(core.view().save_state, SaveState::Idle);
+        assert_eq!(core.view().entities.len(), 2);
+        assert_eq!(disk_model(&storage).entities.len(), 2);
+        assert_eq!(storage.read_history(HistoryScope::All).unwrap().len(), 2);
+
+        drive_with_options(&mut core, &storage, Event::RetrySave, &mut options);
+        assert_eq!(options.persist_calls, 2);
+        assert_eq!(options.lookup_calls, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shell_lookup_after_newer_write_uses_frozen_content_and_reconciles() {
+        let dir = std::env::temp_dir().join(format!(
+            "borrowchecker-frozen-lookup-test-{}",
+            Uuid::new_v4()
+        ));
+        let storage = JsonFile::new(dir.join("state.json"));
+        let mut core = Core::<BorrowChecker>::new();
+        let mut options = DriveOptions::default();
+        drive_with_options(
+            &mut core,
+            &storage,
+            Event::AddEntity {
+                display_name: "Ana".into(),
+            },
+            &mut options,
+        );
+
+        options.lose_next_ack = true;
+        options.advance_before_lookup = true;
+        drive_with_options(
+            &mut core,
+            &storage,
+            Event::AddEntity {
+                display_name: "Bo".into(),
+            },
+            &mut options,
+        );
+
+        // Ana=v1, Bo=v2, and the injected newer session-only write=v3. The
+        // original Bo lookup must still match its frozen v2 content, then
+        // reload v3 before publishing rather than hashing a fresh v3 merge.
+        assert_eq!(options.persist_calls, 2);
+        assert_eq!(options.lookup_calls, 1);
+        assert_eq!(storage.current_version().unwrap(), 3);
+        assert_eq!(core.view().save_state, SaveState::Idle);
+        assert_eq!(core.view().entities.len(), 2);
+        assert_eq!(disk_model(&storage).version, 3);
+        assert_eq!(disk_model(&storage).entities.len(), 2);
+        assert_eq!(storage.read_history(HistoryScope::All).unwrap().len(), 2);
+
+        drive_with_options(&mut core, &storage, Event::RetrySave, &mut options);
+        assert_eq!(options.persist_calls, 2);
+        assert_eq!(storage.current_version().unwrap(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_hydrates_envelope_version_and_next_submission_succeeds() {
+        let dir = std::env::temp_dir().join(format!(
+            "borrowchecker-envelope-version-test-{}",
+            Uuid::new_v4()
+        ));
+        let path = dir.join("state.json");
+        let storage = JsonFile::new(&path);
+        let initial = Model::default();
+        storage
+            .commit(&Change {
+                change_id: Uuid::new_v4(),
+                expected_version: 0,
+                state: serde_json::to_value(&initial).unwrap(),
+                events: Vec::new(),
+            })
+            .unwrap();
+
+        // The envelope is authoritative even when the serialized model lags.
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        document["version"] = serde_json::json!(5);
+        document["state"]["version"] = serde_json::json!(1);
+        std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+
+        let loaded = load_strict(&storage).unwrap().expect("stored model");
+        assert_eq!(loaded.version, 5);
+        let mut core = Core::new_with(BorrowChecker, loaded);
+        let mut options = DriveOptions::default();
+        drive_with_options(
+            &mut core,
+            &storage,
+            Event::AddEntity {
+                display_name: "Ana".into(),
+            },
+            &mut options,
+        );
+        assert_eq!(core.view().save_state, SaveState::Idle);
+        assert_eq!(storage.current_version().unwrap(), 6);
+        assert_eq!(disk_model(&storage).entities.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shell_missing_reload_document_fails_without_empty_publish_or_write_retry() {
+        let dir = std::env::temp_dir().join(format!(
+            "borrowchecker-missing-reload-test-{}",
+            Uuid::new_v4()
+        ));
+        let storage = JsonFile::new(dir.join("state.json"));
+        let mut core = Core::<BorrowChecker>::new();
+        let mut options = DriveOptions::default();
+        drive_with_options(
+            &mut core,
+            &storage,
+            Event::AddEntity {
+                display_name: "Ana".into(),
+            },
+            &mut options,
+        );
+
+        // Bo commits at v2, another write advances storage to v3, and the
+        // document disappears before the required publish reconciliation.
+        options.lose_next_ack = true;
+        options.advance_before_lookup = true;
+        options.missing_next_reload = true;
+        drive_with_options(
+            &mut core,
+            &storage,
+            Event::AddEntity {
+                display_name: "Bo".into(),
+            },
+            &mut options,
+        );
+
+        let change_id = core.view().save_state.change_id().unwrap();
+        assert_eq!(core.view().save_state, SaveState::Reconciling { change_id });
+        assert_eq!(
+            core.view().recovery_message.as_deref(),
+            Some("Couldn't refresh saved data. Try again.")
+        );
+        assert_eq!(
+            core.view().recovery_action,
+            Some(RecoveryAction::ReloadModel)
+        );
+        assert_eq!(core.view().save_attempt_id, None);
+        assert_eq!(core.view().entities.len(), 2, "last good view is retained");
+        assert!(storage.load().unwrap().is_none());
+        assert_eq!(options.persist_calls, 2);
+        assert_eq!(options.lookup_calls, 1);
+
+        drive_with_options(&mut core, &storage, Event::RetrySave, &mut options);
+        assert_eq!(options.persist_calls, 2, "retry never replays the write");
+        assert_eq!(options.lookup_calls, 1, "retry is a reload, not a lookup");
+        assert_eq!(core.view().save_state, SaveState::Reconciling { change_id });
+        assert_eq!(core.view().entities.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shell_committed_different_uses_integrity_recovery_without_blind_retry() {
+        let dir =
+            std::env::temp_dir().join(format!("borrowchecker-integrity-test-{}", Uuid::new_v4()));
+        let storage = JsonFile::new(dir.join("state.json"));
+        let mut core = Core::<BorrowChecker>::new();
+        let mut options = DriveOptions::default();
+        drive_with_options(
+            &mut core,
+            &storage,
+            Event::AddEntity {
+                display_name: "Ana".into(),
+            },
+            &mut options,
+        );
+
+        options.lose_next_ack = true;
+        options.different_next_lookup = true;
+        drive_with_options(
+            &mut core,
+            &storage,
+            Event::AddEntity {
+                display_name: "Bo".into(),
+            },
+            &mut options,
+        );
+
+        let change_id = core.view().save_state.change_id().unwrap();
+        assert_eq!(
+            core.view().save_state,
+            SaveState::IntegrityError { change_id }
+        );
+        assert_eq!(
+            core.view().recovery_message.as_deref(),
+            Some("Saved data doesn't match this change. Refresh saved data and try again.")
+        );
+        assert_eq!(
+            core.view().recovery_action,
+            Some(RecoveryAction::ReloadModel)
+        );
+        assert!(!core.view().can_cancel_save);
+        assert_eq!(options.persist_calls, 2);
+        assert_eq!(options.lookup_calls, 1);
+
+        drive_with_options(&mut core, &storage, Event::RetrySave, &mut options);
+        assert_eq!(options.persist_calls, 2, "integrity retry never rewrites");
+        assert_eq!(storage.current_version().unwrap(), 2);
+        assert_eq!(core.view().save_state, SaveState::Idle);
+        assert_eq!(
+            core.view().recovery_message.as_deref(),
+            Some("Saved data doesn't match this change. Refresh saved data and try again.")
+        );
+        assert_eq!(core.view().recovery_action, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shell_first_ever_staged_cancel_hydrates_legitimate_empty_document() {
+        let dir = std::env::temp_dir().join(format!(
+            "borrowchecker-empty-cancel-test-{}",
+            Uuid::new_v4()
+        ));
+        let storage = JsonFile::new(dir.join("state.json"));
+        let entity = borrowchecker_core::domain::Entity {
+            id: Uuid::new_v4(),
+            display_name: "Ana".into(),
+            removed: false,
+        };
+        let entity_id = entity.id;
+        let mut model = Model::default();
+        model.entities.push(entity);
+        model.session.selected_entity = Some(entity_id);
+        model.set_authoritative_version(0);
+        let mut core = Core::new_with(BorrowChecker, model);
+        let mut options = DriveOptions::default();
+        drive(&mut core, &storage, Event::SetNewLedgerName("First".into()));
+        drive(
+            &mut core,
+            &storage,
+            Event::ToggleNewLedgerParticipant {
+                id: entity_id,
+                checked: true,
+            },
+        );
+
+        options.fail_next_persist = true;
+        drive_with_options(&mut core, &storage, Event::CreateLedger, &mut options);
+        assert!(core.view().can_cancel_save);
+        options.missing_next_reload = true;
+        drive_with_options(&mut core, &storage, Event::CancelSave, &mut options);
+
+        let vm = core.view();
+        assert_eq!(vm.save_state, SaveState::Idle);
+        assert_eq!(vm.recovery_message, None);
+        assert!(vm.ledgers.is_empty());
+        assert_eq!(vm.new_ledger.name, "First");
+        assert!(
+            vm.new_ledger
+                .participants
+                .iter()
+                .any(|participant| { participant.id == entity_id && participant.checked })
+        );
+        assert_eq!(options.persist_calls, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn shell_save_failure_preserves_editor_then_retry_recovers() {
         let dir = std::env::temp_dir().join(format!("borrowchecker-retry-test-{}", Uuid::new_v4()));
         let storage = JsonFile::new(dir.join("state.json"));
@@ -600,7 +1205,7 @@ mod tests {
         assert_eq!(vm.editor.amount_text, "12");
         assert_eq!(vm.editor.description, "Lunch");
         assert_eq!(
-            vm.error.as_deref(),
+            vm.recovery_message.as_deref(),
             Some("Couldn't save locally — the change wasn't saved. Try again.")
         );
         assert!(disk_model(&storage).expenses.is_empty());
@@ -609,7 +1214,7 @@ mod tests {
         let vm = core.view();
         assert_eq!(vm.screen, borrowchecker_core::domain::Screen::GroupDetail);
         assert_eq!(vm.editor.amount_text, "");
-        assert_eq!(vm.error, None);
+        assert_eq!(vm.recovery_message, None);
         assert_eq!(disk_model(&storage).expenses.len(), 1);
         let restarted = load_strict(&storage).unwrap().unwrap();
         assert_eq!(
@@ -644,8 +1249,8 @@ mod tests {
         assert_eq!(disk_model(&storage).expenses.len(), 2);
 
         let mut options = DriveOptions {
-            fail_next_persist: false,
             fail_ledger_reads: true,
+            ..DriveOptions::default()
         };
         drive_with_options(
             &mut core,

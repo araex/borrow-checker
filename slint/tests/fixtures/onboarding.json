@@ -1,6 +1,7 @@
 {
   "page": "onboarding",
   "error-text": "Couldn't save locally — the change wasn't saved. Try again.",
+  "error-retry-visible": true,
   "load-error-text": "Something went wrong. Try again.",
   "ledger-error-text": "Something went wrong. Try again.",
   "ledger-error-id": "10000000-0000-0000-0000-000000000001",

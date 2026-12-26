@@ -4,8 +4,8 @@
 use std::sync::Mutex;
 
 use super::{
-    Change, Document, HistoryEntry, HistoryScope, PullResult, PushResult, Storage, StorageError,
-    VersionedState,
+    Change, Document, HistoryEntry, HistoryScope, LookupOutcome, PullResult, PushResult, Storage,
+    StorageError, VersionedState,
 };
 
 /// A [`Storage`] backend keeping the document in memory.
@@ -35,6 +35,11 @@ impl Storage for Memory {
     fn commit(&self, change: &Change) -> Result<u64, StorageError> {
         let mut guard = self.doc.lock().expect("memory storage lock");
         super::apply_commit(&mut guard, change)
+    }
+
+    fn lookup_change(&self, change: &Change) -> Result<Option<LookupOutcome>, StorageError> {
+        let guard = self.doc.lock().expect("memory storage lock");
+        super::lookup_change_from(&guard, change)
     }
 
     fn read_history(&self, scope: HistoryScope) -> Result<Vec<HistoryEntry>, StorageError> {

@@ -5,8 +5,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use super::{
-    Change, Document, HistoryEntry, HistoryScope, PullResult, PushResult, Storage, StorageError,
-    VersionedState,
+    Change, Document, HistoryEntry, HistoryScope, LookupOutcome, PullResult, PushResult, Storage,
+    StorageError, VersionedState,
 };
 
 /// A [`Storage`] backend persisting to a single JSON file.
@@ -74,6 +74,10 @@ impl Storage for JsonFile {
         let doc = doc.expect("document exists after a successful commit");
         self.write_doc(&doc)?;
         Ok(version)
+    }
+
+    fn lookup_change(&self, change: &Change) -> Result<Option<LookupOutcome>, StorageError> {
+        super::lookup_change_from(&self.read_doc()?, change)
     }
 
     fn read_history(&self, scope: HistoryScope) -> Result<Vec<HistoryEntry>, StorageError> {

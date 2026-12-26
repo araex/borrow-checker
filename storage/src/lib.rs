@@ -64,6 +64,14 @@ pub struct CommittedChange {
     pub content_hash: u64,
 }
 
+/// The result of looking up a committed change and comparing its content with
+/// the frozen change being recovered. `Ok(None)` means the change is absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LookupOutcome {
+    CommittedIdentical,
+    CommittedDifferent,
+}
+
 /// A single commit request: save `state` and append `events`, based on
 /// `expected_version`. `change_id` makes retries safe.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -180,6 +188,18 @@ pub trait Storage {
     /// retrying with different content is rejected.
     fn commit(&self, change: &Change) -> Result<u64, StorageError>;
 
+    /// Look up a durable change ID and verify it against the exact frozen
+    /// content. Session-only changes (empty event lists) are included.
+    ///
+    /// The original change is required because a bare ID cannot distinguish an
+    /// identical committed retry from a content-integrity failure.
+    fn lookup_change(&self, change: &Change) -> Result<Option<LookupOutcome>, StorageError>;
+
+    /// The authoritative storage version, including when no document exists.
+    fn current_version(&self) -> Result<u64, StorageError> {
+        Ok(self.load()?.map_or(0, |loaded| loaded.version))
+    }
+
     /// Read history entries, optionally scoped to a ledger or record.
     fn read_history(&self, scope: HistoryScope) -> Result<Vec<HistoryEntry>, StorageError>;
 
@@ -272,6 +292,32 @@ fn hash_content(change: &Change) -> u64 {
         .expect("state and events are serializable")
         .hash(&mut h);
     h.finish()
+}
+
+/// Shared committed-change lookup used by every adapter.
+fn lookup_change_from(
+    doc: &Option<Document>,
+    change: &Change,
+) -> Result<Option<LookupOutcome>, StorageError> {
+    if let Some(document) = doc.as_ref() {
+        validate_format(document)?;
+    }
+    let content_hash = hash_content(change);
+    Ok(doc
+        .as_ref()
+        .and_then(|document| {
+            document
+                .changes
+                .iter()
+                .find(|committed| committed.change_id == change.change_id)
+        })
+        .map(|committed| {
+            if committed.content_hash == content_hash {
+                LookupOutcome::CommittedIdentical
+            } else {
+                LookupOutcome::CommittedDifferent
+            }
+        }))
 }
 
 /// Shared history read used by every adapter.
@@ -407,6 +453,44 @@ mod tests {
         assert_eq!(s.push().unwrap(), PushResult { pushed: false });
     }
 
+    /// Committed-change lookup covers absent, identical and different content,
+    /// including session-only changes and an ambiguous-ack retry.
+    fn exercise_lookup_contract<S: Storage>(s: &S) -> (Change, Change) {
+        let change_id = Uuid::new_v4();
+        let original = change(
+            change_id,
+            0,
+            1,
+            vec![entry(Uuid::new_v4(), "expense.created", None)],
+        );
+        assert_eq!(s.current_version().unwrap(), 0);
+        assert_eq!(s.lookup_change(&original).unwrap(), None);
+
+        assert_eq!(s.commit(&original).unwrap(), 1);
+        assert_eq!(
+            s.lookup_change(&original).unwrap(),
+            Some(LookupOutcome::CommittedIdentical)
+        );
+        assert_eq!(
+            s.lookup_change(&change(change_id, 0, 999, vec![])).unwrap(),
+            Some(LookupOutcome::CommittedDifferent)
+        );
+
+        // A lost acknowledgment can be retried without another version bump.
+        assert_eq!(s.commit(&original).unwrap(), 1);
+        assert_eq!(s.current_version().unwrap(), 1);
+
+        // Empty event lists are committed changes too, not lookup misses.
+        let session_only = change(Uuid::new_v4(), 1, 2, vec![]);
+        assert_eq!(s.commit(&session_only).unwrap(), 2);
+        assert_eq!(
+            s.lookup_change(&session_only).unwrap(),
+            Some(LookupOutcome::CommittedIdentical)
+        );
+        assert_eq!(s.current_version().unwrap(), 2);
+        (original, session_only)
+    }
+
     /// Export → import into a fresh adapter preserves state and history.
     fn exercise_export_import<S: Storage>(
         make: impl FnOnce() -> S,
@@ -453,6 +537,35 @@ mod tests {
             .import(serde_json::json!({ "nope": true }))
             .unwrap_err();
         assert!(matches!(err, StorageError::Corrupt(_)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn memory_committed_change_lookup_contract() {
+        exercise_lookup_contract(&Memory::new());
+    }
+
+    #[test]
+    fn json_committed_change_lookup_contract_survives_restart() {
+        let dir =
+            std::env::temp_dir().join(format!("borrowchecker-lookup-test-{}", Uuid::new_v4()));
+        let path = dir.join("state.json");
+        let storage = JsonFile::new(&path);
+        let (original, session_only) = exercise_lookup_contract(&storage);
+
+        let restarted = JsonFile::new(&path);
+        assert_eq!(restarted.current_version().unwrap(), 2);
+        assert_eq!(
+            restarted.lookup_change(&original).unwrap(),
+            Some(LookupOutcome::CommittedIdentical)
+        );
+        assert_eq!(
+            restarted.lookup_change(&session_only).unwrap(),
+            Some(LookupOutcome::CommittedIdentical)
+        );
+        assert_eq!(restarted.commit(&original).unwrap(), 2);
+        assert_eq!(restarted.current_version().unwrap(), 2);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

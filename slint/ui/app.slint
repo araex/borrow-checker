@@ -888,6 +888,7 @@ export component AppWindow inherits Window {
     in-out property <string> sheet: "";
     in-out property <int> pending: 0;
     in-out property <string> error-text: "";
+    in-out property <bool> error-retry-visible: false;
     in-out property <string> load-error-text: "";
     in-out property <string> ledger-error-text: "";
     in-out property <string> ledger-error-id: "";
@@ -1045,7 +1046,7 @@ export component AppWindow inherits Window {
                 }
                 if root.error-text != "": ErrorBanner {
                     text: root.error-text;
-                    retry-visible: true;
+                    retry-visible: root.error-retry-visible;
                     dismissible: true;
                     retry-accessible-label: "Retry save";
                     dismiss => { root.record-event("dismiss_error"); root.dismiss-error(); }

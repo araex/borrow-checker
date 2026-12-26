@@ -15,7 +15,10 @@ use crate::domain::{
     Dispute, Entity, EventEnvelope, Expense, ExpenseDraft, Ledger, NavTab, Screen, SplitKind,
     SplitMode,
 };
-use crate::{Model, accounting, validation};
+use crate::{
+    CHECKING_SAVE_OUTCOME, Model, SAVE_ERROR, SAVE_INTEGRITY_ERROR, SAVED_DATA_CHANGED,
+    SaveStaging, SaveState, accounting, validation,
+};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EntityVm {
@@ -219,6 +222,13 @@ pub struct SettleVm {
     pub blocked: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RecoveryAction {
+    RetrySave,
+    CheckSaveOutcome,
+    ReloadModel,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ViewModel {
     pub screen: Screen,
@@ -229,6 +239,12 @@ pub struct ViewModel {
     pub load_error: Option<String>,
     pub ledger_load_error: Option<LedgerLoadErrorVm>,
     pub loading_ledger: bool,
+    /// Typed recovery projection, independent of the generic error banner.
+    pub save_state: SaveState,
+    pub save_attempt_id: Option<u64>,
+    pub recovery_message: Option<String>,
+    pub recovery_action: Option<RecoveryAction>,
+    pub can_cancel_save: bool,
     pub entities: Vec<EntityVm>,
     pub selected_entity: Option<Uuid>,
     pub selected_entity_name: String,
@@ -1035,6 +1051,43 @@ pub fn build(model: &Model) -> ViewModel {
         None
     };
 
+    let recovery_message =
+        model
+            .session
+            .recovery_error
+            .clone()
+            .or_else(|| match model.session.save_state {
+                SaveState::RetryRequired { .. } => Some(SAVE_ERROR.to_string()),
+                SaveState::CheckingOutcome { .. } => Some(CHECKING_SAVE_OUTCOME.to_string()),
+                SaveState::Reconciling { .. } => Some(SAVED_DATA_CHANGED.to_string()),
+                SaveState::IntegrityError { .. } => Some(SAVE_INTEGRITY_ERROR.to_string()),
+                SaveState::Idle | SaveState::Saving { .. } => None,
+            });
+    let recovery_action = match model.session.save_state {
+        SaveState::RetryRequired { .. } if model.session.active_attempt.is_none() => {
+            Some(RecoveryAction::RetrySave)
+        }
+        SaveState::CheckingOutcome { .. } if model.session.active_attempt.is_none() => {
+            Some(RecoveryAction::CheckSaveOutcome)
+        }
+        SaveState::Reconciling { .. } if model.session.active_attempt.is_none() => {
+            Some(RecoveryAction::ReloadModel)
+        }
+        SaveState::IntegrityError { .. } => Some(RecoveryAction::ReloadModel),
+        SaveState::Idle
+        | SaveState::Saving { .. }
+        | SaveState::RetryRequired { .. }
+        | SaveState::CheckingOutcome { .. }
+        | SaveState::Reconciling { .. } => None,
+    };
+    let can_cancel_save = matches!(model.session.save_state, SaveState::RetryRequired { .. })
+        && model.session.active_attempt.is_none()
+        && model
+            .session
+            .pending_retry
+            .as_ref()
+            .is_some_and(|operation| operation.staging == SaveStaging::Staged);
+
     ViewModel {
         screen,
         nav: screen.nav_tab(),
@@ -1046,6 +1099,11 @@ pub fn build(model: &Model) -> ViewModel {
             .failed_ledger
             .map(|ledger_id| LedgerLoadErrorVm { ledger_id }),
         loading_ledger: model.session.pending_ledger.is_some(),
+        save_state: model.session.save_state,
+        save_attempt_id: model.session.active_attempt.map(|attempt| attempt.id),
+        recovery_message,
+        recovery_action,
+        can_cancel_save,
         selected_entity: model.session.selected_entity,
         selected_entity_name,
         entities,

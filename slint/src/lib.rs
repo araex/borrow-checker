@@ -13,9 +13,10 @@ use std::rc::Rc;
 
 use borrowchecker_core::domain::{Screen, SplitMode};
 use borrowchecker_core::{
-    BalanceDirection, BorrowChecker, Effect, EntityVm, Event, HeaderKind, ViewModel, YourShareKind,
+    BalanceDirection, BorrowChecker, Effect, EntityVm, Event, HeaderKind, SaveFailure, SaveOutcome,
+    ViewModel, YourShareKind,
 };
-use borrowchecker_storage::JsonFile;
+use borrowchecker_storage::{JsonFile, LookupOutcome, StorageError};
 use crux_core::Core;
 use slint::Model as _;
 use uuid::Uuid;
@@ -23,7 +24,23 @@ use uuid::Uuid;
 #[doc(hidden)]
 pub type SharedCore = Rc<RefCell<Core<BorrowChecker>>>;
 #[doc(hidden)]
-pub type FormContext = (String, String, bool);
+pub struct FormContext {
+    page: String,
+    editing: String,
+    equal_split: bool,
+    recovery_toast: Option<String>,
+}
+
+impl FormContext {
+    fn initial() -> Self {
+        Self {
+            page: "onboarding".to_string(),
+            editing: String::new(),
+            equal_split: true,
+            recovery_toast: None,
+        }
+    }
+}
 
 fn page_for_screen(screen: Screen) -> &'static str {
     match screen {
@@ -299,7 +316,36 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
     }
     ui.set_page(ss(page));
     ui.set_pending(i32::try_from(vm.pending).unwrap_or(i32::MAX));
-    ui.set_error_text(ss(vm.error.clone().unwrap_or_default()));
+    let error_text = if vm.recovery_action.is_some() {
+        vm.recovery_message.clone().or_else(|| vm.error.clone())
+    } else {
+        vm.error.clone()
+    };
+    ui.set_error_text(ss(error_text.unwrap_or_default()));
+    ui.set_error_retry_visible(vm.recovery_action.is_some());
+
+    // Status/review copy without an available action uses the toast, not a
+    // stale Retry banner. Track it separately from ordinary notifications.
+    {
+        let mut context = last_form_context.borrow_mut();
+        if vm.recovery_action.is_none() && vm.error.is_none() {
+            match (&context.recovery_toast, &vm.recovery_message) {
+                (Some(previous), Some(message)) if previous == message => {}
+                (_, Some(message)) => {
+                    ui.set_toast(ss(message.clone()));
+                    context.recovery_toast = Some(message.clone());
+                }
+                (Some(_), None) => {
+                    ui.set_toast(ss(""));
+                    context.recovery_toast = None;
+                }
+                (None, None) => {}
+            }
+        } else if context.recovery_toast.is_some() {
+            ui.set_toast(ss(""));
+            context.recovery_toast = None;
+        }
+    }
     ui.set_load_error_text(ss(vm.load_error.clone().unwrap_or_default()));
     ui.set_ledger_error_text(ss(if vm.ledger_load_error.is_some() {
         "Something went wrong. Try again."
@@ -377,17 +423,23 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
     ui.set_selected_entity_name(ss(vm.selected_entity_name.clone()));
     ui.set_ledgers(mrc(vm.ledgers.iter().map(ledger_item).collect()));
 
-    let context = (
-        page.to_string(),
-        vm.editor
-            .editing
-            .map(|id| id.to_string())
-            .unwrap_or_default(),
-        vm.editor.split_mode == SplitMode::Equal,
-    );
-    let form_changed = *last_form_context.borrow() != context;
+    let editing = vm
+        .editor
+        .editing
+        .map(|id| id.to_string())
+        .unwrap_or_default();
+    let equal_split = vm.editor.split_mode == SplitMode::Equal;
+    let form_changed = {
+        let context = last_form_context.borrow();
+        context.page != page || context.editing != editing || context.equal_split != equal_split
+    };
     if form_changed {
-        *last_form_context.borrow_mut() = context;
+        {
+            let mut context = last_form_context.borrow_mut();
+            context.page = page.to_string();
+            context.editing = editing;
+            context.equal_split = equal_split;
+        }
         // This also covers non-text mode actions: the stored previous mode is
         // compared, not the already-updated local control, so materialized
         // shares and rebuilt selection cannot be hidden by raw preservation.
@@ -428,25 +480,179 @@ fn dispatch(
         match effect {
             Effect::Render(_) => {}
             Effect::Persist(request) => {
-                let op = request.operation;
-                let result = persist::commit(
-                    storage,
-                    op.change_id,
-                    op.expected_version,
-                    &op.model,
-                    &op.events,
-                );
-                match result {
-                    Ok(_) => dispatch(
+                let original = request.operation;
+                let op = match persist::prepare_operation(storage, &original) {
+                    Ok(op) => op,
+                    Err(error) => {
+                        eprintln!("failed to prepare state: {error}");
+                        let attempt_id = original.attempt_id;
+                        dispatch(
+                            ui,
+                            core,
+                            storage,
+                            Event::SaveFailed {
+                                attempt_id,
+                                operation: original,
+                                failure: persist::save_failure(&error),
+                            },
+                            last_form_context,
+                        );
+                        continue;
+                    }
+                };
+                match persist::commit_prepared(storage, &op) {
+                    Ok(version) => dispatch(
                         ui,
                         core,
                         storage,
-                        Event::SaveSucceeded(op.change_id),
+                        Event::SaveSucceeded {
+                            change_id: op.change_id,
+                            version,
+                            attempt_id: op.attempt_id,
+                        },
+                        last_form_context,
+                    ),
+                    Err(StorageError::Io(error)) => {
+                        // The commit may have reached disk before the error.
+                        // Check its durable ID; never blindly retry the write.
+                        eprintln!("save outcome is unknown after I/O error: {error}");
+                        let change_id = op.change_id;
+                        let attempt_id = op.attempt_id;
+                        dispatch(
+                            ui,
+                            core,
+                            storage,
+                            Event::SaveUnknown {
+                                operation: op,
+                                attempt_id,
+                            },
+                            last_form_context,
+                        );
+                        dispatch(
+                            ui,
+                            core,
+                            storage,
+                            Event::CheckSaveOutcome { change_id },
+                            last_form_context,
+                        );
+                    }
+                    Err(error) => {
+                        eprintln!("failed to persist state: {error}");
+                        dispatch(
+                            ui,
+                            core,
+                            storage,
+                            Event::SaveFailed {
+                                attempt_id: op.attempt_id,
+                                operation: op,
+                                failure: persist::save_failure(&error),
+                            },
+                            last_form_context,
+                        );
+                    }
+                }
+            }
+            Effect::LookupChange(request) => {
+                let op = request.operation;
+                let change_id = op.change_id;
+                let attempt_id = op.attempt_id;
+                match persist::lookup_change(storage, &op.operation) {
+                    Ok((Some(LookupOutcome::CommittedIdentical), storage_version)) => dispatch(
+                        ui,
+                        core,
+                        storage,
+                        Event::SaveOutcomeChecked {
+                            change_id,
+                            outcome: SaveOutcome::Committed,
+                            storage_version,
+                            attempt_id,
+                        },
+                        last_form_context,
+                    ),
+                    Ok((None, storage_version)) => dispatch(
+                        ui,
+                        core,
+                        storage,
+                        Event::SaveOutcomeChecked {
+                            change_id,
+                            outcome: SaveOutcome::Absent,
+                            storage_version,
+                            attempt_id,
+                        },
+                        last_form_context,
+                    ),
+                    Ok((Some(LookupOutcome::CommittedDifferent), _)) => {
+                        eprintln!(
+                            "save integrity error: change {change_id} was committed with different content"
+                        );
+                        dispatch(
+                            ui,
+                            core,
+                            storage,
+                            Event::SaveFailed {
+                                attempt_id,
+                                operation: op.operation,
+                                failure: SaveFailure::IntegrityError { change_id },
+                            },
+                            last_form_context,
+                        );
+                    }
+                    Err(error) => {
+                        eprintln!("failed to check save outcome: {error}");
+                        dispatch(
+                            ui,
+                            core,
+                            storage,
+                            Event::SaveOutcomeCheckFailed {
+                                change_id,
+                                attempt_id,
+                            },
+                            last_form_context,
+                        );
+                    }
+                }
+            }
+            Effect::ReloadModel(request) => {
+                let change_id = request.operation.change_id;
+                let attempt_id = request.operation.attempt_id;
+                let allow_empty = request.operation.allow_empty;
+                match persist::load_reconciliation(storage) {
+                    Ok(Some(model)) => dispatch(
+                        ui,
+                        core,
+                        storage,
+                        Event::Reconciled(Box::new(model), attempt_id),
+                        last_form_context,
+                    ),
+                    Ok(None) if allow_empty => dispatch(
+                        ui,
+                        core,
+                        storage,
+                        Event::Reconciled(Box::default(), attempt_id),
+                        last_form_context,
+                    ),
+                    Ok(None) => dispatch(
+                        ui,
+                        core,
+                        storage,
+                        Event::ReconcileFailed {
+                            change_id,
+                            attempt_id,
+                        },
                         last_form_context,
                     ),
                     Err(error) => {
-                        eprintln!("failed to persist state: {error}");
-                        dispatch(ui, core, storage, Event::SaveFailed(op), last_form_context);
+                        eprintln!("failed to refresh saved data: {error}");
+                        dispatch(
+                            ui,
+                            core,
+                            storage,
+                            Event::ReconcileFailed {
+                                change_id,
+                                attempt_id,
+                            },
+                            last_form_context,
+                        );
                     }
                 }
             }
@@ -584,7 +790,26 @@ fn wire_callbacks(
     wire!(on_resume_draft_clicked, (), { Event::ResumeDraft });
     wire!(on_save_clicked, (), { Event::SubmitExpense });
     wire!(on_dismiss_error, (), { Event::DismissError });
-    wire!(on_retry_save, (), { Event::RetrySave });
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_retry_save(move || {
+            if let Some(ui) = ui_handle.upgrade() {
+                if core.borrow().view().recovery_action.is_none() {
+                    return;
+                }
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::RetrySave,
+                    last_form_context.as_ref(),
+                );
+            }
+        });
+    }
     wire!(on_retry_load, (), { Event::RetryLoad });
     wire!(on_retry_ledger_load, (), { Event::RetryLedgerLoad });
     wire!(on_inject_test_dispute, (), { Event::InjectTestDispute });
@@ -799,9 +1024,23 @@ fn wire_callbacks(
     }
     {
         let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
         ui.on_dismiss_toast(move || {
             if let Some(ui) = ui_handle.upgrade() {
+                let had_recovery_toast = last_form_context.borrow().recovery_toast.is_some();
+                last_form_context.borrow_mut().recovery_toast = None;
                 ui.set_toast(ss(""));
+                if had_recovery_toast {
+                    dispatch(
+                        &ui,
+                        &core,
+                        &storage,
+                        Event::DismissError,
+                        last_form_context.as_ref(),
+                    );
+                }
             }
         });
     }
@@ -962,11 +1201,7 @@ pub fn run() {
         }
     };
     let core: SharedCore = Rc::new(RefCell::new(Core::new_with(BorrowChecker, model)));
-    let last_form_context = Rc::new(RefCell::new((
-        "onboarding".to_string(),
-        String::new(),
-        true,
-    )));
+    let last_form_context = Rc::new(RefCell::new(FormContext::initial()));
 
     if let Some(message) = startup_error {
         dispatch(
@@ -1029,11 +1264,7 @@ pub mod testing {
     }
 
     pub fn form_context() -> Rc<RefCell<FormContext>> {
-        Rc::new(RefCell::new((
-            "onboarding".to_string(),
-            String::new(),
-            true,
-        )))
+        Rc::new(RefCell::new(FormContext::initial()))
     }
 
     pub fn storage(path: PathBuf) -> JsonFile {

@@ -80,8 +80,122 @@ impl Model {
             self.expenses.clear();
             self.settlements.clear();
         }
+        self.session.records_loaded_for = self.session.current_ledger;
         Self::sanitize_expense_splits(&mut self.expenses);
     }
+
+    /// Hydrate from the storage envelope, not the possibly stale version inside
+    /// the serialized model. The high-water mark is transient session state.
+    pub fn set_authoritative_version(&mut self, version: u64) {
+        self.version = version;
+        self.session.observed_storage_version = self.session.observed_storage_version.max(version);
+    }
+}
+
+/// Recovery state for the single frozen save operation, when one exists.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SaveState {
+    #[default]
+    Idle,
+    Saving {
+        change_id: Uuid,
+    },
+    RetryRequired {
+        change_id: Uuid,
+    },
+    CheckingOutcome {
+        change_id: Uuid,
+    },
+    Reconciling {
+        change_id: Uuid,
+    },
+    /// The same change ID names different durable content. Only an
+    /// authoritative re-read may resolve this state; blind retry is forbidden.
+    IntegrityError {
+        change_id: Uuid,
+    },
+}
+
+impl SaveState {
+    pub fn change_id(self) -> Option<Uuid> {
+        match self {
+            SaveState::Idle => None,
+            SaveState::Saving { change_id }
+            | SaveState::RetryRequired { change_id }
+            | SaveState::CheckingOutcome { change_id }
+            | SaveState::Reconciling { change_id }
+            | SaveState::IntegrityError { change_id } => Some(change_id),
+        }
+    }
+}
+
+/// Typed storage failures. `SaveFailed::Io` is a confirmed pre-commit read
+/// failure; I/O from the commit attempt itself is represented by
+/// `Event::SaveUnknown` instead of being misreported as confirmed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SaveFailure {
+    Io,
+    Corrupt,
+    VersionMismatch {
+        expected: u64,
+        actual: u64,
+    },
+    DuplicateChange {
+        change_id: Uuid,
+        differing_content: bool,
+    },
+    UnsupportedFormatVersion {
+        found: u32,
+    },
+    /// A committed change ID whose durable content hash does not match the
+    /// frozen operation. This is an integrity failure, not a retryable save.
+    IntegrityError {
+        change_id: Uuid,
+    },
+}
+
+/// Whether cancellation may retire an uncommitted operation. Legacy commands
+/// mutate the live model optimistically and therefore cannot be cancelled as
+/// though they were staged drafts.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SaveStaging {
+    Staged,
+    #[default]
+    LegacyOptimistic,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AttemptPhase {
+    Persist,
+    Lookup,
+    Reload,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Attempt {
+    pub id: u64,
+    pub phase: AttemptPhase,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct RecordAttempt {
+    pub record_id: Uuid,
+    pub attempt_id: u64,
+}
+
+/// Authoritative answer to a durable change-ID lookup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SaveOutcome {
+    Committed,
+    Absent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReconcileAction {
+    Retire,
+    Publish,
+    Cancel,
+    Integrity,
 }
 
 /// Navigation held until the matching save is acknowledged.
@@ -91,8 +205,10 @@ pub struct DeferredNavigation {
     pub screen: Screen,
     pub clear_editor: bool,
     pub clear_settle: bool,
+    pub clear_new_ledger: bool,
     pub draft_revision: u64,
     pub settle_revision: u64,
+    pub new_ledger_revision: u64,
 }
 
 /// A dispute resolution held until the matching save is acknowledged. The
@@ -117,6 +233,7 @@ pub struct DeferredResolve {
 enum DeferredAction {
     Editor,
     Settlement,
+    NewLedger,
     Resolve {
         dispute: Dispute,
         picked_version_id: Option<Uuid>,
@@ -145,15 +262,18 @@ pub struct Session {
     /// The dispute shown on Screen::Dispute (also transient).
     #[serde(skip)]
     pub reviewing_dispute: Option<Uuid>,
-    /// Dismissible error banner (e.g. a failed save).
+    /// Dismissible general error banner, independent of save recovery.
     #[serde(skip)]
     pub error: Option<String>,
+    /// Recovery copy is projected from typed save state, not generic errors.
+    #[serde(skip)]
+    pub(crate) recovery_error: Option<String>,
     /// Startup load failure — the whole screen shows Retry.
     #[serde(skip)]
     pub load_error: Option<String>,
-    /// The failed save, kept so Retry re-sends the SAME change ID (never a
-    /// fresh one — check the change ID before retrying, docs/spec/events.md).
-    /// Boxing breaks the Model → Session → PersistOperation → Model cycle.
+    /// The frozen save candidate. Confirmed retries re-send the SAME change;
+    /// unknown outcomes are looked up and stale candidates are reconciled,
+    /// never replayed. Boxing breaks the Model → Session → operation cycle.
     #[serde(skip)]
     pub pending_retry: Option<Box<PersistOperation>>,
     /// Destination of an in-flight atomic ledger switch. The current ledger
@@ -170,9 +290,37 @@ pub struct Session {
     /// Dispute removal deferred until save acknowledgement.
     #[serde(skip)]
     pub pending_resolve: Option<DeferredResolve>,
-    /// True only while a RetrySave effect is awaiting its result.
+    /// Exact operation for the active attempt, including its candidate version.
     #[serde(skip)]
-    pub retry_in_flight: bool,
+    pub(crate) active_operation: Option<Box<PersistOperation>>,
+    /// Typed recovery projection; transient like the operation it describes.
+    #[serde(skip)]
+    pub save_state: SaveState,
+    /// Monotonic dispatch IDs and the one response phase currently accepted.
+    #[serde(skip)]
+    pub(crate) next_attempt_id: u64,
+    #[serde(skip)]
+    pub(crate) active_attempt: Option<Attempt>,
+    /// Highest authoritative storage version observed in this running session.
+    #[serde(skip)]
+    pub(crate) observed_storage_version: u64,
+    #[serde(skip)]
+    pub(crate) reconcile_action: Option<ReconcileAction>,
+    /// Identifies the ledger whose records are actually loaded in memory.
+    #[serde(skip)]
+    pub(crate) records_loaded_for: Option<Uuid>,
+    /// Record/attempt pairs whose update/delete targets must be checked again.
+    #[serde(skip)]
+    pub(crate) target_revalidations: BTreeSet<RecordAttempt>,
+    /// Latest hydration attempt used when clearing one record's markers.
+    #[serde(skip)]
+    pub(crate) revalidation_attempt_id: u64,
+    /// Set by the shell after merging the partial in-memory model with the
+    /// full disk snapshot. Skipped in storage so the document format is
+    /// unchanged; it lets lookup/retry hash the exact frozen snapshot.
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub storage_snapshot_complete: bool,
     /// Generation of the latest ledger-load request (ABA protection).
     #[serde(skip)]
     pub ledger_generation: u64,
@@ -195,11 +343,13 @@ pub struct Session {
     pub draft_revision: u64,
     #[serde(skip)]
     pub settle_revision: u64,
+    #[serde(skip)]
+    pub(crate) new_ledger_revision: u64,
 }
 
 /// Events the shell can send to the core.
-// Keep the agreed SaveFailed(PersistOperation) shell API by value. The large
-// variant is infrequent and boxing it would needlessly change that public API.
+// Keep save failures by value. The large variant is infrequent and boxing it
+// would needlessly change the public shell API.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Event {
@@ -211,11 +361,43 @@ pub enum Event {
     // Startup load (failure → Retry)
     RetryLoad,
     ModelLoaded(Box<Model>),
+    /// Authoritative hydration for one specific reconciliation attempt.
+    Reconciled(Box<Model>, u64),
     LoadFailed(String),
-    // Save failure + retry with the SAME change ID
-    SaveFailed(PersistOperation),
-    SaveSucceeded(Uuid),
+    // Typed save outcomes + recovery with the SAME frozen change ID.
+    SaveFailed {
+        operation: PersistOperation,
+        failure: SaveFailure,
+        attempt_id: u64,
+    },
+    SaveSucceeded {
+        change_id: Uuid,
+        version: u64,
+        attempt_id: u64,
+    },
+    SaveUnknown {
+        operation: PersistOperation,
+        attempt_id: u64,
+    },
+    CheckSaveOutcome {
+        change_id: Uuid,
+    },
+    SaveOutcomeChecked {
+        change_id: Uuid,
+        outcome: SaveOutcome,
+        storage_version: u64,
+        attempt_id: u64,
+    },
+    SaveOutcomeCheckFailed {
+        change_id: Uuid,
+        attempt_id: u64,
+    },
+    ReconcileFailed {
+        change_id: Uuid,
+        attempt_id: u64,
+    },
     RetrySave,
+    CancelSave,
     // Sync (local-only adapters: no remote in this milestone)
     Sync,
     // Entities
@@ -313,6 +495,11 @@ pub enum Event {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PersistOperation {
     pub change_id: Uuid,
+    /// Fresh per dispatch; not part of the durable content hash.
+    #[serde(default)]
+    pub attempt_id: u64,
+    #[serde(default)]
+    pub staging: SaveStaging,
     pub expected_version: u64,
     pub model: Model,
     pub events: Vec<EventEnvelope>,
@@ -321,6 +508,31 @@ pub struct PersistOperation {
 impl Operation for PersistOperation {
     /// The new storage version after a successful commit.
     type Output = u64;
+}
+
+/// Operation asking the shell to look up the exact frozen change in storage.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LookupChangeOperation {
+    pub change_id: Uuid,
+    pub attempt_id: u64,
+    pub operation: PersistOperation,
+}
+
+impl Operation for LookupChangeOperation {
+    type Output = ();
+}
+
+/// Operation asking the shell to re-read authoritative storage during recovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReloadModelOperation {
+    pub change_id: Uuid,
+    pub attempt_id: u64,
+    /// Only a first-ever staged-write cancellation may hydrate an empty model.
+    pub allow_empty: bool,
+}
+
+impl Operation for ReloadModelOperation {
+    type Output = ();
 }
 
 /// The records of one ledger (expenses + settlements), loaded on demand.
@@ -364,6 +576,8 @@ impl Operation for NotifyOperation {
 pub enum Effect {
     Render(RenderOperation),
     Persist(PersistOperation),
+    LookupChange(LookupChangeOperation),
+    ReloadModel(ReloadModelOperation),
     ReadHistory(ReadHistoryOperation),
     ReadLedger(ReadLedgerOperation),
     Notify(NotifyOperation),
@@ -377,7 +591,16 @@ pub enum Effect {
 #[derive(Debug, Default)]
 pub struct BorrowChecker;
 
-const SAVE_ERROR: &str = "Couldn't save locally — the change wasn't saved. Try again.";
+pub(crate) const SAVE_ERROR: &str = "Couldn't save locally — the change wasn't saved. Try again.";
+pub(crate) const CHECKING_SAVE_OUTCOME: &str = "Checking whether your change was saved…";
+pub(crate) const SAVE_OUTCOME_CHECK_FAILED: &str = "Couldn't check whether your change was saved.";
+pub(crate) const SAVED_DATA_CHANGED: &str =
+    "Saved data changed. Review your changes and try again.";
+pub(crate) const REFRESH_SAVE_ERROR: &str = "Couldn't refresh saved data. Try again.";
+pub(crate) const SAVE_INTEGRITY_ERROR: &str =
+    "Saved data doesn't match this change. Refresh saved data and try again.";
+pub(crate) const EXPENSE_CHANGED: &str =
+    "This expense changed since you opened it. Review the conflict, then try again.";
 const LEDGER_SWITCH_BUSY: &str = "Wait for the ledger to finish loading before making changes.";
 const VERSIONS_CHANGED: &str = "The versions changed while saving — review again.";
 
@@ -391,12 +614,56 @@ fn unresolved_save_id(model: &Model) -> Option<Uuid> {
     })
 }
 
+fn allocate_attempt_id(model: &mut Model) -> u64 {
+    let mut attempt_id = model.session.next_attempt_id.wrapping_add(1);
+    if attempt_id == 0 {
+        attempt_id = 1;
+    }
+    model.session.next_attempt_id = attempt_id;
+    attempt_id
+}
+
+fn start_attempt(model: &mut Model, phase: AttemptPhase) -> u64 {
+    let attempt_id = allocate_attempt_id(model);
+    model.session.active_attempt = Some(Attempt {
+        id: attempt_id,
+        phase,
+    });
+    attempt_id
+}
+
+fn clear_attempt(model: &mut Model) {
+    model.session.active_attempt = None;
+}
+
+fn response_matches(model: &Model, phase: AttemptPhase, change_id: Uuid, attempt_id: u64) -> bool {
+    let attempt_matches = model
+        .session
+        .active_attempt
+        .is_some_and(|attempt| attempt.id == attempt_id && attempt.phase == phase);
+    let phase_matches = matches!(
+        (phase, model.session.save_state),
+        (AttemptPhase::Persist, SaveState::Saving { .. })
+            | (AttemptPhase::Lookup, SaveState::CheckingOutcome { .. })
+            | (AttemptPhase::Reload, SaveState::Reconciling { .. })
+    );
+    attempt_matches && phase_matches && model.session.save_state.change_id() == Some(change_id)
+}
+
+fn observe_authoritative_version(model: &mut Model, version: u64) {
+    model.session.observed_storage_version = model.session.observed_storage_version.max(version);
+}
+
 fn bump_draft_revision(model: &mut Model) {
     model.session.draft_revision = model.session.draft_revision.wrapping_add(1);
 }
 
 fn bump_settle_revision(model: &mut Model) {
     model.session.settle_revision = model.session.settle_revision.wrapping_add(1);
+}
+
+fn bump_new_ledger_revision(model: &mut Model) {
+    model.session.new_ledger_revision = model.session.new_ledger_revision.wrapping_add(1);
 }
 
 fn dedup_draft(draft: &mut ExpenseDraft) {
@@ -460,6 +727,29 @@ fn persist_command(operation: PersistOperation) -> Command<Effect, Event> {
     Command::notify_shell(operation).into()
 }
 
+fn lookup_change_command(operation: PersistOperation, attempt_id: u64) -> Command<Effect, Event> {
+    let change_id = operation.change_id;
+    Command::notify_shell(LookupChangeOperation {
+        change_id,
+        attempt_id,
+        operation,
+    })
+    .into()
+}
+
+fn reload_model_command(
+    change_id: Uuid,
+    attempt_id: u64,
+    allow_empty: bool,
+) -> Command<Effect, Event> {
+    Command::notify_shell(ReloadModelOperation {
+        change_id,
+        attempt_id,
+        allow_empty,
+    })
+    .into()
+}
+
 fn event_would_persist(event: &Event) -> bool {
     matches!(
         event,
@@ -469,6 +759,7 @@ fn event_would_persist(event: &Event) -> bool {
             | Event::RenameEntity { .. }
             | Event::RemoveEntity { .. }
             | Event::SwitchLedger(_)
+            | Event::RetryLedgerLoad
             | Event::LedgerLoaded { .. }
             | Event::CreateLedger
             | Event::RenameLedger { .. }
@@ -483,11 +774,121 @@ fn event_would_persist(event: &Event) -> bool {
 }
 
 fn save_unresolved(model: &Model) -> bool {
-    model.session.active_save.is_some() || model.session.pending_retry.is_some()
+    model.session.active_save.is_some()
+        || model.session.pending_retry.is_some()
+        || model.session.save_state != SaveState::Idle
 }
 
 fn save_error(model: &mut Model) -> Command<Effect, Event> {
-    model.session.error = Some(SAVE_ERROR.to_string());
+    if model.session.recovery_error.is_none() {
+        model.session.recovery_error = Some(
+            match model.session.save_state {
+                SaveState::CheckingOutcome { .. } => CHECKING_SAVE_OUTCOME,
+                SaveState::Reconciling { .. } => SAVED_DATA_CHANGED,
+                SaveState::IntegrityError { .. } => SAVE_INTEGRITY_ERROR,
+                SaveState::Idle | SaveState::Saving { .. } | SaveState::RetryRequired { .. } => {
+                    SAVE_ERROR
+                }
+            }
+            .to_string(),
+        );
+    }
+    render::render()
+}
+
+fn mark_saving(model: &mut Model, operation: &mut PersistOperation) {
+    let change_id = operation.change_id;
+    operation.attempt_id = start_attempt(model, AttemptPhase::Persist);
+    model.session.active_save = Some(change_id);
+    model.session.active_operation = Some(Box::new(operation.clone()));
+    model.session.save_state = SaveState::Saving { change_id };
+    model.session.recovery_error = None;
+}
+
+fn save_candidate(model: &Model, change_id: Uuid) -> Option<PersistOperation> {
+    model
+        .session
+        .active_operation
+        .as_ref()
+        .filter(|operation| operation.change_id == change_id)
+        .or_else(|| {
+            model
+                .session
+                .pending_retry
+                .as_ref()
+                .filter(|operation| operation.change_id == change_id)
+        })
+        .map(|operation| (**operation).clone())
+}
+
+fn install_unknown_outcome(model: &mut Model, operation: PersistOperation) {
+    let change_id = operation.change_id;
+    clear_attempt(model);
+    model.session.active_save = None;
+    model.session.active_operation = None;
+    model.session.pending_retry = Some(Box::new(operation));
+    model.session.save_state = SaveState::CheckingOutcome { change_id };
+    model.session.recovery_error = Some(CHECKING_SAVE_OUTCOME.to_string());
+}
+
+fn check_outcome_command(model: &mut Model, change_id: Uuid) -> Command<Effect, Event> {
+    if model.session.save_state != (SaveState::CheckingOutcome { change_id })
+        || model.session.active_attempt.is_some()
+    {
+        return render::render();
+    }
+    let Some(operation) = save_candidate(model, change_id) else {
+        return render::render();
+    };
+    let attempt_id = start_attempt(model, AttemptPhase::Lookup);
+    model.session.recovery_error = Some(CHECKING_SAVE_OUTCOME.to_string());
+    render::render().then(lookup_change_command(operation, attempt_id))
+}
+
+fn begin_reconcile(
+    model: &mut Model,
+    operation: PersistOperation,
+    action: ReconcileAction,
+) -> Command<Effect, Event> {
+    let change_id = operation.change_id;
+    let allow_empty = action == ReconcileAction::Cancel
+        && operation.staging == SaveStaging::Staged
+        && operation.expected_version == 0
+        && model.session.observed_storage_version == 0;
+    clear_attempt(model);
+    let attempt_id = start_attempt(model, AttemptPhase::Reload);
+    model.session.active_save = None;
+    model.session.active_operation = None;
+    model.session.reconcile_action = Some(action);
+    model.session.pending_retry = Some(Box::new(operation));
+    model.session.save_state = SaveState::Reconciling { change_id };
+    model.session.recovery_error = Some(
+        match action {
+            ReconcileAction::Integrity => SAVE_INTEGRITY_ERROR,
+            ReconcileAction::Retire | ReconcileAction::Publish | ReconcileAction::Cancel => {
+                SAVED_DATA_CHANGED
+            }
+        }
+        .to_string(),
+    );
+    render::render().then(reload_model_command(change_id, attempt_id, allow_empty))
+}
+
+fn begin_integrity_error(model: &mut Model, operation: PersistOperation) -> Command<Effect, Event> {
+    let change_id = operation.change_id;
+    clear_attempt(model);
+    model.session.active_save = None;
+    model.session.active_operation = None;
+    model.session.pending_retry = Some(Box::new(operation));
+    model.session.reconcile_action = None;
+    model.session.save_state = SaveState::IntegrityError { change_id };
+    model.session.recovery_error = Some(SAVE_INTEGRITY_ERROR.to_string());
+    render::render()
+}
+
+fn fail_reconcile(model: &mut Model) -> Command<Effect, Event> {
+    clear_attempt(model);
+    model.session.recovery_error = Some(REFRESH_SAVE_ERROR.to_string());
     render::render()
 }
 
@@ -529,19 +930,40 @@ fn domain_change_with_id(
         previous,
         corrects: None,
     };
-    mutate(model);
-    if let Some(rid) = record_id {
-        model.last_event.insert(rid, envelope.id);
-    }
     let change_id = Uuid::new_v4();
     let expected_version = model.version;
-    model.version += 1;
+    let staging = if matches!(&deferred, Some(DeferredAction::NewLedger)) {
+        SaveStaging::Staged
+    } else {
+        SaveStaging::LegacyOptimistic
+    };
     let mut operation = PersistOperation {
         change_id,
+        attempt_id: 0,
+        staging,
         expected_version,
         model: model.clone(),
         events: vec![envelope],
     };
+    if staging == SaveStaging::Staged {
+        // Creation drafts mutate only the frozen candidate. Committed live
+        // state and its version change solely on a matching acknowledgment.
+        mutate(&mut operation.model);
+        if let Some(rid) = record_id {
+            operation
+                .model
+                .last_event
+                .insert(rid, operation.events[0].id);
+        }
+        operation.model.version = expected_version + 1;
+    } else {
+        mutate(model);
+        if let Some(rid) = record_id {
+            model.last_event.insert(rid, operation.events[0].id);
+        }
+        model.version += 1;
+        operation.model = model.clone();
+    }
     if let Some(deferred) = deferred {
         match deferred {
             DeferredAction::Editor => {
@@ -560,8 +982,10 @@ fn domain_change_with_id(
                     screen: Screen::GroupDetail,
                     clear_editor: true,
                     clear_settle: false,
+                    clear_new_ledger: false,
                     draft_revision: model.session.draft_revision,
                     settle_revision: model.session.settle_revision,
+                    new_ledger_revision: model.session.new_ledger_revision,
                 });
             }
             DeferredAction::Settlement => {
@@ -572,8 +996,26 @@ fn domain_change_with_id(
                     screen: Screen::GroupDetail,
                     clear_editor: false,
                     clear_settle: true,
+                    clear_new_ledger: false,
                     draft_revision: model.session.draft_revision,
                     settle_revision: model.session.settle_revision,
+                    new_ledger_revision: model.session.new_ledger_revision,
+                });
+            }
+            DeferredAction::NewLedger => {
+                // The live creation draft remains editable until acknowledgment;
+                // only the persisted candidate starts with a clean draft.
+                operation.model.session.screen = Screen::GroupDetail;
+                operation.model.session.new_ledger = NewLedgerDraft::default();
+                model.session.pending_nav = Some(DeferredNavigation {
+                    change_id,
+                    screen: Screen::GroupDetail,
+                    clear_editor: false,
+                    clear_settle: false,
+                    clear_new_ledger: true,
+                    draft_revision: model.session.draft_revision,
+                    settle_revision: model.session.settle_revision,
+                    new_ledger_revision: model.session.new_ledger_revision,
                 });
             }
             DeferredAction::Resolve {
@@ -615,7 +1057,7 @@ fn domain_change_with_id(
             }
         }
     }
-    model.session.active_save = Some(change_id);
+    mark_saving(model, &mut operation);
     let command = render::render()
         .then(persist_command(operation))
         .then(read_history_command());
@@ -627,14 +1069,152 @@ fn persist_only(model: &mut Model) -> Command<Effect, Event> {
     let change_id = Uuid::new_v4();
     let expected_version = model.version;
     model.version += 1;
-    let operation = PersistOperation {
+    let mut operation = PersistOperation {
         change_id,
+        attempt_id: 0,
+        staging: SaveStaging::LegacyOptimistic,
         expected_version,
         model: model.clone(),
         events: Vec::new(),
     };
-    model.session.active_save = Some(change_id);
+    mark_saving(model, &mut operation);
     render::render().then(persist_command(operation))
+}
+
+fn publish_staged_candidate(model: &mut Model, operation: &PersistOperation) {
+    model.entities = operation.model.entities.clone();
+    model.ledgers = operation.model.ledgers.clone();
+    model.expenses = operation.model.expenses.clone();
+    model.settlements = operation.model.settlements.clone();
+    model.last_event = operation.model.last_event.clone();
+    model.session.selected_entity = operation.model.session.selected_entity;
+    model.session.current_ledger = operation.model.session.current_ledger;
+    model.restrict_to_current_ledger();
+}
+
+/// Consume a matching acknowledgment once and run its deferred publication.
+/// Returns false for stale or duplicate callbacks. Reconciliation passes
+/// `publish_staged = false` because its authoritative model already contains
+/// the verified commit and may also contain newer writes.
+fn acknowledge_save(
+    model: &mut Model,
+    change_id: Uuid,
+    version: u64,
+    publish_staged: bool,
+) -> bool {
+    if unresolved_save_id(model) != Some(change_id) {
+        return false;
+    }
+    let staged_candidate = save_candidate(model, change_id)
+        .filter(|operation| operation.staging == SaveStaging::Staged);
+    let nav_matches = model
+        .session
+        .pending_nav
+        .as_ref()
+        .is_some_and(|pending| pending.change_id == change_id);
+    let resolve_matches = model
+        .session
+        .pending_resolve
+        .as_ref()
+        .is_some_and(|pending| pending.change_id == change_id);
+    model.version = version;
+    observe_authoritative_version(model, version);
+    if publish_staged && let Some(operation) = staged_candidate {
+        publish_staged_candidate(model, &operation);
+    }
+    clear_attempt(model);
+    model.session.active_save = None;
+    model.session.active_operation = None;
+    model.session.pending_retry = None;
+    model.session.reconcile_action = None;
+    model.session.save_state = SaveState::Idle;
+    model.session.recovery_error = None;
+    if nav_matches {
+        let pending = model.session.pending_nav.take().expect("matched above");
+        let editor_changed =
+            pending.clear_editor && pending.draft_revision != model.session.draft_revision;
+        let settle_changed =
+            pending.clear_settle && pending.settle_revision != model.session.settle_revision;
+        let new_ledger_changed = pending.clear_new_ledger
+            && pending.new_ledger_revision != model.session.new_ledger_revision;
+        if editor_changed {
+            model.session.screen = Screen::Editor;
+        } else if settle_changed {
+            model.session.screen = Screen::Settle;
+        } else {
+            model.session.screen = pending.screen;
+            if pending.clear_editor {
+                model.session.editing_expense = None;
+                model.session.reviewing_dispute = None;
+                model.session.draft = ExpenseDraft::default();
+                model.session.draft_open = None;
+                model.session.draft_ledger = None;
+                model.session.revising_dispute = None;
+                bump_draft_revision(model);
+            }
+            if pending.clear_settle {
+                model.session.settle = SettleDraft::default();
+                bump_settle_revision(model);
+            }
+            if pending.clear_new_ledger && !new_ledger_changed {
+                model.session.new_ledger = NewLedgerDraft::default();
+                model.session.new_ledger_revision =
+                    model.session.new_ledger_revision.wrapping_add(1);
+            }
+        }
+    }
+    if resolve_matches {
+        let pending = model.session.pending_resolve.take().expect("matched above");
+        let unchanged = model
+            .session
+            .disputes
+            .iter()
+            .find(|dispute| {
+                dispute.expense_id == pending.dispute.expense_id
+                    && dispute.ledger_id == pending.dispute.ledger_id
+            })
+            .is_some_and(|current| {
+                let current_ids: BTreeSet<Uuid> = current
+                    .choices
+                    .iter()
+                    .map(|choice| choice.version_id)
+                    .collect();
+                if current_ids != pending.reviewed_version_ids {
+                    return false;
+                }
+                match pending.kind {
+                    ResolveKind::Keep => {
+                        current.picked == pending.picked_version_id
+                            && pending.picked_version_id.is_some()
+                    }
+                    ResolveKind::Delete => true,
+                }
+            });
+        if unchanged {
+            model
+                .session
+                .disputes
+                .retain(|dispute| dispute.expense_id != pending.dispute.expense_id);
+            let next_review = model.session.disputes.first().map(|open| open.expense_id);
+            model.session.reviewing_dispute = next_review;
+            model.session.screen = if next_review.is_some() {
+                Screen::Dispute
+            } else {
+                Screen::GroupDetail
+            };
+        } else {
+            if let Some(current) = model.session.disputes.iter_mut().find(|dispute| {
+                dispute.expense_id == pending.dispute.expense_id
+                    && dispute.ledger_id == pending.dispute.ledger_id
+            }) {
+                current.picked = None;
+            }
+            model.session.reviewing_dispute = Some(pending.dispute.expense_id);
+            model.session.screen = Screen::Dispute;
+            model.session.error = Some(VERSIONS_CHANGED.to_string());
+        }
+    }
+    true
 }
 
 fn notify(message: String) -> Command<Effect, Event> {
@@ -660,6 +1240,92 @@ fn editable_participants(model: &Model, ledger_id: Uuid) -> Vec<Uuid> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn revalidation_record_ids(model: &Model, operation: Option<&PersistOperation>) -> BTreeSet<Uuid> {
+    let mut ids: BTreeSet<Uuid> = model.expenses.iter().map(|expense| expense.id).collect();
+    ids.extend(model.settlements.iter().map(|settlement| settlement.id));
+    ids.extend(
+        model
+            .session
+            .disputes
+            .iter()
+            .map(|dispute| dispute.expense_id),
+    );
+    ids.extend(model.session.editing_expense);
+    ids.extend(model.session.revising_dispute);
+    ids.extend(model.session.reviewing_dispute);
+    ids.extend(model.session.draft_open.flatten());
+    ids.extend(
+        model
+            .session
+            .pending_resolve
+            .as_ref()
+            .map(|pending| pending.dispute.expense_id),
+    );
+    if let Some(operation) = operation {
+        ids.extend(
+            operation
+                .events
+                .iter()
+                .filter_map(|envelope| envelope.payload.record_id()),
+        );
+    }
+    ids
+}
+
+fn mark_target_revalidation(model: &mut Model, record_ids: BTreeSet<Uuid>, attempt_id: u64) {
+    for record_id in record_ids {
+        model.session.target_revalidations.insert(RecordAttempt {
+            record_id,
+            attempt_id,
+        });
+    }
+    model.session.revalidation_attempt_id = model.session.revalidation_attempt_id.max(attempt_id);
+}
+
+fn target_revalidation_required(model: &Model, record_id: Uuid) -> bool {
+    model
+        .session
+        .target_revalidations
+        .iter()
+        .any(|marker| marker.record_id == record_id)
+}
+
+fn clear_target_revalidation(model: &mut Model, record_id: Uuid, attempt_id: u64) {
+    model
+        .session
+        .target_revalidations
+        .retain(|marker| marker.record_id != record_id || marker.attempt_id > attempt_id);
+}
+
+fn clear_current_target_revalidation(model: &mut Model, record_id: Uuid) {
+    let attempt_id = model.session.revalidation_attempt_id;
+    clear_target_revalidation(model, record_id, attempt_id);
+}
+
+fn expense_target_available(model: &Model, ledger_id: Uuid, expense_id: Uuid) -> bool {
+    model.session.records_loaded_for == Some(ledger_id)
+        && model.ledgers.iter().any(|ledger| ledger.id == ledger_id)
+        && model
+            .expenses
+            .iter()
+            .any(|expense| expense.id == expense_id && expense.ledger_id == ledger_id)
+}
+
+fn reject_expense_target(model: &mut Model, expense_id: Uuid) -> Command<Effect, Event> {
+    if target_revalidation_required(model, expense_id)
+        || model.session.editing_expense == Some(expense_id)
+        || model.session.screen == Screen::Dispute
+    {
+        model.session.recovery_error = Some(EXPENSE_CHANGED.to_string());
+        if model.session.editing_expense == Some(expense_id) {
+            model.session.screen = Screen::Editor;
+        }
+        render::render()
+    } else {
+        notify("Unknown expense".to_string())
+    }
 }
 
 fn current_dispute(model: &Model, expense_id: Uuid) -> Option<Dispute> {
@@ -714,6 +1380,122 @@ fn read_ledger_command(model: &mut Model, ledger_id: Uuid) -> Command<Effect, Ev
     })
 }
 
+/// Replace domain state from authoritative storage while retaining editable
+/// intent and transient review context during an active reconciliation.
+fn reconcile_loaded_model(model: &mut Model, loaded: Model, attempt_id: u64) {
+    let SaveState::Reconciling { change_id } = model.session.save_state else {
+        return;
+    };
+    let (Some(operation), Some(action)) = (
+        model.session.pending_retry.clone(),
+        model.session.reconcile_action,
+    ) else {
+        // An invalid recovery response must not strand or clear the candidate.
+        return;
+    };
+    if operation.change_id != change_id {
+        return;
+    }
+    let record_ids = revalidation_record_ids(model, Some(&operation));
+    mark_target_revalidation(model, record_ids, attempt_id);
+    let preserve_first_ever_intent = action == ReconcileAction::Cancel
+        && operation.staging == SaveStaging::Staged
+        && operation.expected_version == 0
+        && model.session.observed_storage_version == 0
+        && loaded.version == 0;
+
+    let previous_entities = model.entities.clone();
+    let previous = model.session.clone();
+    *model = loaded;
+    let loaded_version = model.version;
+    model.session.next_attempt_id = previous.next_attempt_id;
+    model.session.observed_storage_version = previous.observed_storage_version.max(loaded_version);
+    model.session.target_revalidations = previous.target_revalidations.clone();
+    model.session.revalidation_attempt_id = previous.revalidation_attempt_id;
+
+    // Selection and navigation are editable intent. Keep them when the target
+    // still exists; otherwise retain the authoritative fallback.
+    if previous.selected_entity.is_none()
+        || previous.selected_entity.is_some_and(|id| {
+            model
+                .entities
+                .iter()
+                .any(|entity| entity.id == id && !entity.removed)
+        })
+    {
+        model.session.selected_entity = previous.selected_entity;
+    }
+    if previous.current_ledger.is_none()
+        || previous
+            .current_ledger
+            .is_some_and(|id| model.ledgers.iter().any(|ledger| ledger.id == id))
+    {
+        model.session.current_ledger = previous.current_ledger;
+    }
+    if preserve_first_ever_intent {
+        // Empty storage is valid only for this cancellation path. Keep the
+        // staged people so their IDs and selector intent remain projectable.
+        model.entities = previous_entities;
+        model.session.selected_entity = previous.selected_entity;
+    }
+    model.restrict_to_current_ledger();
+    model.session.screen = previous.screen;
+    model.session.editing_expense = previous.editing_expense;
+    model.session.draft = previous.draft;
+    model.session.settle = previous.settle;
+    model.session.new_ledger = previous.new_ledger;
+    model.session.disputes = previous.disputes;
+    model.session.reviewing_dispute = previous.reviewing_dispute;
+    model.session.draft_open = previous.draft_open;
+    model.session.draft_ledger = previous.draft_ledger;
+    model.session.revising_dispute = previous.revising_dispute;
+    model.session.draft_revision = previous.draft_revision;
+    model.session.settle_revision = previous.settle_revision;
+    model.session.new_ledger_revision = previous.new_ledger_revision;
+    model.session.pending_nav = previous.pending_nav;
+    model.session.pending_resolve = previous.pending_resolve;
+    model.session.pending_ledger = previous.pending_ledger;
+    model.session.failed_ledger = previous.failed_ledger;
+    model.session.ledger_generation = previous.ledger_generation;
+    model.session.load_error = None;
+    model.session.storage_snapshot_complete = false;
+
+    clear_attempt(model);
+    model.session.active_save = None;
+    model.session.active_operation = None;
+    model.session.pending_retry = Some(operation);
+    model.session.save_state = SaveState::Reconciling { change_id };
+    model.session.reconcile_action = Some(action);
+
+    match action {
+        ReconcileAction::Publish => {
+            let version = model.version;
+            acknowledge_save(model, change_id, version, false);
+        }
+        ReconcileAction::Retire | ReconcileAction::Cancel | ReconcileAction::Integrity => {
+            model.session.pending_nav = model
+                .session
+                .pending_nav
+                .take()
+                .filter(|pending| pending.change_id != change_id);
+            model.session.pending_resolve = model
+                .session
+                .pending_resolve
+                .take()
+                .filter(|pending| pending.change_id != change_id);
+            model.session.pending_retry = None;
+            model.session.reconcile_action = None;
+            model.session.save_state = SaveState::Idle;
+            model.session.recovery_error = match action {
+                ReconcileAction::Retire => Some(SAVED_DATA_CHANGED.to_string()),
+                ReconcileAction::Cancel => None,
+                ReconcileAction::Integrity => Some(SAVE_INTEGRITY_ERROR.to_string()),
+                ReconcileAction::Publish => unreachable!("handled above"),
+            };
+        }
+    }
+}
+
 impl App for BorrowChecker {
     type Event = Event;
     type Model = Model;
@@ -750,6 +1532,11 @@ impl App for BorrowChecker {
             }
             Event::DismissError => {
                 model.session.error = None;
+                // Recovery remains visible while unresolved. Once Idle, the
+                // dedicated review message is explicitly dismissible.
+                if !save_unresolved(model) {
+                    model.session.recovery_error = None;
+                }
                 render::render()
             }
             Event::LoadFailed(message) => {
@@ -765,169 +1552,255 @@ impl App for BorrowChecker {
                 render::render()
             }
             Event::ModelLoaded(loaded) => {
+                // Startup/history hydration is never a recovery response.
+                if save_unresolved(model) {
+                    return render::render();
+                }
+                let observed = model.session.observed_storage_version;
+                if loaded.version < observed {
+                    model.session.load_error = Some(REFRESH_SAVE_ERROR.to_string());
+                    return render::render();
+                }
+                let record_ids = revalidation_record_ids(model, None);
+                let hydration_attempt_id = allocate_attempt_id(model);
+                mark_target_revalidation(model, record_ids, hydration_attempt_id);
+                let next_attempt_id = model.session.next_attempt_id;
+                let target_revalidations = model.session.target_revalidations.clone();
+                let revalidation_attempt_id = model.session.revalidation_attempt_id;
                 *model = *loaded;
                 model.restrict_to_current_ledger();
+                model.session.target_revalidations = target_revalidations;
+                model.session.revalidation_attempt_id = revalidation_attempt_id;
+                model.session.next_attempt_id = next_attempt_id;
+                model.session.observed_storage_version = observed.max(model.version);
+                model.session.recovery_error = None;
                 model.session.load_error = None;
                 render::render().then(read_history_command())
             }
-            Event::SaveFailed(operation) => {
+            Event::Reconciled(loaded, attempt_id) => {
+                let Some(change_id) = model.session.save_state.change_id() else {
+                    return render::render();
+                };
+                if !response_matches(model, AttemptPhase::Reload, change_id, attempt_id) {
+                    return render::render();
+                }
+                if loaded.version < model.session.observed_storage_version {
+                    return fail_reconcile(model);
+                }
+                reconcile_loaded_model(model, *loaded, attempt_id);
+                render::render().then(read_history_command())
+            }
+            Event::SaveFailed {
+                operation,
+                failure,
+                attempt_id,
+            } => {
                 let change_id = operation.change_id;
-                // Only a genuinely in-flight operation can fail into Retry.
-                // The first matching result resolves that attempt; later
-                // duplicates have no active ID and are completely inert.
-                if model.session.active_save != Some(change_id) {
+                let persist_response =
+                    response_matches(model, AttemptPhase::Persist, change_id, attempt_id);
+                let lookup_response =
+                    response_matches(model, AttemptPhase::Lookup, change_id, attempt_id);
+                if !persist_response && !lookup_response {
                     return render::render();
                 }
-                model.session.active_save = None;
-                model.session.retry_in_flight = false;
-                model.session.error = Some(SAVE_ERROR.to_string());
-                model.session.pending_retry = Some(Box::new(operation));
-                // Resolve mutations leave the dispute visible while pending.
-                // Restore it defensively if a shell supplied an older snapshot.
-                let restore = model
-                    .session
-                    .pending_resolve
-                    .as_ref()
-                    .filter(|pending| pending.change_id == change_id)
-                    .cloned();
-                if let Some(pending) = restore {
-                    if !model
-                        .session
-                        .disputes
-                        .iter()
-                        .any(|dispute| dispute.expense_id == pending.dispute.expense_id)
-                    {
-                        model.session.disputes.push(pending.dispute.clone());
+                if let SaveFailure::VersionMismatch { actual, .. } = &failure {
+                    observe_authoritative_version(model, *actual);
+                }
+                match failure {
+                    SaveFailure::IntegrityError { .. }
+                    | SaveFailure::DuplicateChange {
+                        differing_content: true,
+                        ..
+                    } => begin_integrity_error(model, operation),
+                    SaveFailure::VersionMismatch { .. } => {
+                        begin_reconcile(model, operation, ReconcileAction::Retire)
                     }
-                    model.session.reviewing_dispute = Some(pending.dispute.expense_id);
-                    model.session.screen = Screen::Dispute;
-                }
-                render::render()
-            }
-            Event::SaveSucceeded(change_id) => {
-                // Acknowledgements are valid only for the active operation;
-                // an old ack must not clear a newer save, draft, or dispute.
-                if unresolved_save_id(model) != Some(change_id) {
-                    return render::render();
-                }
-                let retry_matches = model
-                    .session
-                    .pending_retry
-                    .as_ref()
-                    .is_some_and(|operation| operation.change_id == change_id);
-                let nav_matches = model
-                    .session
-                    .pending_nav
-                    .as_ref()
-                    .is_some_and(|pending| pending.change_id == change_id);
-                let resolve_matches = model
-                    .session
-                    .pending_resolve
-                    .as_ref()
-                    .is_some_and(|pending| pending.change_id == change_id);
-                model.session.active_save = None;
-                model.session.pending_retry = None;
-                model.session.retry_in_flight = false;
-                if retry_matches {
-                    model.session.error = None;
-                }
-                if nav_matches {
-                    let pending = model.session.pending_nav.take().expect("matched above");
-                    let editor_changed = pending.clear_editor
-                        && pending.draft_revision != model.session.draft_revision;
-                    let settle_changed = pending.clear_settle
-                        && pending.settle_revision != model.session.settle_revision;
-                    if editor_changed {
-                        model.session.screen = Screen::Editor;
-                    } else if settle_changed {
-                        model.session.screen = Screen::Settle;
-                    } else {
-                        model.session.screen = pending.screen;
-                        if pending.clear_editor {
-                            model.session.editing_expense = None;
-                            model.session.reviewing_dispute = None;
-                            model.session.draft = ExpenseDraft::default();
-                            model.session.draft_open = None;
-                            model.session.draft_ledger = None;
-                            model.session.revising_dispute = None;
-                            bump_draft_revision(model);
-                        }
-                        if pending.clear_settle {
-                            model.session.settle = SettleDraft::default();
-                            bump_settle_revision(model);
-                        }
+                    SaveFailure::DuplicateChange {
+                        differing_content: false,
+                        ..
+                    } => {
+                        install_unknown_outcome(model, operation);
+                        check_outcome_command(model, change_id)
                     }
-                }
-                if resolve_matches {
-                    let pending = model.session.pending_resolve.take().expect("matched above");
-                    let unchanged = model
-                        .session
-                        .disputes
-                        .iter()
-                        .find(|dispute| {
-                            dispute.expense_id == pending.dispute.expense_id
-                                && dispute.ledger_id == pending.dispute.ledger_id
-                        })
-                        .is_some_and(|current| {
-                            let current_ids: BTreeSet<Uuid> = current
-                                .choices
-                                .iter()
-                                .map(|choice| choice.version_id)
-                                .collect();
-                            if current_ids != pending.reviewed_version_ids {
-                                return false;
-                            }
-                            match pending.kind {
-                                ResolveKind::Keep => {
-                                    current.picked == pending.picked_version_id
-                                        && pending.picked_version_id.is_some()
-                                }
-                                ResolveKind::Delete => true,
-                            }
-                        });
-                    if unchanged {
-                        model
+                    _ if lookup_response => {
+                        clear_attempt(model);
+                        model.session.recovery_error = Some(SAVE_OUTCOME_CHECK_FAILED.to_string());
+                        render::render()
+                    }
+                    _ => {
+                        clear_attempt(model);
+                        model.session.active_save = None;
+                        model.session.active_operation = None;
+                        model.session.recovery_error = Some(SAVE_ERROR.to_string());
+                        model.session.pending_retry = Some(Box::new(operation));
+                        model.session.save_state = SaveState::RetryRequired { change_id };
+                        // Resolve mutations leave the dispute visible while pending.
+                        let restore = model
                             .session
-                            .disputes
-                            .retain(|dispute| dispute.expense_id != pending.dispute.expense_id);
-                        let next_review =
-                            model.session.disputes.first().map(|open| open.expense_id);
-                        model.session.reviewing_dispute = next_review;
-                        model.session.screen = if next_review.is_some() {
-                            Screen::Dispute
-                        } else {
-                            Screen::GroupDetail
-                        };
-                    } else {
-                        if let Some(current) = model.session.disputes.iter_mut().find(|dispute| {
-                            dispute.expense_id == pending.dispute.expense_id
-                                && dispute.ledger_id == pending.dispute.ledger_id
-                        }) {
-                            current.picked = None;
+                            .pending_resolve
+                            .as_ref()
+                            .filter(|pending| pending.change_id == change_id)
+                            .cloned();
+                        if let Some(pending) = restore {
+                            if !model
+                                .session
+                                .disputes
+                                .iter()
+                                .any(|dispute| dispute.expense_id == pending.dispute.expense_id)
+                            {
+                                model.session.disputes.push(pending.dispute.clone());
+                            }
+                            model.session.reviewing_dispute = Some(pending.dispute.expense_id);
+                            model.session.screen = Screen::Dispute;
                         }
-                        model.session.reviewing_dispute = Some(pending.dispute.expense_id);
-                        model.session.screen = Screen::Dispute;
-                        model.session.error = Some(VERSIONS_CHANGED.to_string());
+                        render::render()
                     }
+                }
+            }
+            Event::SaveSucceeded {
+                change_id,
+                version,
+                attempt_id,
+            } => {
+                if !response_matches(model, AttemptPhase::Persist, change_id, attempt_id) {
+                    return render::render();
+                }
+                observe_authoritative_version(model, version);
+                let Some(candidate) = save_candidate(model, change_id) else {
+                    return render::render();
+                };
+                if version > candidate.model.version {
+                    // The change committed, but newer authoritative state must
+                    // be hydrated before its continuation is published.
+                    begin_reconcile(model, candidate, ReconcileAction::Publish)
+                } else if version < candidate.model.version {
+                    begin_reconcile(model, candidate, ReconcileAction::Retire)
+                } else {
+                    acknowledge_save(model, change_id, version, true);
+                    render::render()
+                }
+            }
+            Event::SaveUnknown {
+                operation,
+                attempt_id,
+            } => {
+                let change_id = operation.change_id;
+                if !response_matches(model, AttemptPhase::Persist, change_id, attempt_id) {
+                    return render::render();
+                }
+                install_unknown_outcome(model, operation);
+                render::render()
+            }
+            Event::CheckSaveOutcome { change_id } => check_outcome_command(model, change_id),
+            Event::SaveOutcomeChecked {
+                change_id,
+                outcome,
+                storage_version,
+                attempt_id,
+            } => {
+                if !response_matches(model, AttemptPhase::Lookup, change_id, attempt_id) {
+                    return render::render();
+                }
+                let Some(candidate) = save_candidate(model, change_id) else {
+                    return render::render();
+                };
+                clear_attempt(model);
+                observe_authoritative_version(model, storage_version);
+                match outcome {
+                    SaveOutcome::Committed if storage_version == candidate.model.version => {
+                        if acknowledge_save(model, change_id, storage_version, true) {
+                            render::render().then(read_history_command())
+                        } else {
+                            render::render()
+                        }
+                    }
+                    SaveOutcome::Committed if storage_version > candidate.model.version => {
+                        begin_reconcile(model, candidate, ReconcileAction::Publish)
+                    }
+                    SaveOutcome::Committed => {
+                        begin_reconcile(model, candidate, ReconcileAction::Retire)
+                    }
+                    SaveOutcome::Absent if storage_version == candidate.expected_version => {
+                        model.session.save_state = SaveState::RetryRequired { change_id };
+                        model.session.recovery_error = Some(SAVE_ERROR.to_string());
+                        render::render()
+                    }
+                    SaveOutcome::Absent => {
+                        begin_reconcile(model, candidate, ReconcileAction::Retire)
+                    }
+                }
+            }
+            Event::SaveOutcomeCheckFailed {
+                change_id,
+                attempt_id,
+            } => {
+                if response_matches(model, AttemptPhase::Lookup, change_id, attempt_id) {
+                    clear_attempt(model);
+                    model.session.recovery_error = Some(SAVE_OUTCOME_CHECK_FAILED.to_string());
                 }
                 render::render()
             }
-            Event::RetrySave => {
-                if model.session.retry_in_flight {
+            Event::ReconcileFailed {
+                change_id,
+                attempt_id,
+            } => {
+                if response_matches(model, AttemptPhase::Reload, change_id, attempt_id) {
+                    return fail_reconcile(model);
+                }
+                render::render()
+            }
+            Event::RetrySave => match model.session.save_state {
+                SaveState::RetryRequired { change_id }
+                    if model.session.active_attempt.is_none() =>
+                {
+                    let Some(mut operation) = save_candidate(model, change_id) else {
+                        return render::render();
+                    };
+                    // Only a confirmed absent/unchanged candidate reaches this
+                    // write retry. Unknown and stale candidates never replay.
+                    mark_saving(model, &mut operation);
+                    render::render()
+                        .then(persist_command(operation))
+                        .then(read_history_command())
+                }
+                SaveState::CheckingOutcome { change_id } => check_outcome_command(model, change_id),
+                SaveState::Reconciling { change_id } if model.session.active_attempt.is_none() => {
+                    let Some(operation) = save_candidate(model, change_id) else {
+                        return render::render();
+                    };
+                    let action = model
+                        .session
+                        .reconcile_action
+                        .unwrap_or(ReconcileAction::Retire);
+                    begin_reconcile(model, operation, action)
+                }
+                SaveState::IntegrityError { change_id } => {
+                    let Some(operation) = save_candidate(model, change_id) else {
+                        return render::render();
+                    };
+                    begin_reconcile(model, operation, ReconcileAction::Integrity)
+                }
+                _ => render::render(),
+            },
+            Event::CancelSave => {
+                let SaveState::RetryRequired { change_id } = model.session.save_state else {
+                    // In particular, never cancel an unknown outcome as failed.
+                    return render::render();
+                };
+                if model.session.active_attempt.is_some() {
                     return render::render();
                 }
-                if let Some(operation) = model.session.pending_retry.clone() {
-                    // Re-emit the identical operation: same change ID, content,
-                    // envelopes and expected version. Storage deduplicates an
-                    // ambiguous success and rejects changed content under it.
-                    model.session.retry_in_flight = true;
-                    model.session.active_save = Some(operation.change_id);
-                    render::render()
-                        .then(persist_command(*operation))
-                        .then(read_history_command())
-                } else {
-                    render::render()
+                let Some(operation) = save_candidate(model, change_id) else {
+                    return render::render();
+                };
+                if operation.staging != SaveStaging::Staged {
+                    return render::render();
                 }
+                // Only staged intent can be cancelled. The authoritative reload
+                // retires the candidate without discarding the editable draft.
+                let command = begin_reconcile(model, operation, ReconcileAction::Cancel);
+                model.session.recovery_error = Some(SAVE_ERROR.to_string());
+                command
             }
             Event::Sync => {
                 // Local adapters' pull/push are honest no-ops. Pending stays 0.
@@ -1045,6 +1918,7 @@ impl App for BorrowChecker {
                     && model.session.ledger_generation == generation
                 {
                     model.session.current_ledger = Some(ledger_id);
+                    model.session.records_loaded_for = Some(ledger_id);
                     model.session.pending_ledger = None;
                     model.session.failed_ledger = None;
                     model.expenses = data
@@ -1095,6 +1969,7 @@ impl App for BorrowChecker {
             }
             Event::SetNewLedgerName(name) => {
                 model.session.new_ledger.name = name;
+                bump_new_ledger_revision(model);
                 render::render()
             }
             Event::ToggleNewLedgerParticipant { id, checked } => {
@@ -1105,6 +1980,7 @@ impl App for BorrowChecker {
                 } else {
                     model.session.new_ledger.participants.retain(|p| *p != id);
                 }
+                bump_new_ledger_revision(model);
                 render::render()
             }
             Event::CreateLedger => {
@@ -1125,12 +2001,18 @@ impl App for BorrowChecker {
                 let payload = DomainEvent::LedgerCreated {
                     ledger: ledger.clone(),
                 };
-                domain_change(model, payload, move |m| {
-                    m.ledgers.push(ledger);
-                    m.session.current_ledger = Some(new_id);
-                    m.session.screen = Screen::GroupDetail;
-                    m.session.new_ledger = NewLedgerDraft::default();
-                })
+                domain_change_with_id(
+                    model,
+                    payload,
+                    move |m| {
+                        m.ledgers.push(ledger);
+                        m.session.current_ledger = Some(new_id);
+                        m.session.records_loaded_for = Some(new_id);
+                        m.session.screen = Screen::GroupDetail;
+                    },
+                    Some(DeferredAction::NewLedger),
+                )
+                .0
             }
             Event::RenameLedger {
                 ledger_id,
@@ -1281,6 +2163,9 @@ impl App for BorrowChecker {
                 model.session.draft_ledger = Some(ledger_id);
                 model.session.revising_dispute = None;
                 model.session.screen = Screen::Editor;
+                if let Some(record_id) = editing {
+                    clear_current_target_revalidation(model, record_id);
+                }
                 bump_draft_revision(model);
                 render::render()
             }
@@ -1289,8 +2174,21 @@ impl App for BorrowChecker {
                     && model.session.draft_ledger == model.session.current_ledger
                     && model.session.draft_open == Some(model.session.editing_expense);
                 if can_resume {
+                    if let Some(expense_id) = model.session.editing_expense
+                        && target_revalidation_required(model, expense_id)
+                    {
+                        let valid = model.session.current_ledger.is_some_and(|ledger_id| {
+                            expense_target_available(model, ledger_id, expense_id)
+                        });
+                        if !valid {
+                            return reject_expense_target(model, expense_id);
+                        }
+                    }
                     // Resume the existing core-owned draft verbatim. In
                     // particular, do not call OpenExpenseForm (which resets).
+                    if let Some(record_id) = model.session.editing_expense {
+                        clear_current_target_revalidation(model, record_id);
+                    }
                     model.session.draft_open = None;
                     model.session.screen = Screen::Editor;
                     render::render()
@@ -1379,6 +2277,23 @@ impl App for BorrowChecker {
                     return notify("No ledger selected".to_string());
                 };
                 let editing = model.session.editing_expense;
+                if model.session.records_loaded_for != Some(ledger_id)
+                    || !model.ledgers.iter().any(|ledger| ledger.id == ledger_id)
+                {
+                    return if let Some(expense_id) = editing {
+                        reject_expense_target(model, expense_id)
+                    } else {
+                        notify("No ledger selected".to_string())
+                    };
+                }
+                if let Some(expense_id) = editing
+                    && !expense_target_available(model, ledger_id, expense_id)
+                {
+                    return reject_expense_target(model, expense_id);
+                }
+                if let Some(record_id) = editing {
+                    clear_current_target_revalidation(model, record_id);
+                }
                 if let Some(expense_id) = editing
                     && current_dispute(model, expense_id).is_some()
                     && model.session.revising_dispute != Some(expense_id)
@@ -1446,9 +2361,13 @@ impl App for BorrowChecker {
                 if current_dispute(model, id).is_some() {
                     return show_dispute(model, id);
                 }
-                if !model.expenses.iter().any(|e| e.id == id) {
-                    return notify("Unknown expense".to_string());
+                let Some(ledger_id) = model.session.current_ledger else {
+                    return notify("No ledger selected".to_string());
+                };
+                if !expense_target_available(model, ledger_id, id) {
+                    return reject_expense_target(model, id);
                 }
+                clear_current_target_revalidation(model, id);
                 let payload = DomainEvent::ExpenseDeleted { expense_id: id };
                 // As with SubmitExpense, only the domain mutation happens now;
                 // navigation and editor cleanup wait for SaveSucceeded.
@@ -1752,6 +2671,11 @@ impl App for BorrowChecker {
                 let Some(dispute) = current_dispute(model, expense_id) else {
                     return notify("No conflict is open for this expense.".to_string());
                 };
+                if target_revalidation_required(model, expense_id)
+                    && !expense_target_available(model, dispute.ledger_id, expense_id)
+                {
+                    return reject_expense_target(model, expense_id);
+                }
                 // Confirmation must match the current pick and a version that
                 // is still present; stale review confirmations are rejected.
                 if dispute.picked != Some(version_id)
@@ -1787,6 +2711,7 @@ impl App for BorrowChecker {
                 // INTERIM: durable expense.resolved with all reviewed IDs comes
                 // with sync. The ordinary update is saved now, but the dispute
                 // stays open until this exact change ID is acknowledged.
+                clear_current_target_revalidation(model, expense_id);
                 let payload = DomainEvent::ExpenseUpdated {
                     expense_id,
                     expense: expense.clone(),
@@ -1816,10 +2741,16 @@ impl App for BorrowChecker {
                 let Some(dispute) = current_dispute(model, expense_id) else {
                     return notify("No conflict is open for this expense.".to_string());
                 };
+                if target_revalidation_required(model, expense_id)
+                    && !expense_target_available(model, dispute.ledger_id, expense_id)
+                {
+                    return reject_expense_target(model, expense_id);
+                }
                 // Delete never requires a pick. The current choice IDs are
                 // captured in DeferredResolve and checked again at ack, so a
                 // version set changed while saving still cannot be resolved.
                 let picked = dispute.picked;
+                clear_current_target_revalidation(model, expense_id);
                 let payload = DomainEvent::ExpenseDeleted { expense_id };
                 model.session.screen = Screen::Dispute;
                 domain_change_with_id(
@@ -1860,15 +2791,23 @@ mod tests {
 
         fn process_event(&self, event: Event) -> Vec<Effect> {
             let effects = self.0.process_event(event);
-            let change_ids: Vec<Uuid> = effects
+            let successes: Vec<(Uuid, u64, u64)> = effects
                 .iter()
                 .filter_map(|effect| match effect {
-                    Effect::Persist(operation) => Some(operation.operation.change_id),
+                    Effect::Persist(operation) => Some((
+                        operation.operation.change_id,
+                        operation.operation.model.version,
+                        operation.operation.attempt_id,
+                    )),
                     _ => None,
                 })
                 .collect();
-            for change_id in change_ids {
-                self.0.process_event(Event::SaveSucceeded(change_id));
+            for (change_id, version, attempt_id) in successes {
+                self.0.process_event(Event::SaveSucceeded {
+                    change_id,
+                    version,
+                    attempt_id,
+                });
             }
             effects
         }
@@ -1880,6 +2819,76 @@ mod tests {
 
     fn core() -> TestCore {
         TestCore(Core::new())
+    }
+
+    fn current_attempt(core: &TestCore, operation: &PersistOperation) -> u64 {
+        core.view().save_attempt_id.unwrap_or(operation.attempt_id)
+    }
+
+    fn assert_same_frozen_change(actual: &PersistOperation, expected: &PersistOperation) {
+        assert_eq!(actual.change_id, expected.change_id);
+        assert_eq!(actual.expected_version, expected.expected_version);
+        assert_eq!(actual.model, expected.model);
+        assert_eq!(actual.events, expected.events);
+        assert_eq!(actual.staging, expected.staging);
+    }
+
+    fn save_succeeded(core: &TestCore, operation: &PersistOperation) -> Event {
+        Event::SaveSucceeded {
+            change_id: operation.change_id,
+            version: operation.model.version,
+            attempt_id: current_attempt(core, operation),
+        }
+    }
+
+    fn save_failed(core: &TestCore, operation: &PersistOperation) -> Event {
+        Event::SaveFailed {
+            operation: operation.clone(),
+            failure: SaveFailure::Corrupt,
+            attempt_id: current_attempt(core, operation),
+        }
+    }
+
+    fn save_unknown(core: &TestCore, operation: &PersistOperation) -> Event {
+        Event::SaveUnknown {
+            operation: operation.clone(),
+            attempt_id: current_attempt(core, operation),
+        }
+    }
+
+    fn outcome_checked(
+        core: &TestCore,
+        change_id: Uuid,
+        outcome: SaveOutcome,
+        storage_version: u64,
+    ) -> Event {
+        Event::SaveOutcomeChecked {
+            change_id,
+            outcome,
+            storage_version,
+            attempt_id: core.view().save_attempt_id.expect("lookup in flight"),
+        }
+    }
+
+    fn outcome_check_failed(core: &TestCore, change_id: Uuid) -> Event {
+        Event::SaveOutcomeCheckFailed {
+            change_id,
+            attempt_id: core.view().save_attempt_id.expect("lookup in flight"),
+        }
+    }
+
+    fn reconcile_failed(core: &TestCore, change_id: Uuid) -> Event {
+        Event::ReconcileFailed {
+            change_id,
+            attempt_id: core.view().save_attempt_id.expect("reload in flight"),
+        }
+    }
+
+    fn reconciled(core: &TestCore, model: Model) -> Event {
+        Event::Reconciled(
+            Box::new(model),
+            core.view().save_attempt_id.expect("reload in flight"),
+        )
     }
 
     fn entity_id(core: &TestCore, name: &str) -> Uuid {
@@ -1968,14 +2977,42 @@ mod tests {
             .collect()
     }
 
-    fn raw_persist_effects(core: &TestCore, event: Event) -> Vec<PersistOperation> {
-        core.process_event_raw(event)
+    fn persist_operations(effects: Vec<Effect>) -> Vec<PersistOperation> {
+        effects
             .into_iter()
             .filter_map(|effect| match effect {
                 Effect::Persist(operation) => Some(operation.operation),
                 _ => None,
             })
             .collect()
+    }
+
+    fn lookup_operations(effects: Vec<Effect>) -> Vec<LookupChangeOperation> {
+        effects
+            .into_iter()
+            .filter_map(|effect| match effect {
+                Effect::LookupChange(operation) => Some(operation.operation),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn reload_operations(effects: Vec<Effect>) -> Vec<ReloadModelOperation> {
+        effects
+            .into_iter()
+            .filter_map(|effect| match effect {
+                Effect::ReloadModel(operation) => Some(operation.operation),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn raw_persist_effects(core: &TestCore, event: Event) -> Vec<PersistOperation> {
+        persist_operations(core.process_event_raw(event))
+    }
+
+    fn raw_lookup_effects(core: &TestCore, event: Event) -> Vec<LookupChangeOperation> {
+        lookup_operations(core.process_event_raw(event))
     }
 
     fn add_expense_description(
@@ -2413,32 +3450,1058 @@ mod tests {
         let core = setup_two_entities();
         let ana = entity_id(&core, "Ana");
         let original = raw_persist_effects(&core, Event::SelectEntity(ana)).remove(0);
-        core.process_event(Event::SaveFailed(original.clone()));
+        core.process_event(save_failed(&core, &original));
         assert_eq!(
-            core.view().error.as_deref(),
+            core.view().recovery_message.as_deref(),
             Some("Couldn't save locally — the change wasn't saved. Try again.")
         );
 
-        core.process_event(Event::SaveSucceeded(Uuid::new_v4()));
+        core.process_event(Event::SaveSucceeded {
+            change_id: Uuid::new_v4(),
+            version: original.model.version,
+            attempt_id: original.attempt_id,
+        });
         assert!(
-            core.view().error.is_some(),
+            core.view().recovery_message.is_some(),
             "a different ID must not clear Retry"
         );
         let retry = raw_persist_effects(&core, Event::RetrySave);
         assert_eq!(retry.len(), 1);
-        assert_eq!(retry[0], original, "same ID and identical content");
+        assert_same_frozen_change(&retry[0], &original);
+        assert_ne!(retry[0].attempt_id, original.attempt_id);
 
-        core.process_event(Event::SaveSucceeded(original.change_id));
-        assert_eq!(core.view().error, None);
+        core.process_event(save_succeeded(&core, &original));
+        assert_eq!(core.view().recovery_message, None);
         assert!(persist_effects(&core, Event::RetrySave).is_empty());
 
-        core.process_event(Event::SaveFailed(original.clone()));
+        core.process_event(save_failed(&core, &original));
         assert_eq!(
-            core.view().error,
+            core.view().recovery_message,
             None,
             "late failure after success is ignored"
         );
         assert!(raw_persist_effects(&core, Event::RetrySave).is_empty());
+    }
+
+    #[test]
+    fn lost_ack_committed_publishes_once_without_another_write() {
+        let core = setup_two_entities();
+        core.process_event(Event::OpenExpenseForm(None));
+        core.process_event(Event::SetDraftDescription("Lunch".into()));
+        core.process_event(Event::SetDraftAmount("12".into()));
+        let operation = raw_persist_effects(&core, Event::SubmitExpense).remove(0);
+        let change_id = operation.change_id;
+
+        core.process_event(save_unknown(&core, &operation));
+        assert_eq!(
+            core.view().save_state,
+            SaveState::CheckingOutcome { change_id }
+        );
+        assert_eq!(
+            core.view().recovery_message.as_deref(),
+            Some(CHECKING_SAVE_OUTCOME)
+        );
+        let lookups = raw_lookup_effects(&core, Event::CheckSaveOutcome { change_id });
+        assert_eq!(lookups.len(), 1);
+        assert_eq!(lookups[0].operation, operation);
+        assert!(
+            raw_lookup_effects(&core, Event::CheckSaveOutcome { change_id }).is_empty(),
+            "lookup is single-flight"
+        );
+
+        let effects = core.process_event_raw(outcome_checked(
+            &core,
+            change_id,
+            SaveOutcome::Committed,
+            operation.model.version,
+        ));
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Persist(_)))
+        );
+        assert_eq!(core.view().save_state, SaveState::Idle);
+        assert_eq!(core.view().screen, Screen::GroupDetail);
+        assert_eq!(core.view().editor.amount_text, "");
+        assert_eq!(core.view().recovery_message, None);
+
+        // A duplicate callback cannot publish into a newer editor session.
+        core.process_event(Event::OpenExpenseForm(None));
+        core.process_event(Event::SetDraftAmount("99".into()));
+        core.process_event(Event::SaveOutcomeChecked {
+            change_id,
+            outcome: SaveOutcome::Committed,
+            storage_version: operation.model.version,
+            attempt_id: lookups[0].attempt_id,
+        });
+        core.process_event(Event::SaveSucceeded {
+            change_id,
+            version: operation.model.version,
+            attempt_id: operation.attempt_id,
+        });
+        assert_eq!(core.view().screen, Screen::Editor);
+        assert_eq!(core.view().editor.amount_text, "99");
+    }
+
+    #[test]
+    fn lookup_absent_at_unchanged_version_allows_identical_single_flight_retry() {
+        let core = setup_two_entities();
+        let ana = entity_id(&core, "Ana");
+        let operation = raw_persist_effects(&core, Event::SelectEntity(ana)).remove(0);
+        let change_id = operation.change_id;
+        assert!(operation.events.is_empty(), "session-only change");
+
+        core.process_event(save_unknown(&core, &operation));
+        let lookups = raw_lookup_effects(&core, Event::CheckSaveOutcome { change_id });
+        assert_eq!(lookups.len(), 1);
+        core.process_event(outcome_checked(
+            &core,
+            change_id,
+            SaveOutcome::Absent,
+            operation.expected_version,
+        ));
+        assert_eq!(
+            core.view().save_state,
+            SaveState::RetryRequired { change_id }
+        );
+        assert_eq!(core.view().recovery_message.as_deref(), Some(SAVE_ERROR));
+
+        let first = raw_persist_effects(&core, Event::RetrySave);
+        assert_eq!(first.len(), 1);
+        assert_same_frozen_change(&first[0], &operation);
+        assert_ne!(first[0].attempt_id, operation.attempt_id);
+        assert!(raw_persist_effects(&core, Event::RetrySave).is_empty());
+        core.process_event(save_succeeded(&core, &operation));
+        assert_eq!(core.view().save_state, SaveState::Idle);
+        assert_eq!(core.view().recovery_message, None);
+    }
+
+    #[test]
+    fn failed_outcome_check_retries_lookup_not_write_and_survives_dismiss() {
+        let core = setup_two_entities();
+        let ana = entity_id(&core, "Ana");
+        let operation = raw_persist_effects(&core, Event::SelectEntity(ana)).remove(0);
+        let change_id = operation.change_id;
+        core.process_event(save_unknown(&core, &operation));
+        assert_eq!(
+            raw_lookup_effects(&core, Event::CheckSaveOutcome { change_id }).len(),
+            1
+        );
+
+        core.process_event(outcome_check_failed(&core, change_id));
+        assert_eq!(
+            core.view().recovery_message.as_deref(),
+            Some(SAVE_OUTCOME_CHECK_FAILED)
+        );
+        core.process_event(Event::DismissError);
+        assert_eq!(
+            core.view().recovery_message.as_deref(),
+            Some(SAVE_OUTCOME_CHECK_FAILED)
+        );
+        let lookups = raw_lookup_effects(&core, Event::RetrySave);
+        assert_eq!(lookups.len(), 1);
+        assert_eq!(lookups[0].operation, operation);
+        assert!(raw_persist_effects(&core, Event::RetrySave).is_empty());
+    }
+
+    #[test]
+    fn absent_after_version_advance_reconciles_preserves_draft_and_unblocks_writes() {
+        let core = setup_two_entities();
+        core.process_event(Event::OpenExpenseForm(None));
+        core.process_event(Event::SetDraftDescription("Lunch".into()));
+        core.process_event(Event::SetDraftAmount("12".into()));
+        let operation = raw_persist_effects(&core, Event::SubmitExpense).remove(0);
+        let change_id = operation.change_id;
+        let newer_version = operation.model.version + 1;
+        core.process_event(save_unknown(&core, &operation));
+        assert_eq!(
+            raw_lookup_effects(&core, Event::CheckSaveOutcome { change_id }).len(),
+            1
+        );
+
+        let effects = core.process_event_raw(outcome_checked(
+            &core,
+            change_id,
+            SaveOutcome::Absent,
+            newer_version,
+        ));
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Persist(_)))
+        );
+        assert_eq!(reload_operations(effects)[0].change_id, change_id);
+        assert_eq!(core.view().save_state, SaveState::Reconciling { change_id });
+        core.process_event(Event::DismissError);
+        assert_eq!(
+            core.view().recovery_message.as_deref(),
+            Some(SAVED_DATA_CHANGED)
+        );
+
+        core.process_event(reconcile_failed(&core, change_id));
+        assert_eq!(
+            core.view().recovery_message.as_deref(),
+            Some(REFRESH_SAVE_ERROR)
+        );
+        let retry = core.process_event_raw(Event::RetrySave);
+        assert!(
+            !retry
+                .iter()
+                .any(|effect| matches!(effect, Effect::Persist(_)))
+        );
+        assert_eq!(reload_operations(retry)[0].change_id, change_id);
+        assert!(
+            core.process_event_raw(Event::RetrySave)
+                .iter()
+                .all(|effect| !matches!(effect, Effect::ReloadModel(_))),
+            "reload is single-flight"
+        );
+
+        let newer_entity = Entity {
+            id: Uuid::new_v4(),
+            display_name: "Newer".into(),
+            removed: false,
+        };
+        let mut loaded = operation.model.clone();
+        loaded.version = newer_version;
+        loaded.expenses.clear();
+        loaded.settlements.clear();
+        loaded.entities.push(newer_entity.clone());
+        loaded.session.screen = Screen::GroupDetail;
+        loaded.session.editing_expense = None;
+        loaded.session.draft = ExpenseDraft::default();
+        core.process_event(reconciled(&core, loaded));
+
+        let vm = core.view();
+        assert_eq!(vm.save_state, SaveState::Idle);
+        assert_eq!(vm.recovery_message.as_deref(), Some(SAVED_DATA_CHANGED));
+        assert_eq!(
+            vm.recovery_action, None,
+            "Idle leaves no stale Retry action"
+        );
+        assert_eq!(vm.screen, Screen::Editor);
+        assert_eq!(vm.editor.description, "Lunch");
+        assert_eq!(vm.editor.amount_text, "12");
+        assert!(vm.group.unwrap().expenses.is_empty());
+        assert!(
+            vm.entities
+                .iter()
+                .any(|entity| entity.id == newer_entity.id)
+        );
+
+        let fresh = raw_persist_effects(&core, Event::SubmitExpense);
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].expected_version, newer_version);
+        assert_ne!(fresh[0].change_id, change_id);
+        assert_ne!(fresh[0].events[0].id, operation.events[0].id);
+    }
+
+    #[test]
+    fn version_mismatch_retires_stale_candidate_after_authoritative_reload() {
+        let core = setup_two_entities();
+        let operation = raw_persist_effects(
+            &core,
+            Event::AddEntity {
+                display_name: "Cleo".into(),
+            },
+        )
+        .remove(0);
+        let change_id = operation.change_id;
+        let created_id = operation.model.entities.last().unwrap().id;
+        let actual = operation.expected_version + 2;
+        let effects = core.process_event_raw(Event::SaveFailed {
+            operation: operation.clone(),
+            failure: SaveFailure::VersionMismatch {
+                expected: operation.expected_version,
+                actual,
+            },
+            attempt_id: operation.attempt_id,
+        });
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Persist(_)))
+        );
+        assert_eq!(reload_operations(effects)[0].change_id, change_id);
+
+        let mut loaded = operation.model.clone();
+        loaded.version = actual;
+        loaded.entities.retain(|entity| entity.id != created_id);
+        core.process_event(reconciled(&core, loaded));
+        assert_eq!(core.view().save_state, SaveState::Idle);
+        assert_eq!(
+            core.view().recovery_message.as_deref(),
+            Some(SAVED_DATA_CHANGED)
+        );
+        assert!(
+            !core
+                .view()
+                .entities
+                .iter()
+                .any(|entity| entity.id == created_id)
+        );
+
+        let fresh = raw_persist_effects(
+            &core,
+            Event::AddEntity {
+                display_name: "Dana".into(),
+            },
+        );
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].expected_version, actual);
+        assert_ne!(fresh[0].change_id, change_id);
+    }
+
+    #[test]
+    fn dismiss_error_keeps_confirmed_and_unknown_recovery() {
+        let core = setup_two_entities();
+        let ana = entity_id(&core, "Ana");
+        let operation = raw_persist_effects(&core, Event::SelectEntity(ana)).remove(0);
+        let change_id = operation.change_id;
+        core.process_event(save_failed(&core, &operation));
+        core.process_event(Event::DismissError);
+        assert_eq!(
+            core.view().save_state,
+            SaveState::RetryRequired { change_id }
+        );
+        assert_eq!(core.view().recovery_message.as_deref(), Some(SAVE_ERROR));
+        let retry = raw_persist_effects(&core, Event::RetrySave);
+        assert_eq!(retry.len(), 1);
+        assert_same_frozen_change(&retry[0], &operation);
+        assert_ne!(retry[0].attempt_id, operation.attempt_id);
+
+        core.process_event(save_unknown(&core, &retry[0]));
+        core.process_event(Event::DismissError);
+        assert_eq!(
+            core.view().save_state,
+            SaveState::CheckingOutcome { change_id }
+        );
+        assert_eq!(
+            core.view().recovery_message.as_deref(),
+            Some(CHECKING_SAVE_OUTCOME)
+        );
+    }
+
+    #[test]
+    fn cancel_staged_creation_preserves_draft_and_reloads_without_replay() {
+        let core = setup_two_entities();
+        let ana = entity_id(&core, "Ana");
+        let authoritative_ledger = core.view().ledgers[0].id;
+        core.process_event(Event::SetNewLedgerName("Second".into()));
+        core.process_event(Event::ToggleNewLedgerParticipant {
+            id: ana,
+            checked: true,
+        });
+        let operation = raw_persist_effects(&core, Event::CreateLedger).remove(0);
+        let change_id = operation.change_id;
+        let created_id = operation.model.ledgers.last().unwrap().id;
+        assert_eq!(operation.staging, SaveStaging::Staged);
+        assert!(
+            !core
+                .view()
+                .ledgers
+                .iter()
+                .any(|ledger| ledger.id == created_id),
+            "staged creation must not mutate live committed state"
+        );
+        assert_eq!(core.view().new_ledger.name, "Second");
+        core.process_event(save_failed(&core, &operation));
+        assert!(core.view().can_cancel_save);
+
+        let effects = core.process_event_raw(Event::CancelSave);
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Persist(_)))
+        );
+        let reloads = reload_operations(effects);
+        assert_eq!(reloads[0].change_id, change_id);
+        assert!(!reloads[0].allow_empty);
+        assert_eq!(core.view().save_state, SaveState::Reconciling { change_id });
+
+        let mut loaded = operation.model.clone();
+        loaded.version = operation.expected_version;
+        loaded.ledgers.retain(|ledger| ledger.id != created_id);
+        loaded.session.current_ledger = Some(authoritative_ledger);
+        loaded.session.new_ledger = NewLedgerDraft::default();
+        core.process_event(reconciled(&core, loaded));
+        let vm = core.view();
+        assert_eq!(vm.save_state, SaveState::Idle);
+        assert_eq!(vm.recovery_message, None);
+        assert_eq!(vm.recovery_action, None);
+        assert!(!vm.can_cancel_save);
+        assert!(!vm.ledgers.iter().any(|ledger| ledger.id == created_id));
+        assert_eq!(vm.new_ledger.name, "Second");
+        assert!(
+            vm.new_ledger
+                .participants
+                .iter()
+                .any(|participant| { participant.id == ana && participant.checked })
+        );
+
+        let fresh = raw_persist_effects(&core, Event::CreateLedger);
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].expected_version, operation.expected_version);
+        assert_ne!(fresh[0].change_id, change_id);
+        assert_eq!(fresh[0].staging, SaveStaging::Staged);
+    }
+
+    #[test]
+    fn cancel_legacy_optimistic_save_is_not_exposed_or_accepted() {
+        let core = setup_two_entities();
+        let operation = raw_persist_effects(
+            &core,
+            Event::AddEntity {
+                display_name: "Cleo".into(),
+            },
+        )
+        .remove(0);
+        let change_id = operation.change_id;
+        assert_eq!(operation.staging, SaveStaging::LegacyOptimistic);
+        core.process_event(save_failed(&core, &operation));
+        assert!(!core.view().can_cancel_save);
+
+        let effects = core.process_event_raw(Event::CancelSave);
+        assert!(reload_operations(effects).is_empty());
+        assert_eq!(
+            core.view().save_state,
+            SaveState::RetryRequired { change_id }
+        );
+        assert!(
+            core.view()
+                .entities
+                .iter()
+                .any(|entity| entity.display_name == "Cleo"),
+            "legacy optimistic state is not silently rolled back"
+        );
+    }
+
+    #[test]
+    fn verified_commit_with_newer_version_reloads_before_publishing() {
+        let core = setup_two_entities();
+        core.process_event(Event::OpenExpenseForm(None));
+        core.process_event(Event::SetDraftDescription("Lunch".into()));
+        core.process_event(Event::SetDraftAmount("12".into()));
+        let operation = raw_persist_effects(&core, Event::SubmitExpense).remove(0);
+        let change_id = operation.change_id;
+        let newer_version = operation.model.version + 1;
+        core.process_event(save_unknown(&core, &operation));
+        assert_eq!(
+            raw_lookup_effects(&core, Event::CheckSaveOutcome { change_id }).len(),
+            1
+        );
+        let effects = core.process_event_raw(outcome_checked(
+            &core,
+            change_id,
+            SaveOutcome::Committed,
+            newer_version,
+        ));
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Persist(_)))
+        );
+        assert_eq!(reload_operations(effects)[0].change_id, change_id);
+
+        let newer_entity = Entity {
+            id: Uuid::new_v4(),
+            display_name: "Newer".into(),
+            removed: false,
+        };
+        let mut loaded = operation.model.clone();
+        loaded.version = newer_version;
+        loaded.entities.push(newer_entity.clone());
+        let effects = core.process_event_raw(reconciled(&core, loaded));
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Persist(_)))
+        );
+        let vm = core.view();
+        assert_eq!(vm.save_state, SaveState::Idle);
+        assert_eq!(vm.screen, Screen::GroupDetail);
+        assert_eq!(vm.editor.amount_text, "");
+        assert_eq!(vm.recovery_message, None);
+        assert_eq!(vm.group.unwrap().expenses.len(), 1);
+        assert!(
+            vm.entities
+                .iter()
+                .any(|entity| entity.id == newer_entity.id)
+        );
+    }
+
+    #[test]
+    fn stale_absent_lookup_cannot_affect_later_attempt_or_authorize_retry_or_cancel() {
+        let core = setup_two_entities();
+        let ana = entity_id(&core, "Ana");
+        core.process_event(Event::SetNewLedgerName("Second".into()));
+        core.process_event(Event::ToggleNewLedgerParticipant {
+            id: ana,
+            checked: true,
+        });
+        let operation = raw_persist_effects(&core, Event::CreateLedger).remove(0);
+        let change_id = operation.change_id;
+
+        core.process_event(save_unknown(&core, &operation));
+        let lookup_a = raw_lookup_effects(&core, Event::CheckSaveOutcome { change_id }).remove(0);
+        core.process_event(Event::SaveOutcomeChecked {
+            change_id,
+            outcome: SaveOutcome::Absent,
+            storage_version: operation.expected_version,
+            attempt_id: lookup_a.attempt_id,
+        });
+        assert_eq!(
+            core.view().save_state,
+            SaveState::RetryRequired { change_id }
+        );
+
+        let retry = raw_persist_effects(&core, Event::RetrySave).remove(0);
+        assert_same_frozen_change(&retry, &operation);
+        assert_ne!(retry.attempt_id, operation.attempt_id);
+        core.process_event(save_unknown(&core, &retry));
+        let lookup_b = raw_lookup_effects(&core, Event::CheckSaveOutcome { change_id }).remove(0);
+        assert_ne!(lookup_b.attempt_id, lookup_a.attempt_id);
+
+        // Delayed result from lookup A must be inert while lookup B is live.
+        let effects = core.process_event_raw(Event::SaveOutcomeChecked {
+            change_id,
+            outcome: SaveOutcome::Absent,
+            storage_version: operation.expected_version,
+            attempt_id: lookup_a.attempt_id,
+        });
+        assert!(persist_operations(effects).is_empty());
+        assert_eq!(
+            core.view().save_state,
+            SaveState::CheckingOutcome { change_id }
+        );
+        assert_eq!(core.view().save_attempt_id, Some(lookup_b.attempt_id));
+        assert_eq!(core.view().recovery_action, None);
+        assert!(!core.view().can_cancel_save);
+        assert!(raw_persist_effects(&core, Event::RetrySave).is_empty());
+        let cancel = core.process_event_raw(Event::CancelSave);
+        assert!(reload_operations(cancel).is_empty());
+        assert_eq!(
+            core.view().save_state,
+            SaveState::CheckingOutcome { change_id }
+        );
+
+        core.process_event(Event::SaveOutcomeChecked {
+            change_id,
+            outcome: SaveOutcome::Committed,
+            storage_version: retry.model.version,
+            attempt_id: lookup_b.attempt_id,
+        });
+        assert_eq!(core.view().save_state, SaveState::Idle);
+    }
+
+    #[test]
+    fn duplicate_reconciled_response_cannot_clobber_newer_draft_or_save() {
+        let core = setup_two_entities();
+        core.process_event(Event::OpenExpenseForm(None));
+        core.process_event(Event::SetDraftDescription("Lunch".into()));
+        core.process_event(Event::SetDraftAmount("12".into()));
+        let operation = raw_persist_effects(&core, Event::SubmitExpense).remove(0);
+        let change_id = operation.change_id;
+        let newer_version = operation.model.version + 1;
+        core.process_event(save_unknown(&core, &operation));
+        raw_lookup_effects(&core, Event::CheckSaveOutcome { change_id });
+        let effects = core.process_event_raw(outcome_checked(
+            &core,
+            change_id,
+            SaveOutcome::Committed,
+            newer_version,
+        ));
+        let reload = reload_operations(effects).remove(0);
+        let mut loaded = operation.model.clone();
+        loaded.version = newer_version;
+        core.process_event(Event::Reconciled(
+            Box::new(loaded.clone()),
+            reload.attempt_id,
+        ));
+        assert_eq!(core.view().save_state, SaveState::Idle);
+
+        core.process_event(Event::OpenExpenseForm(None));
+        core.process_event(Event::SetDraftAmount("99".into()));
+        core.process_event(Event::Reconciled(
+            Box::new(loaded.clone()),
+            reload.attempt_id,
+        ));
+        assert_eq!(core.view().editor.amount_text, "99");
+
+        let newer_save = raw_persist_effects(&core, Event::SubmitExpense).remove(0);
+        assert!(newer_save.attempt_id > reload.attempt_id);
+        core.process_event(Event::Reconciled(Box::new(loaded), reload.attempt_id));
+        assert_eq!(
+            core.view().save_state,
+            SaveState::Saving {
+                change_id: newer_save.change_id
+            }
+        );
+        assert_eq!(core.view().save_attempt_id, Some(newer_save.attempt_id));
+        assert_eq!(core.view().editor.amount_text, "99");
+        core.process_event(save_succeeded(&core, &newer_save));
+        assert_eq!(core.view().save_state, SaveState::Idle);
+    }
+
+    #[test]
+    fn startup_model_loaded_cannot_replace_active_unknown_recovery() {
+        let core = setup_two_entities();
+        let ana = entity_id(&core, "Ana");
+        let operation = raw_persist_effects(&core, Event::SelectEntity(ana)).remove(0);
+        let change_id = operation.change_id;
+        core.process_event(save_unknown(&core, &operation));
+
+        let effects = core.process_event_raw(Event::ModelLoaded(Box::default()));
+        assert!(
+            effects
+                .iter()
+                .all(|effect| !matches!(effect, Effect::ReadHistory(_)))
+        );
+        assert_eq!(
+            core.view().save_state,
+            SaveState::CheckingOutcome { change_id }
+        );
+        assert_eq!(core.view().entities.len(), 2);
+        assert_eq!(core.view().selected_entity, Some(ana));
+        assert_eq!(
+            core.view().recovery_message.as_deref(),
+            Some(CHECKING_SAVE_OUTCOME)
+        );
+        assert_eq!(
+            raw_lookup_effects(&core, Event::CheckSaveOutcome { change_id }).len(),
+            1,
+            "the original recovery remains actionable"
+        );
+    }
+
+    #[test]
+    fn regressed_reconciled_version_fails_refresh_and_retry_only_rereads() {
+        let core = setup_two_entities();
+        core.process_event(Event::OpenExpenseForm(None));
+        core.process_event(Event::SetDraftDescription("Lunch".into()));
+        core.process_event(Event::SetDraftAmount("12".into()));
+        let operation = raw_persist_effects(&core, Event::SubmitExpense).remove(0);
+        let change_id = operation.change_id;
+        let newer_version = operation.model.version + 1;
+        core.process_event(save_unknown(&core, &operation));
+        raw_lookup_effects(&core, Event::CheckSaveOutcome { change_id });
+        let effects = core.process_event_raw(outcome_checked(
+            &core,
+            change_id,
+            SaveOutcome::Committed,
+            newer_version,
+        ));
+        let reload = reload_operations(effects).remove(0);
+
+        let mut regressed = operation.model.clone();
+        regressed.version = newer_version - 1;
+        let effects =
+            core.process_event_raw(Event::Reconciled(Box::new(regressed), reload.attempt_id));
+        assert!(persist_operations(effects).is_empty());
+        assert_eq!(core.view().save_state, SaveState::Reconciling { change_id });
+        assert_eq!(
+            core.view().recovery_message.as_deref(),
+            Some(REFRESH_SAVE_ERROR)
+        );
+        assert_eq!(
+            core.view().recovery_action,
+            Some(crate::RecoveryAction::ReloadModel)
+        );
+        assert_eq!(core.view().screen, Screen::Editor);
+        assert_eq!(core.view().editor.amount_text, "12");
+        assert_eq!(core.view().save_attempt_id, None);
+
+        let retry = core.process_event_raw(Event::RetrySave);
+        assert!(
+            !retry
+                .iter()
+                .any(|effect| matches!(effect, Effect::Persist(_)))
+        );
+        let retry_reload = reload_operations(retry).remove(0);
+        assert_ne!(retry_reload.attempt_id, reload.attempt_id);
+
+        let mut loaded = operation.model.clone();
+        loaded.version = newer_version;
+        core.process_event(Event::Reconciled(Box::new(loaded), retry_reload.attempt_id));
+        assert_eq!(core.view().save_state, SaveState::Idle);
+        assert_eq!(core.view().screen, Screen::GroupDetail);
+    }
+
+    #[test]
+    fn first_ever_staged_cancel_allows_empty_authoritative_model() {
+        let entity = Entity {
+            id: Uuid::new_v4(),
+            display_name: "Ana".into(),
+            removed: false,
+        };
+        let entity_id = entity.id;
+        let mut model = Model::default();
+        model.entities.push(entity);
+        model.session.selected_entity = Some(entity_id);
+        model.set_authoritative_version(0);
+        let core = TestCore(Core::new_with(BorrowChecker, model));
+        core.process_event(Event::SetNewLedgerName("First".into()));
+        core.process_event(Event::ToggleNewLedgerParticipant {
+            id: entity_id,
+            checked: true,
+        });
+        let operation = raw_persist_effects(&core, Event::CreateLedger).remove(0);
+        assert_eq!(operation.expected_version, 0);
+        assert_eq!(operation.staging, SaveStaging::Staged);
+        core.process_event(save_failed(&core, &operation));
+
+        let effects = core.process_event_raw(Event::CancelSave);
+        let reload = reload_operations(effects).remove(0);
+        assert!(reload.allow_empty);
+        // This is the shell's legitimate None -> empty hydration path.
+        core.process_event(reconciled(&core, Model::default()));
+        let vm = core.view();
+        assert_eq!(vm.save_state, SaveState::Idle);
+        assert_eq!(vm.recovery_message, None);
+        assert!(vm.ledgers.is_empty());
+        assert_eq!(vm.new_ledger.name, "First");
+        assert!(
+            vm.new_ledger
+                .participants
+                .iter()
+                .any(|participant| { participant.id == entity_id && participant.checked })
+        );
+    }
+
+    #[test]
+    fn reconciled_delete_rejects_edit_submit_and_retains_input() {
+        let core = setup_two_entities();
+        let created = add_expense_description(&core, "Lunch", "12");
+        let expense_id = created.model.expenses[0].id;
+        core.process_event(Event::OpenExpenseForm(Some(expense_id)));
+        core.process_event(Event::SetDraftDescription("Edited".into()));
+        let operation = raw_persist_effects(&core, Event::SubmitExpense).remove(0);
+        let change_id = operation.change_id;
+        let newer_version = operation.model.version + 1;
+        core.process_event(save_unknown(&core, &operation));
+        raw_lookup_effects(&core, Event::CheckSaveOutcome { change_id });
+        let effects = core.process_event_raw(outcome_checked(
+            &core,
+            change_id,
+            SaveOutcome::Absent,
+            newer_version,
+        ));
+        let reload = reload_operations(effects).remove(0);
+
+        let mut loaded = operation.model.clone();
+        loaded.version = newer_version;
+        loaded.expenses.clear();
+        loaded.session.draft = ExpenseDraft::default();
+        core.process_event(Event::Reconciled(Box::new(loaded), reload.attempt_id));
+        assert_eq!(core.view().save_state, SaveState::Idle);
+        assert!(core.view().group.unwrap().expenses.is_empty());
+        assert_eq!(core.view().editor.description, "Edited");
+
+        let effects = core.process_event_raw(Event::SubmitExpense);
+        assert!(persist_operations(effects).is_empty());
+        assert_eq!(
+            core.view().recovery_message.as_deref(),
+            Some(EXPENSE_CHANGED)
+        );
+        assert_eq!(core.view().recovery_action, None);
+        assert_eq!(core.view().screen, Screen::Editor);
+        assert_eq!(core.view().editor.description, "Edited");
+        assert_eq!(core.view().editor.amount_text, "12");
+
+        let effects = core.process_event_raw(Event::DeleteExpense(expense_id));
+        assert!(persist_operations(effects).is_empty());
+        assert_eq!(
+            core.view().recovery_message.as_deref(),
+            Some(EXPENSE_CHANGED)
+        );
+    }
+
+    #[test]
+    fn revalidation_clear_is_scoped_by_record_and_attempt() {
+        let x = Uuid::new_v4();
+        let y = Uuid::new_v4();
+        let mut model = Model::default();
+        mark_target_revalidation(&mut model, BTreeSet::from([x, y]), 7);
+        mark_target_revalidation(&mut model, BTreeSet::from([x]), 8);
+
+        clear_target_revalidation(&mut model, y, 7);
+        assert!(!target_revalidation_required(&model, y));
+        assert!(target_revalidation_required(&model, x));
+
+        clear_target_revalidation(&mut model, x, 7);
+        assert!(
+            target_revalidation_required(&model, x),
+            "an older clear must not remove a newer attempt's marker"
+        );
+        clear_target_revalidation(&mut model, x, 8);
+        assert!(!target_revalidation_required(&model, x));
+    }
+
+    #[test]
+    fn opening_another_editor_does_not_clear_stale_record_revalidation() {
+        let core = setup_two_entities();
+        let x_operation = add_expense_description(&core, "X", "10");
+        let x_id = x_operation.model.expenses[0].id;
+        let y_operation = add_expense_description(&core, "Y", "20");
+        let y_id = y_operation
+            .model
+            .expenses
+            .iter()
+            .find(|expense| expense.description == "Y")
+            .unwrap()
+            .id;
+
+        core.process_event(Event::InjectTestDispute);
+        let review = core.view().dispute_review.unwrap();
+        assert_eq!(review.expense_id, x_id);
+        let version_id = review.choices[1].version_id;
+        core.process_event(Event::PickDisputeVersion {
+            expense_id: x_id,
+            version_id,
+        });
+
+        let ana = entity_id(&core, "Ana");
+        let operation = raw_persist_effects(&core, Event::SelectEntity(ana)).remove(0);
+        let change_id = operation.change_id;
+        let newer_version = operation.model.version + 1;
+        core.process_event(save_unknown(&core, &operation));
+        raw_lookup_effects(&core, Event::CheckSaveOutcome { change_id });
+        let effects = core.process_event_raw(outcome_checked(
+            &core,
+            change_id,
+            SaveOutcome::Absent,
+            newer_version,
+        ));
+        let reload = reload_operations(effects).remove(0);
+        let mut loaded = operation.model.clone();
+        loaded.version = newer_version;
+        loaded.expenses.retain(|expense| expense.id != x_id);
+        core.process_event(Event::Reconciled(Box::new(loaded), reload.attempt_id));
+        assert_eq!(core.view().save_state, SaveState::Idle);
+        assert_eq!(core.view().group.unwrap().expenses.len(), 1);
+
+        core.process_event(Event::OpenExpenseForm(Some(y_id)));
+        assert_eq!(core.view().editor.editing, Some(y_id));
+        let effects = core.process_event_raw(Event::ResolveKeepVersion {
+            expense_id: x_id,
+            version_id,
+        });
+        assert!(persist_operations(effects).is_empty());
+        assert_eq!(
+            core.view().recovery_message.as_deref(),
+            Some(EXPENSE_CHANGED)
+        );
+        assert!(
+            core.view()
+                .group
+                .unwrap()
+                .expenses
+                .iter()
+                .all(|expense| expense.id != x_id)
+        );
+        assert_eq!(core.view().editor.editing, Some(y_id));
+
+        let effects = core.process_event_raw(Event::ResolveDeleteExpense { expense_id: x_id });
+        assert!(persist_operations(effects).is_empty());
+        assert!(
+            core.view()
+                .group
+                .unwrap()
+                .expenses
+                .iter()
+                .all(|expense| expense.id != x_id)
+        );
+    }
+
+    #[test]
+    fn retry_ledger_load_respects_write_gate_before_and_after_save_resolution() {
+        let core = setup_two_entities();
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        let first = core.view().ledgers[0].id;
+        core.process_event(Event::SetNewLedgerName("Second".into()));
+        for id in [ana, bo] {
+            core.process_event(Event::ToggleNewLedgerParticipant { id, checked: true });
+        }
+        core.process_event(Event::CreateLedger);
+
+        let effects = core.process_event_raw(Event::SwitchLedger(first));
+        let generation = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::ReadLedger(operation) => Some(operation.operation.generation),
+                _ => None,
+            })
+            .unwrap();
+        core.process_event(Event::LedgerLoadFailed {
+            ledger_id: first,
+            generation,
+        });
+        assert_eq!(core.view().ledger_load_error.unwrap().ledger_id, first);
+
+        let operation = raw_persist_effects(&core, Event::SelectEntity(ana)).remove(0);
+        let effects = core.process_event_raw(Event::RetryLedgerLoad);
+        assert!(
+            effects
+                .iter()
+                .all(|effect| !matches!(effect, Effect::ReadLedger(_)))
+        );
+        assert!(!core.view().loading_ledger);
+        assert_eq!(core.view().recovery_message.as_deref(), Some(SAVE_ERROR));
+
+        core.process_event(save_succeeded(&core, &operation));
+        let effects = core.process_event_raw(Event::RetryLedgerLoad);
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::ReadLedger(_)))
+        );
+        assert!(core.view().loading_ledger);
+        assert_eq!(
+            core.view()
+                .ledgers
+                .iter()
+                .find(|ledger| ledger.is_current)
+                .unwrap()
+                .id,
+            core.view().ledgers[1].id,
+            "the last good ledger remains until the read succeeds"
+        );
+    }
+
+    #[test]
+    fn committed_different_enters_integrity_state_and_allows_only_reload() {
+        let core = setup_two_entities();
+        let ana = entity_id(&core, "Ana");
+        let operation = raw_persist_effects(&core, Event::SelectEntity(ana)).remove(0);
+        let change_id = operation.change_id;
+        let effects = core.process_event_raw(Event::SaveFailed {
+            operation: operation.clone(),
+            failure: SaveFailure::IntegrityError { change_id },
+            attempt_id: operation.attempt_id,
+        });
+        assert!(persist_operations(effects).is_empty());
+        assert_eq!(
+            core.view().save_state,
+            SaveState::IntegrityError { change_id }
+        );
+        assert_eq!(
+            core.view().recovery_message.as_deref(),
+            Some(SAVE_INTEGRITY_ERROR)
+        );
+        assert_eq!(
+            core.view().recovery_action,
+            Some(crate::RecoveryAction::ReloadModel)
+        );
+        assert!(!core.view().can_cancel_save);
+
+        let effects = core.process_event_raw(Event::RetrySave);
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Persist(_)))
+        );
+        let reload = reload_operations(effects).remove(0);
+        assert_eq!(reload.change_id, change_id);
+        assert_eq!(core.view().save_state, SaveState::Reconciling { change_id });
+
+        // A duplicate integrity response cannot change the newer reload phase.
+        core.process_event(Event::SaveFailed {
+            operation: operation.clone(),
+            failure: SaveFailure::IntegrityError { change_id },
+            attempt_id: operation.attempt_id,
+        });
+        assert_eq!(core.view().save_state, SaveState::Reconciling { change_id });
+
+        let mut loaded = operation.model.clone();
+        loaded.version = operation.expected_version;
+        core.process_event(Event::Reconciled(Box::new(loaded), reload.attempt_id));
+        assert_eq!(core.view().save_state, SaveState::Idle);
+        assert_eq!(
+            core.view().recovery_message.as_deref(),
+            Some(SAVE_INTEGRITY_ERROR)
+        );
+        assert_eq!(core.view().recovery_action, None);
+    }
+
+    #[test]
+    fn recovery_projection_is_independent_and_idle_has_no_retry_action() {
+        let core = setup_two_entities();
+        add_expense(&core, "12");
+        core.process_event(Event::InjectTestDispute);
+        core.process_event(Event::OpenSettle);
+        let generic_error = core.view().error.clone();
+        assert!(generic_error.is_some());
+
+        let ana = entity_id(&core, "Ana");
+        let operation = raw_persist_effects(&core, Event::SelectEntity(ana)).remove(0);
+        core.process_event(save_failed(&core, &operation));
+        let vm = core.view();
+        assert_eq!(vm.error, generic_error);
+        assert_eq!(vm.recovery_message.as_deref(), Some(SAVE_ERROR));
+        assert_eq!(vm.recovery_action, Some(crate::RecoveryAction::RetrySave));
+
+        let retry = raw_persist_effects(&core, Event::RetrySave);
+        core.process_event(save_succeeded(&core, &retry[0]));
+        let vm = core.view();
+        assert_eq!(vm.save_state, SaveState::Idle);
+        assert_eq!(vm.error, generic_error);
+        assert_eq!(vm.recovery_message, None);
+        assert_eq!(vm.recovery_action, None);
+        assert!(!vm.can_cancel_save);
+    }
+
+    #[test]
+    fn staged_reconciled_publish_preserves_newer_authoritative_state() {
+        let core = setup_two_entities();
+        let ana = entity_id(&core, "Ana");
+        core.process_event(Event::SetNewLedgerName("Candidate".into()));
+        core.process_event(Event::ToggleNewLedgerParticipant {
+            id: ana,
+            checked: true,
+        });
+        let operation = raw_persist_effects(&core, Event::CreateLedger).remove(0);
+        let change_id = operation.change_id;
+        let created_id = operation.model.ledgers.last().unwrap().id;
+        let newer_version = operation.model.version + 1;
+        assert!(
+            !core
+                .view()
+                .ledgers
+                .iter()
+                .any(|ledger| ledger.id == created_id)
+        );
+
+        core.process_event(save_unknown(&core, &operation));
+        raw_lookup_effects(&core, Event::CheckSaveOutcome { change_id });
+        let effects = core.process_event_raw(outcome_checked(
+            &core,
+            change_id,
+            SaveOutcome::Committed,
+            newer_version,
+        ));
+        let reload = reload_operations(effects).remove(0);
+        let mut loaded = operation.model.clone();
+        loaded.version = newer_version;
+        loaded
+            .ledgers
+            .iter_mut()
+            .find(|ledger| ledger.id == created_id)
+            .unwrap()
+            .display_name = "Authoritative newer name".into();
+        core.process_event(Event::Reconciled(Box::new(loaded), reload.attempt_id));
+
+        let vm = core.view();
+        assert_eq!(vm.save_state, SaveState::Idle);
+        assert_eq!(
+            vm.ledgers
+                .iter()
+                .find(|ledger| ledger.id == created_id)
+                .unwrap()
+                .display_name,
+            "Authoritative newer name",
+            "the frozen candidate must not overwrite the newer hydrated model"
+        );
     }
 
     #[test]
@@ -2749,16 +4812,27 @@ mod tests {
         assert!(back.session.disputes.is_empty());
         assert!(back.session.reviewing_dispute.is_none());
         assert!(back.session.error.is_none());
+        assert!(back.session.recovery_error.is_none());
         assert!(back.session.load_error.is_none());
         assert!(back.session.pending_retry.is_none());
         assert!(back.session.pending_ledger.is_none());
         assert!(back.session.active_save.is_none());
+        assert!(back.session.active_operation.is_none());
         assert!(back.session.pending_nav.is_none());
         assert!(back.session.pending_resolve.is_none());
-        assert!(!back.session.retry_in_flight);
+        assert_eq!(back.session.save_state, SaveState::Idle);
+        assert_eq!(back.session.next_attempt_id, 0);
+        assert!(back.session.active_attempt.is_none());
+        assert_eq!(back.session.observed_storage_version, 0);
+        assert!(back.session.reconcile_action.is_none());
+        assert!(back.session.records_loaded_for.is_none());
+        assert!(back.session.target_revalidations.is_empty());
+        assert_eq!(back.session.revalidation_attempt_id, 0);
+        assert!(!back.session.storage_snapshot_complete);
         assert_eq!(back.session.ledger_generation, 0);
         assert_eq!(back.session.draft_revision, 0);
         assert_eq!(back.session.settle_revision, 0);
+        assert_eq!(back.session.new_ledger_revision, 0);
         assert!(json.contains("last_event"));
         for transient in [
             "\"history\"",
@@ -2768,12 +4842,23 @@ mod tests {
             "\"pending_retry\"",
             "\"pending_ledger\"",
             "\"active_save\"",
+            "\"active_operation\"",
             "\"pending_nav\"",
             "\"pending_resolve\"",
-            "\"retry_in_flight\"",
+            "\"recovery_error\"",
+            "\"save_state\"",
+            "\"next_attempt_id\"",
+            "\"active_attempt\"",
+            "\"observed_storage_version\"",
+            "\"reconcile_action\"",
+            "\"records_loaded_for\"",
+            "\"target_revalidations\"",
+            "\"revalidation_attempt_id\"",
+            "\"storage_snapshot_complete\"",
             "\"ledger_generation\"",
             "\"draft_revision\"",
             "\"settle_revision\"",
+            "\"new_ledger_revision\"",
         ] {
             assert!(
                 !json.contains(transient),
@@ -2876,7 +4961,9 @@ mod tests {
             core.view().load_error.as_deref(),
             Some("Something went wrong. Try again.")
         );
-        let loaded = Model {
+        let ana = entity_id(&core, "Ana");
+        let current = persist_effects(&core, Event::SelectEntity(ana)).remove(0);
+        let mut loaded = Model {
             entities: vec![Entity {
                 id: Uuid::new_v4(),
                 display_name: "New".into(),
@@ -2884,6 +4971,7 @@ mod tests {
             }],
             ..Model::default()
         };
+        loaded.version = current.model.version;
         let effects = core.process_event(Event::ModelLoaded(Box::new(loaded)));
         assert!(
             effects
@@ -3011,7 +5099,7 @@ mod tests {
         );
         assert_eq!(core.view().entities.len(), 2);
 
-        core.process_event(Event::SaveFailed(operation_a.clone()));
+        core.process_event(save_failed(&core, &operation_a));
         let effects = core.process_event_raw(Event::RenameEntity {
             entity_id: bo,
             new_display_name: "Robert".into(),
@@ -3021,14 +5109,14 @@ mod tests {
                 .iter()
                 .any(|effect| matches!(effect, Effect::Persist(_)))
         );
-        assert_eq!(core.view().error.as_deref(), Some(SAVE_ERROR));
+        assert_eq!(core.view().recovery_message.as_deref(), Some(SAVE_ERROR));
 
         let retry = raw_persist_effects(&core, Event::RetrySave);
         assert_eq!(retry.len(), 1);
-        assert_eq!(retry[0].change_id, operation_a.change_id);
-        assert_eq!(retry[0], operation_a);
-        core.process_event(Event::SaveSucceeded(operation_a.change_id));
-        assert_eq!(core.view().error, None);
+        assert_same_frozen_change(&retry[0], &operation_a);
+        assert_ne!(retry[0].attempt_id, operation_a.attempt_id);
+        core.process_event(save_succeeded(&core, &operation_a));
+        assert_eq!(core.view().recovery_message, None);
 
         let operation_b = persist_effects(
             &core,
@@ -3050,18 +5138,20 @@ mod tests {
         assert_eq!(core.view().screen, Screen::Editor);
         assert_eq!(core.view().editor.amount_text, "12");
 
-        core.process_event(Event::SaveFailed(operation.clone()));
+        core.process_event(save_failed(&core, &operation));
         assert_eq!(core.view().screen, Screen::Editor);
         assert_eq!(core.view().editor.description, "Lunch");
         assert_eq!(core.view().editor.amount_text, "12");
-        assert_eq!(core.view().error.as_deref(), Some(SAVE_ERROR));
+        assert_eq!(core.view().recovery_message.as_deref(), Some(SAVE_ERROR));
 
-        core.process_event(Event::SaveSucceeded(operation.change_id));
+        let retry = raw_persist_effects(&core, Event::RetrySave);
+        assert_eq!(retry.len(), 1);
+        core.process_event(save_succeeded(&core, &retry[0]));
         assert_eq!(core.view().screen, Screen::GroupDetail);
         assert_eq!(core.view().editor.amount_text, "");
         assert_eq!(core.view().editor.description, "");
         assert_eq!(core.view().editor.editing, None);
-        assert_eq!(core.view().error, None);
+        assert_eq!(core.view().recovery_message, None);
     }
 
     #[test]
@@ -3075,10 +5165,12 @@ mod tests {
         assert_eq!(core.view().editor.amount_text, "12");
         assert!(core.view().group.unwrap().expenses.is_empty());
 
-        core.process_event(Event::SaveFailed(operation.clone()));
+        core.process_event(save_failed(&core, &operation));
         assert_eq!(core.view().screen, Screen::Editor);
         assert_eq!(core.view().editor.amount_text, "12");
-        core.process_event(Event::SaveSucceeded(operation.change_id));
+        let retry = raw_persist_effects(&core, Event::RetrySave);
+        assert_eq!(retry.len(), 1);
+        core.process_event(save_succeeded(&core, &retry[0]));
         assert_eq!(core.view().screen, Screen::GroupDetail);
         assert_eq!(core.view().editor.amount_text, "");
         assert_eq!(core.view().editor.editing, None);
@@ -3106,16 +5198,16 @@ mod tests {
         assert_eq!(core.view().screen, Screen::Dispute);
         assert_eq!(core.view().disputes.len(), 1);
 
-        core.process_event(Event::SaveFailed(operation.clone()));
+        core.process_event(save_failed(&core, &operation));
         assert_eq!(core.view().screen, Screen::Dispute);
         assert_eq!(core.view().disputes.len(), 1);
-        assert_eq!(core.view().error.as_deref(), Some(SAVE_ERROR));
+        assert_eq!(core.view().recovery_message.as_deref(), Some(SAVE_ERROR));
         let retry = raw_persist_effects(&core, Event::RetrySave);
         assert_eq!(retry[0].change_id, operation.change_id);
-        core.process_event(Event::SaveSucceeded(operation.change_id));
+        core.process_event(save_succeeded(&core, &retry[0]));
         assert_eq!(core.view().screen, Screen::GroupDetail);
         assert!(core.view().disputes.is_empty());
-        assert_eq!(core.view().error, None);
+        assert_eq!(core.view().recovery_message, None);
     }
 
     #[test]
@@ -3131,14 +5223,14 @@ mod tests {
         });
         let operation =
             raw_persist_effects(&core, Event::ResolveDeleteExpense { expense_id }).remove(0);
-        core.process_event(Event::SaveFailed(operation.clone()));
+        core.process_event(save_failed(&core, &operation));
         assert_eq!(core.view().screen, Screen::Dispute);
         assert_eq!(core.view().disputes.len(), 1);
         assert!(core.view().group.unwrap().expenses.is_empty());
 
         let retry = raw_persist_effects(&core, Event::RetrySave);
         assert_eq!(retry[0].change_id, operation.change_id);
-        core.process_event(Event::SaveSucceeded(operation.change_id));
+        core.process_event(save_succeeded(&core, &operation));
         assert_eq!(core.view().screen, Screen::GroupDetail);
         assert!(core.view().disputes.is_empty());
     }
@@ -3200,7 +5292,7 @@ mod tests {
                 .iter()
                 .any(|effect| matches!(effect, Effect::Persist(_)))
         );
-        core.process_event(Event::SaveSucceeded(operation.change_id));
+        core.process_event(save_succeeded(&core, &operation));
         assert_eq!(core.view().disputes.len(), 1);
         assert_eq!(core.view().screen, Screen::Dispute);
         assert_eq!(core.view().error.as_deref(), Some(VERSIONS_CHANGED));
@@ -3524,7 +5616,7 @@ mod tests {
         let core = setup_two_entities();
         let ana = entity_id(&core, "Ana");
         let operation_a = raw_persist_effects(&core, Event::SelectEntity(ana)).remove(0);
-        core.process_event(Event::SaveSucceeded(operation_a.change_id));
+        core.process_event(save_succeeded(&core, &operation_a));
         let operation_b = raw_persist_effects(
             &core,
             Event::AddEntity {
@@ -3532,10 +5624,10 @@ mod tests {
             },
         )
         .remove(0);
-        core.process_event(Event::SaveFailed(operation_b.clone()));
+        core.process_event(save_failed(&core, &operation_b));
 
         // A late failure for the already-acknowledged A must not replace B.
-        core.process_event(Event::SaveFailed(operation_a.clone()));
+        core.process_event(save_failed(&core, &operation_a));
         let first = core.process_event_raw(Event::RetrySave);
         let second = core.process_event_raw(Event::RetrySave);
         let retries: Vec<PersistOperation> = first
@@ -3548,7 +5640,8 @@ mod tests {
             .collect();
         assert_eq!(retries.len(), 1);
         assert_eq!(retries[0].change_id, operation_b.change_id);
-        assert_eq!(retries[0], operation_b);
+        assert_same_frozen_change(&retries[0], &operation_b);
+        assert_ne!(retries[0].attempt_id, operation_b.attempt_id);
     }
 
     #[test]
@@ -3645,10 +5738,10 @@ mod tests {
         core.process_event(Event::SetDraftDescription("Original".into()));
         core.process_event(Event::SetDraftAmount("12".into()));
         let operation = raw_persist_effects(&core, Event::SubmitExpense).remove(0);
-        core.process_event(Event::SaveFailed(operation.clone()));
+        core.process_event(save_failed(&core, &operation));
         core.process_event(Event::SetDraftDescription("Newer draft".into()));
 
-        core.process_event(Event::SaveSucceeded(operation.change_id));
+        core.process_event(save_succeeded(&core, &operation));
         let vm = core.view();
         assert_eq!(vm.error, None);
         assert_eq!(vm.screen, Screen::Editor);
@@ -3670,19 +5763,21 @@ mod tests {
         assert_eq!(core.view().screen, Screen::Settle);
         assert_eq!(core.view().settle.amount_text, "6");
 
-        core.process_event(Event::SaveFailed(operation.clone()));
+        core.process_event(save_failed(&core, &operation));
         let vm = core.view();
         assert_eq!(vm.screen, Screen::Settle);
         assert_eq!(vm.settle.amount_text, "6");
         assert_eq!(vm.settle.from, Some(bo));
         assert_eq!(vm.settle.to, Some(ana));
-        assert_eq!(vm.error.as_deref(), Some(SAVE_ERROR));
+        assert_eq!(vm.recovery_message.as_deref(), Some(SAVE_ERROR));
 
-        core.process_event(Event::SaveSucceeded(operation.change_id));
+        let retry = raw_persist_effects(&core, Event::RetrySave);
+        assert_eq!(retry.len(), 1);
+        core.process_event(save_succeeded(&core, &retry[0]));
         let vm = core.view();
         assert_eq!(vm.screen, Screen::GroupDetail);
         assert_eq!(vm.settle.amount_text, "");
-        assert_eq!(vm.error, None);
+        assert_eq!(vm.recovery_message, None);
     }
 
     #[test]
@@ -3696,10 +5791,10 @@ mod tests {
         core.process_event(Event::SetSettleTo(Some(ana)));
         core.process_event(Event::SetSettleAmount("6".into()));
         let operation = raw_persist_effects(&core, Event::RecordSettlement).remove(0);
-        core.process_event(Event::SaveFailed(operation.clone()));
+        core.process_event(save_failed(&core, &operation));
         core.process_event(Event::SetSettleAmount("5".into()));
 
-        core.process_event(Event::SaveSucceeded(operation.change_id));
+        core.process_event(save_succeeded(&core, &operation));
         let vm = core.view();
         assert_eq!(vm.error, None);
         assert_eq!(vm.screen, Screen::Settle);
@@ -3727,7 +5822,7 @@ mod tests {
         .remove(0);
         core.process_event(Event::InjectTestDispute);
 
-        core.process_event(Event::SaveSucceeded(operation.change_id));
+        core.process_event(save_succeeded(&core, &operation));
         let vm = core.view();
         assert_eq!(vm.screen, Screen::Dispute);
         assert_eq!(vm.disputes.len(), 1);
@@ -3750,7 +5845,7 @@ mod tests {
             raw_persist_effects(&core, Event::ResolveDeleteExpense { expense_id }).remove(0);
         core.process_event(Event::InjectTestDispute);
 
-        core.process_event(Event::SaveSucceeded(operation.change_id));
+        core.process_event(save_succeeded(&core, &operation));
         let vm = core.view();
         assert_eq!(vm.screen, Screen::Dispute);
         assert_eq!(vm.disputes.len(), 1);
@@ -3901,11 +5996,13 @@ mod tests {
         let core = setup_two_entities();
         let unknown = PersistOperation {
             change_id: Uuid::new_v4(),
+            attempt_id: 0,
+            staging: SaveStaging::LegacyOptimistic,
             expected_version: 0,
             model: Model::default(),
             events: vec![],
         };
-        core.process_event(Event::SaveFailed(unknown));
+        core.process_event(save_failed(&core, &unknown));
         assert_eq!(core.view().error, None);
 
         // With no retry installed, ordinary mutations still work.
@@ -3919,7 +6016,7 @@ mod tests {
         assert_eq!(core.view().entities.len(), 3);
 
         // A late failure after that success is equally inert.
-        core.process_event(Event::SaveFailed(succeeded[0].clone()));
+        core.process_event(save_failed(&core, &succeeded[0]));
         assert_eq!(core.view().error, None);
         assert!(raw_persist_effects(&core, Event::RetrySave).is_empty());
     }
@@ -3929,22 +6026,23 @@ mod tests {
         let core = setup_two_entities();
         let ana = entity_id(&core, "Ana");
         let operation = raw_persist_effects(&core, Event::SelectEntity(ana)).remove(0);
-        core.process_event(Event::SaveFailed(operation.clone()));
+        core.process_event(save_failed(&core, &operation));
 
         let first = raw_persist_effects(&core, Event::RetrySave);
         assert_eq!(first.len(), 1);
         // The first matching result resolves this attempt.
-        core.process_event(Event::SaveFailed(operation.clone()));
+        core.process_event(save_failed(&core, &operation));
         core.process_event(Event::DismissError);
+        assert_eq!(core.view().recovery_message.as_deref(), Some(SAVE_ERROR));
         // A duplicate now has no active ID and cannot reinstall Retry state.
-        core.process_event(Event::SaveFailed(operation.clone()));
-        assert_eq!(core.view().error, None);
+        core.process_event(save_failed(&core, &operation));
+        assert_eq!(core.view().recovery_message.as_deref(), Some(SAVE_ERROR));
 
         // Only after that resolution can another single attempt start.
         let second = raw_persist_effects(&core, Event::RetrySave);
         assert_eq!(second.len(), 1);
         assert_eq!(second[0].change_id, operation.change_id);
-        core.process_event(Event::SaveSucceeded(operation.change_id));
+        core.process_event(save_succeeded(&core, &operation));
     }
 
     #[test]
@@ -4044,11 +6142,13 @@ mod tests {
         });
         let delete_operation =
             raw_persist_effects(&core, Event::ResolveDeleteExpense { expense_id }).remove(0);
-        core.process_event(Event::SaveFailed(delete_operation.clone()));
+        core.process_event(save_failed(&core, &delete_operation));
         assert!(core.view().group.unwrap().expenses.is_empty());
 
+        let retry = raw_persist_effects(&core, Event::RetrySave);
+        assert_eq!(retry.len(), 1);
         core.process_event(Event::InjectTestDispute);
-        core.process_event(Event::SaveSucceeded(delete_operation.change_id));
+        core.process_event(save_succeeded(&core, &retry[0]));
         assert_eq!(core.view().disputes.len(), 1);
         assert!(core.view().group.unwrap().expenses.is_empty());
 
@@ -4235,7 +6335,7 @@ mod tests {
         assert_eq!(operation.events[0].event_type, "expense.updated");
         assert_eq!(operation.model.expenses[0].description, "Revised");
         assert_eq!(core.view().disputes.len(), 1);
-        core.process_event(Event::SaveSucceeded(operation.change_id));
+        core.process_event(save_succeeded(&core, &operation));
         assert_eq!(core.view().screen, Screen::GroupDetail);
         assert_eq!(core.view().disputes.len(), 1);
     }
@@ -4374,7 +6474,7 @@ mod tests {
         .remove(0);
         assert_eq!(core.view().screen, Screen::Dispute);
         assert_eq!(core.view().disputes.len(), 2);
-        core.process_event(Event::SaveSucceeded(keep.change_id));
+        core.process_event(save_succeeded(&core, &keep));
 
         let vm = core.view();
         assert_eq!(vm.screen, Screen::Dispute);
@@ -4391,7 +6491,7 @@ mod tests {
         )
         .remove(0);
         assert_eq!(delete.events[0].event_type, "expense.deleted");
-        core.process_event(Event::SaveSucceeded(delete.change_id));
+        core.process_event(save_succeeded(&core, &delete));
         let vm = core.view();
         assert_eq!(vm.screen, Screen::GroupDetail);
         assert!(vm.disputes.is_empty());
