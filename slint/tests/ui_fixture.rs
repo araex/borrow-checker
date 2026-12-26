@@ -86,10 +86,29 @@ fn participant(value: &Value) -> ParticipantItem {
 }
 
 fn ledger(value: &Value) -> LedgerItem {
+    let name = text(value, "name");
+    let current = boolean(value, "current");
+    let accessible_label = at(value, "accessible_label")
+        .as_str()
+        .map(SharedString::from)
+        .unwrap_or_else(|| {
+            SharedString::from(if current {
+                format!("Current group: {name}")
+            } else {
+                format!("Choose group: {name}")
+            })
+        });
+    let detail_label = at(value, "detail_label")
+        .as_str()
+        .map(SharedString::from)
+        .unwrap_or_else(|| SharedString::from(format!("{name}.")));
     LedgerItem {
         id: text(value, "id"),
-        name: text(value, "name"),
-        current: boolean(value, "current"),
+        name,
+        current,
+        accessible_label,
+        detail_label,
+        secondary_detail: text(value, "secondary_detail"),
     }
 }
 
@@ -156,6 +175,13 @@ fn custom_share(value: &Value) -> CustomShareItem {
         initial: text(value, "initial"),
         avatar_color: color(value),
         input: text(value, "input"),
+        valid: if at(value, "valid").is_null() {
+            true
+        } else {
+            boolean(value, "valid")
+        },
+        impact: text(value, "impact"),
+        remove_label: text(value, "remove_label"),
     }
 }
 
@@ -204,6 +230,23 @@ fn fixture(name: &str) -> AppWindow {
     string_property!("ledger-error-id", set_ledger_error_id);
     string_property!("dispute-text", set_dispute_text);
     string_property!("group-title", set_group_title);
+    if value.get("group-chooser-label").is_none() {
+        app.set_group_chooser_label(SharedString::from(format!(
+            "Choose group: {}",
+            text(&value, "group-title")
+        )));
+    } else {
+        string_property!("group-chooser-label", set_group_chooser_label);
+    }
+    if value.get("group-settings-label").is_none() {
+        app.set_group_settings_label(SharedString::from(format!(
+            "Group settings for {}. {}.",
+            text(&value, "group-title"),
+            text(&value, "participant-names")
+        )));
+    } else {
+        string_property!("group-settings-label", set_group_settings_label);
+    }
     string_property!("participant-names", set_participant_names);
     string_property!("selected-entity-name", set_selected_entity_name);
     string_property!("balance-caption", set_balance_caption);
@@ -383,22 +426,22 @@ fn home_fixture_tabs_sync_ledger_and_debug_hook() {
     assert_eq!(app.get_last_event(), "sync");
 
     assert_eq!(
-        ElementHandle::find_by_accessible_label(&app, "Choose ledger: Trip home").count(),
+        ElementHandle::find_by_accessible_label(&app, "Choose group: Home group").count(),
         1,
         "the ledger name appears once, as the tappable title"
     );
     assert!(
-        ElementHandle::find_by_accessible_label(&app, "Choose ledger")
+        ElementHandle::find_by_accessible_label(&app, "Choose group")
             .next()
             .is_none(),
         "the separate selector chip is removed"
     );
-    click(&button(&app, "Choose ledger: Trip home"));
+    click(&button(&app, "Choose group: Home group"));
     assert_eq!(app.get_sheet(), "ledger");
     let selected = Rc::new(RefCell::new(String::new()));
     let selected_clone = selected.clone();
     app.on_ledger_selected(move |id| *selected_clone.borrow_mut() = id.to_string());
-    click(&button(&app, "Ledger Second"));
+    click(&button(&app, "Choose group: Second"));
     assert_eq!(&*selected.borrow(), "10000000-0000-0000-0000-000000000002");
     assert_eq!(app.get_sheet(), "");
 
@@ -438,8 +481,8 @@ fn home_empty_disputed_and_resume_states() {
     }
     {
         let app = fixture("ledger_loading.json");
-        assert_label(&app, "Loading ledger…");
-        assert_label(&app, "Last good ledger");
+        assert_label(&app, "Loading group…");
+        assert_label(&app, "Last good group");
     }
 }
 
@@ -638,7 +681,7 @@ fn onboarding_global_retries_and_identity_callbacks() {
     assert_eq!(button(&app, "Retry save").accessible_enabled(), Some(true));
     assert_eq!(button(&app, "Retry load").accessible_enabled(), Some(true));
     assert_eq!(
-        button(&app, "Retry ledger load").accessible_enabled(),
+        button(&app, "Retry group load").accessible_enabled(),
         Some(true)
     );
 
@@ -652,7 +695,7 @@ fn onboarding_global_retries_and_identity_callbacks() {
     assert_eq!(loads.get(), 1);
     let ledger_loads = counter();
     app.on_retry_ledger_load(bump(&ledger_loads));
-    click(&button(&app, "Retry ledger load"));
+    click(&button(&app, "Retry group load"));
     assert_eq!(ledger_loads.get(), 1);
 
     let selections = counter();
@@ -667,6 +710,7 @@ fn onboarding_global_retries_and_identity_callbacks() {
     app.on_add_entity(move |name| *additions_clone.borrow_mut() = name.to_string());
     click(&button(&app, "Create member"));
     assert_eq!(&*additions.borrow(), "New person");
+    assert_eq!(app.get_new_member_name(), "New person");
 }
 
 #[test]
@@ -838,7 +882,7 @@ fn shell_ledger_failure_retries_with_last_good_view() {
     assert!(!fixture.app.get_loading_ledger());
     assert_eq!(
         fixture.app.get_ledger_error_text(),
-        "Something went wrong. Try again."
+        "Couldn't open First. Try again."
     );
     assert_eq!(
         fixture
@@ -856,7 +900,7 @@ fn shell_ledger_failure_retries_with_last_good_view() {
 
     fixture.wire();
     repair_store(&state_path, &backup);
-    click(&button(&fixture.app, "Retry ledger load"));
+    click(&button(&fixture.app, "Retry group load"));
     assert_eq!(fixture.app.get_ledger_error_text(), "");
     assert!(!fixture.app.get_loading_ledger());
     assert_eq!(
@@ -1245,4 +1289,86 @@ fn shell_mode_switch_preserves_selection_text_and_save_semantics() {
         .app
         .invoke_participant_toggled(ana_text.clone().into(), false);
     assert!(!fixture.app.get_save_enabled());
+}
+
+#[test]
+fn shell_remove_stale_custom_row_callback_and_hint() {
+    i_slint_backend_testing::init_no_event_loop();
+    let app = fixture("editor.json");
+    app.set_equal_split(false);
+    let shares = app.get_custom_shares();
+    let mut stale = shares.row_data(1).unwrap();
+    stale.valid = false;
+    stale.impact = "Bo is no longer in this group. Review the split before saving.".into();
+    stale.remove_label = "Remove Bo from the split.".into();
+    shares.set_row_data(1, stale);
+    app.set_custom_share_hint("Remove stale rows and review the split before saving.".into());
+    assert_label(
+        &app,
+        "Bo is no longer in this group. Review the split before saving.",
+    );
+    assert_label(
+        &app,
+        "Remove stale rows and review the split before saving.",
+    );
+
+    let removed = Rc::new(RefCell::new(String::new()));
+    let removed_clone = removed.clone();
+    app.on_remove_custom_row(move |id| *removed_clone.borrow_mut() = id.to_string());
+    click(&button(&app, "Remove Bo from the split."));
+    assert_eq!(&*removed.borrow(), "20000000-0000-0000-0000-000000000002");
+}
+
+#[test]
+fn shell_onboarding_lock_and_cancel_save_are_wired() {
+    i_slint_backend_testing::init_no_event_loop();
+    let app = fixture("onboarding.json");
+    app.set_identity_inputs_locked(true);
+    assert_eq!(
+        button(&app, "Create member").accessible_enabled(),
+        Some(false)
+    );
+    assert_eq!(button(&app, "Ana").accessible_enabled(), Some(false));
+    app.set_cancel_save_visible(true);
+    let cancels = counter();
+    app.on_cancel_save(bump(&cancels));
+    click(&button(&app, "Cancel"));
+    assert_eq!(cancels.get(), 1);
+}
+
+#[test]
+fn shell_review_back_button_and_platform_back_share_origin() {
+    i_slint_backend_testing::init_no_event_loop();
+    let fixture = ShellFixture::new("review-back-origin");
+    fixture.open_editor();
+    fixture.dispatch(Event::SubmitExpense);
+    let expense_id = fixture.core.borrow().view().group.unwrap().expenses[0].id;
+    fixture.dispatch(Event::InjectTestDispute);
+    fixture.dispatch(Event::Navigate(Screen::GroupSettings));
+    fixture.dispatch(Event::OpenDisputeReview(expense_id));
+    fixture.wire();
+
+    click(&button(&fixture.app, "Back"));
+    assert_eq!(fixture.core.borrow().view().screen, Screen::GroupSettings);
+    fixture.dispatch(Event::OpenDisputeReview(expense_id));
+    assert!(fixture.app.invoke_back_pressed());
+    assert_eq!(fixture.core.borrow().view().screen, Screen::GroupSettings);
+}
+
+#[test]
+fn shell_duplicate_secondary_details_are_visible() {
+    i_slint_backend_testing::init_no_event_loop();
+    let app = fixture("home.json");
+    app.set_sheet("ledger".into());
+    let ledgers = app.get_ledgers();
+    let mut first = ledgers.row_data(0).unwrap();
+    first.name = "Same".into();
+    first.secondary_detail = "Ana · Bo · Creation 1".into();
+    ledgers.set_row_data(0, first);
+    let mut second = ledgers.row_data(1).unwrap();
+    second.name = "Same".into();
+    second.secondary_detail = "Ana · Bo · Creation 2".into();
+    ledgers.set_row_data(1, second);
+    assert_label(&app, "Ana · Bo · Creation 1");
+    assert_label(&app, "Ana · Bo · Creation 2");
 }

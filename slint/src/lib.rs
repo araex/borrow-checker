@@ -122,6 +122,9 @@ fn ledger_item(ledger: &borrowchecker_core::LedgerSummaryVm) -> LedgerItem {
         id: ss(ledger.id.to_string()),
         name: ss(ledger.display_name.clone()),
         current: ledger.is_current,
+        accessible_label: ss(ledger.accessible_label.clone()),
+        detail_label: ss(ledger.detail_label.clone()),
+        secondary_detail: ss(ledger.secondary_detail.clone()),
     }
 }
 
@@ -217,6 +220,9 @@ fn custom_share_item(share: &borrowchecker_core::CustomShareVm) -> CustomShareIt
         initial: initial(&share.name),
         avatar_color: avatar_color(share.color_index),
         input: ss(share.input.clone()),
+        valid: share.valid,
+        impact: ss(share.impact.clone().unwrap_or_default()),
+        remove_label: ss(share.remove_label.clone()),
     }
 }
 
@@ -290,7 +296,17 @@ fn set_editor_view(ui: &AppWindow, vm: &ViewModel) {
     ui.set_empty_split(editor.split_mode == SplitMode::Equal && !editor.can_save);
     ui.set_save_enabled(editor.can_save);
     ui.set_save_hint(ss(editor.save_hint.clone()));
-    ui.set_editor_error(ss(editor.error.clone().unwrap_or_default()));
+    ui.set_custom_share_hint(ss(editor.custom_hint.clone()));
+    ui.set_editor_error(ss(editor
+        .error
+        .clone()
+        .or_else(|| {
+            editor
+                .draft_impacts
+                .first()
+                .map(|impact| impact.message.clone())
+        })
+        .unwrap_or_default()));
     ui.set_split_summary(ss(editor.each_text.clone()));
     ui.set_running_total(ss(editor.assigned_text.clone()));
     ui.set_remainder_text(ss(editor.remainder_text.clone()));
@@ -347,24 +363,31 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
         }
     }
     ui.set_load_error_text(ss(vm.load_error.clone().unwrap_or_default()));
-    ui.set_ledger_error_text(ss(if vm.ledger_load_error.is_some() {
-        "Something went wrong. Try again."
-    } else {
-        ""
-    }));
+    ui.set_ledger_error_text(ss(vm
+        .ledger_load_error
+        .as_ref()
+        .map(|error| error.message.clone())
+        .unwrap_or_default()));
     ui.set_ledger_error_id(ss(vm
         .ledger_load_error
         .as_ref()
         .map(|error| error.ledger_id.to_string())
         .unwrap_or_default()));
     ui.set_loading_ledger(vm.loading_ledger);
+    ui.set_loading_group_label(ss(vm.loading_group_label.clone()));
+    ui.set_retry_group_load_label(ss(vm.retry_group_load_label.clone()));
+    ui.set_groups_sheet_title(ss(vm.groups_sheet_title.clone()));
+    ui.set_group_chooser_label(ss(vm.group_chooser_label.clone()));
+    ui.set_group_settings_label(ss(vm.group_settings_label.clone()));
+    ui.set_identity_inputs_locked(vm.identity_inputs_locked);
+    ui.set_cancel_save_visible(vm.can_cancel_save);
     ui.set_debug(cfg!(debug_assertions));
 
     let group = vm.group.as_ref();
     ui.set_has_group(group.is_some());
     ui.set_group_title(ss(group
         .map(|group| group.display_name.clone())
-        .unwrap_or_else(|| "Trip".to_string())));
+        .unwrap_or_else(|| "Choose group".to_string())));
     ui.set_disputed(group.is_some_and(|group| group.disputed));
     ui.set_can_resume_draft(vm.draft_open.is_some());
     ui.set_balance_caption(ss(""));
@@ -443,6 +466,7 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
         // This also covers non-text mode actions: the stored previous mode is
         // compared, not the already-updated local control, so materialized
         // shares and rebuilt selection cannot be hidden by raw preservation.
+        ui.set_new_member_name(ss(vm.identity_name.clone()));
         set_raw_editor(ui, vm);
     }
     // Preview/selection/error fields always refresh. Ordinary raw text and
@@ -685,12 +709,15 @@ fn dispatch(
                     }
                 }
             }
-            Effect::ReadHistory(_) => match persist::read_history(storage) {
+            Effect::ReadHistory(request) => match persist::read_history(storage) {
                 Ok(entries) => dispatch(
                     ui,
                     core,
                     storage,
-                    Event::HistoryLoaded(entries),
+                    Event::HistoryLoaded {
+                        generation: request.operation.generation,
+                        entries,
+                    },
                     last_form_context,
                 ),
                 Err(error) => {
@@ -721,6 +748,30 @@ fn back_action(
 ) -> bool {
     if !ui.get_sheet().is_empty() {
         ui.set_sheet(ss(""));
+        return true;
+    }
+    let (core_screen, dispute_return_screen) = {
+        let view = core.borrow().view();
+        (view.screen, view.dispute_return_screen)
+    };
+    if core_screen == Screen::Dispute && dispute_return_screen == Some(Screen::GroupSettings) {
+        dispatch(
+            ui,
+            core,
+            storage,
+            Event::Navigate(Screen::GroupSettings),
+            last_form_context,
+        );
+        return true;
+    }
+    if matches!(core_screen, Screen::GroupNew | Screen::GroupSettings) {
+        dispatch(
+            ui,
+            core,
+            storage,
+            Event::Navigate(Screen::GroupDetail),
+            last_form_context,
+        );
         return true;
     }
     match screen_for_page(ui.get_page().as_str()) {
@@ -805,6 +856,25 @@ fn wire_callbacks(
                     &core,
                     &storage,
                     Event::RetrySave,
+                    last_form_context.as_ref(),
+                );
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_cancel_save(move || {
+            if let Some(ui) = ui_handle.upgrade()
+                && core.borrow().view().can_cancel_save
+            {
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::CancelSave,
                     last_form_context.as_ref(),
                 );
             }
@@ -904,13 +974,7 @@ fn wire_callbacks(
         let last_form_context = last_form_context.clone();
         ui.on_cancel_clicked(move || {
             if let Some(ui) = ui_handle.upgrade() {
-                dispatch(
-                    &ui,
-                    &core,
-                    &storage,
-                    Event::Navigate(Screen::GroupDetail),
-                    last_form_context.as_ref(),
-                );
+                back_action(&ui, &core, &storage, last_form_context.as_ref());
             }
         });
     }
@@ -1117,6 +1181,26 @@ fn wire_callbacks(
         let core = core.clone();
         let storage = storage.clone();
         let last_form_context = last_form_context.clone();
+        ui.on_remove_custom_row(move |id| {
+            if let Some(ui) = ui_handle.upgrade()
+                && let Some(entity_id) = parse_id(&id)
+            {
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::RemoveDraftCustomRow { entity_id },
+                    last_form_context.as_ref(),
+                );
+            }
+        });
+    }
+
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
         ui.on_description_changed(move |text| {
             if let Some(ui) = ui_handle.upgrade() {
                 ui.set_form_description(text.clone());
@@ -1312,6 +1396,8 @@ mod tests {
     fn poc_pages_map_to_core_screens_without_invented_destinations() {
         assert_eq!(page_for_screen(Screen::Onboarding), "onboarding");
         assert_eq!(page_for_screen(Screen::GroupDetail), "home");
+        assert_eq!(page_for_screen(Screen::GroupNew), "home");
+        assert_eq!(page_for_screen(Screen::GroupSettings), "home");
         assert_eq!(page_for_screen(Screen::Editor), "editor");
         assert_eq!(page_for_screen(Screen::Dispute), "review");
         assert_eq!(page_for_screen(Screen::Groups), "home");

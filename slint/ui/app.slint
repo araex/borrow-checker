@@ -226,6 +226,7 @@ component Avatar inherits Rectangle {
 component AppBar inherits Rectangle {
     in property <string> page;
     in property <string> title;
+    in property <string> group-chooser-label: "Choose group";
     in property <int> pending;
     in property <bool> editing;
     in property <bool> save-enabled;
@@ -251,7 +252,7 @@ component AppBar inherits Rectangle {
         }
         if root.page == "home": Target {
             horizontal-stretch: 1;
-            accessible-label: "Choose ledger: " + root.title;
+            accessible-label: root.group-chooser-label;
             clicked => { root.ledger-clicked(); }
             HorizontalLayout {
                 spacing: Metrics.s1;
@@ -524,6 +525,7 @@ component TextField inherits Rectangle {
     in property <InputType> input-type: InputType.text;
     in property <bool> big: false;
     in property <bool> autofocus: false;
+    in property <bool> enabled: true;
     in-out property <string> value;
     callback edited(text: string);
     height: root.big ? 80px : 64px;
@@ -562,6 +564,7 @@ component TextField inherits Rectangle {
                 horizontal-stretch: 0;
             }
             editor := TextInput {
+                enabled: root.enabled;
                 text <=> root.value;
                 accessible-label: root.label;
                 input-type: root.input-type;
@@ -702,7 +705,7 @@ component LoadingSpinner inherits Rectangle {
     width: Metrics.s6;
     height: Metrics.s6;
     accessible-role: progress-indicator;
-    accessible-label: "Loading ledger";
+    accessible-label: "Loading group";
     Rectangle {
         width: 100%; height: 100%;
         transform-rotation: root.reduced-motion ? 0deg : mod(animation-tick(), 1s) / 1s * 360deg;
@@ -721,6 +724,7 @@ component BottomSheet inherits Rectangle {
     in property <bool> equal;
     in property <[ParticipantItem]> payer-options: [];
     in property <[LedgerItem]> ledgers: [];
+    in property <string> groups-title: "Groups";
     in property <length> safe-left;
     in property <length> safe-top;
     in property <length> safe-right;
@@ -733,7 +737,7 @@ component BottomSheet inherits Rectangle {
     callback ledger-selected(id: string);
     background: Colors.scrim;
     accessible-role: groupbox;
-    accessible-label: root.kind == "payer" ? "Choose payer" : root.kind == "mode" ? "Choose split mode" : "Choose ledger";
+    accessible-label: root.kind == "payer" ? "Choose payer" : root.kind == "mode" ? "Choose split mode" : root.groups-title;
     TouchArea { clicked => { root.dismiss(); } }
     sheet-focus := FocusScope {
         width: 100%; height: 100%;
@@ -753,7 +757,7 @@ component BottomSheet inherits Rectangle {
                 padding: Metrics.s4;
                 spacing: Metrics.s3;
                 Heading {
-                    text: root.kind == "payer" ? "Choose payer" : root.kind == "mode" ? "Choose split mode" : "Choose ledger";
+                    text: root.kind == "payer" ? "Choose payer" : root.kind == "mode" ? "Choose split mode" : root.groups-title;
                     accessible-label: self.text;
                 }
                 Flickable {
@@ -809,13 +813,20 @@ component BottomSheet inherits Rectangle {
                                 border-color: Colors.outline;
                                 border-width: 1px;
                                 border-radius: Metrics.radius-card;
-                                accessible-label: "Ledger " + ledger.name;
+                                accessible-label: ledger.accessible_label;
                                 clicked => { root.ledger-selected(ledger.id); }
-                                HorizontalLayout {
+                                VerticalLayout {
                                     padding: Metrics.s4;
-                                    spacing: Metrics.s3;
-                                    Body { text: ledger.name; horizontal-stretch: 1; overflow: elide; accessible-label: ledger.name; }
-                                    Icon { kind: "check"; color: Colors.positive; visible: ledger.current; width: 14px; height: 14px; horizontal-stretch: 0; vertical-stretch: 0; }
+                                    spacing: Metrics.s1;
+                                    HorizontalLayout {
+                                        spacing: Metrics.s3;
+                                        Body { text: ledger.name; horizontal-stretch: 1; overflow: elide; accessible-label: ledger.detail_label; }
+                                        Icon { kind: "check"; color: Colors.positive; visible: ledger.current; width: 14px; height: 14px; horizontal-stretch: 0; vertical-stretch: 0; }
+                                    }
+                                    if ledger.secondary_detail != "": Small {
+                                        text: ledger.secondary_detail;
+                                        accessible-label: ledger.secondary_detail;
+                                    }
                                 }
                             }
                         }
@@ -877,7 +888,7 @@ component ChoiceRow inherits Target {
 }
 
 export component AppWindow inherits Window {
-    title: "Trip expenses";
+    title: "BorrowChecker";
     preferred-width: 420px;
     preferred-height: 790px;
     default-font-size: 14px;
@@ -894,7 +905,12 @@ export component AppWindow inherits Window {
     in-out property <string> ledger-error-id: "";
     in-out property <bool> loading-ledger: false;
     in-out property <string> dispute-text: "";
-    in-out property <string> group-title: "Trip";
+    in-out property <string> group-title: "Choose group";
+    in-out property <string> group-chooser-label: "Choose group";
+    in-out property <string> group-settings-label: "Group settings";
+    in-out property <string> groups-sheet-title: "Groups";
+    in-out property <string> loading-group-label: "Loading group…";
+    in-out property <string> retry-group-load-label: "Retry group load";
     in-out property <string> participant-names: "";
     in-out property <bool> has-group: false;
     in-out property <bool> disputed: false;
@@ -923,6 +939,9 @@ export component AppWindow inherits Window {
     in-out property <bool> equal-split: true;
     in-out property <[ParticipantItem]> equal-participants: [];
     in-out property <[CustomShareItem]> custom-shares: [];
+    in-out property <string> custom-share-hint: "Leave blank to exclude. Enter an amount (20 = EUR 20.00) or a ratio (1/2 = half the remainder).";
+    in-out property <bool> identity-inputs-locked: false;
+    in-out property <bool> cancel-save-visible: false;
     in-out property <bool> empty-split: false;
     in-out property <bool> save-enabled: false;
     in-out property <string> save-hint: "Select at least one participant.";
@@ -953,6 +972,7 @@ export component AppWindow inherits Window {
     callback delete-clicked(version: string);
     callback dismiss-error();
     callback retry-save();
+    callback cancel-save();
     callback retry-load();
     callback retry-ledger-load();
     callback open-payer();
@@ -966,6 +986,7 @@ export component AppWindow inherits Window {
     callback description-changed(text: string);
     callback amount-changed(text: string);
     callback custom-share-changed(id: string, text: string);
+    callback remove-custom-row(id: string);
     callback choice-selected(expense-id: string, version: string);
     callback keep-clicked(expense-id: string, version: string);
     callback dispute-delete-clicked(expense-id: string);
@@ -1036,11 +1057,11 @@ export component AppWindow inherits Window {
                         spacing: Metrics.s3;
                         LoadingSpinner { reduced-motion: root.reduced-motion; }
                         Text {
-                            text: "Loading ledger…";
+                            text: root.loading-group-label;
                             color: Colors.muted;
                             font-size: 14px;
                             vertical-alignment: center;
-                            accessible-label: "Loading ledger…";
+                            accessible-label: root.loading-group-label;
                         }
                     }
                 }
@@ -1051,6 +1072,11 @@ export component AppWindow inherits Window {
                     retry-accessible-label: "Retry save";
                     dismiss => { root.record-event("dismiss_error"); root.dismiss-error(); }
                     retry => { root.record-event("retry_save"); root.retry-save(); }
+                }
+                if root.cancel-save-visible: Btn {
+                    text: "Cancel";
+                    accessible-label: "Cancel";
+                    clicked => { root.record-event("cancel_save"); root.cancel-save(); }
                 }
                 if root.load-error-text != "": ErrorBanner {
                     text: root.load-error-text;
@@ -1063,7 +1089,7 @@ export component AppWindow inherits Window {
                     text: root.ledger-error-text;
                     retry-visible: true;
                     dismissible: false;
-                    retry-accessible-label: "Retry ledger load";
+                    retry-accessible-label: root.retry-group-load-label;
                     retry => { root.record-event("retry_ledger_load"); root.retry-ledger-load(); }
                 }
 
@@ -1097,7 +1123,7 @@ export component AppWindow inherits Window {
                             border-width: 1px;
                             border-radius: Metrics.radius-card;
                             accessible-label: entity.name + (entity.removed ? " (removed)" : "");
-                            enabled: !entity.removed;
+                            enabled: !entity.removed && !root.identity-inputs-locked;
                             clicked => { root.record-event("select_entity"); root.select-entity(entity.id); }
                             HorizontalLayout {
                                 padding: Metrics.s3;
@@ -1125,16 +1151,16 @@ export component AppWindow inherits Window {
                         Heading { text: "New member"; }
                         new-name := TextField {
                             label: "Display name";
+                            enabled: !root.identity-inputs-locked;
                             value <=> root.new-member-name;
                         }
                         Btn {
                             text: "Create member";
                             filled: true;
-                            enabled: root.new-member-name != "";
+                            enabled: root.new-member-name != "" && !root.identity-inputs-locked;
                             clicked => {
                                 root.record-event("add_entity");
                                 root.add-entity(root.new-member-name);
-                                root.new-member-name = "";
                             }
                         }
                     }
@@ -1158,6 +1184,7 @@ export component AppWindow inherits Window {
                         home-app-bar := AppBar {
                             page: "home";
                             title: root.group-title;
+                            group-chooser-label: root.group-chooser-label;
                             pending: root.pending;
                             debug: root.debug;
                             sync-clicked => { root.record-event("sync"); root.sync-clicked(); }
@@ -1170,6 +1197,8 @@ export component AppWindow inherits Window {
                             HorizontalLayout {
                                 spacing: Metrics.s2;
                                 height: Metrics.touch;
+                                accessible-role: groupbox;
+                                accessible-label: root.group-settings-label;
                                 for participant in root.participants: Avatar {
                                     name: participant.name;
                                     initial: participant.initial;
@@ -1335,13 +1364,26 @@ export component AppWindow inherits Window {
                             spacing: Metrics.s3;
                             accessible-role: groupbox;
                             accessible-label: "Custom split";
-                            for share in root.custom-shares: TextField {
-                                label: share.name + " share";
-                                value <=> share.input;
-                                edited(text) => { root.record-event("set_custom_share"); root.custom-share-changed(share.entity_id, text); }
+                            for share in root.custom-shares: VerticalLayout {
+                                spacing: Metrics.s1;
+                                TextField {
+                                    label: share.name + " share";
+                                    value <=> share.input;
+                                    edited(text) => { root.record-event("set_custom_share"); root.custom-share-changed(share.entity_id, text); }
+                                }
+                                if !share.valid: Small {
+                                    text: share.impact;
+                                    color: Colors.error;
+                                    accessible-label: share.impact;
+                                }
+                                if !share.valid: Btn {
+                                    text: "Remove stale row";
+                                    accessible-label: share.remove_label;
+                                    clicked => { root.record-event("remove_custom_row"); root.remove-custom-row(share.entity_id); }
+                                }
                             }
                             Small {
-                                text: "Leave blank to exclude. Enter an amount (20 = " + root.form-currency + " 20.00) or a ratio (1/2 = half the remainder).";
+                                text: root.custom-share-hint;
                                 accessible-label: self.text;
                             }
                             StatusLine { text: root.remainder-text; status-ok: root.remainder-ok; }
@@ -1437,6 +1479,7 @@ export component AppWindow inherits Window {
             equal: root.equal-split;
             payer-options: root.payer-options;
             ledgers: root.ledgers;
+            groups-title: root.groups-sheet-title;
             safe-left: root.safe-area-insets.left;
             safe-top: root.safe-area-insets.top;
             safe-right: root.safe-area-insets.right;

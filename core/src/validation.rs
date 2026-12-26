@@ -9,13 +9,28 @@ use std::str::FromStr;
 use bigdecimal::BigDecimal;
 use chrono::{DateTime, Utc};
 use num_bigint::BigInt;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::Model;
 use crate::accounting::MAX_DECIMAL_SCALE;
 use crate::domain::{
     CustomShareDraft, Entity, Expense, ExpenseDraft, Ledger, Ratio, Split, SplitKind, SplitMode,
+    StagedPerson,
 };
+
+/// Why a member cannot be removed from the currently loaded group. The
+/// predicate and the command share this type; frontends never infer eligibility.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RemoveBlockReason {
+    GroupNotLoaded,
+    NotActiveMember,
+    SelfMember,
+    LastActiveMember,
+    OpenDispute,
+    ExpenseReference,
+    SettlementReference,
+}
 
 /// Currencies selectable in this milestone (no FX yet).
 pub const SUPPORTED_CURRENCIES: &[&str] = &["EUR"];
@@ -53,6 +68,75 @@ pub fn validate_entity_name(
         .any(|e| Some(e.id) != ignore && e.display_name == name)
     {
         return Err(format!("The name '{name}' is already taken"));
+    }
+    Ok(name.to_string())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PersonNameError {
+    Empty,
+    Existing(String),
+    Included(String),
+    Staged(String),
+    Reserved(String),
+}
+
+impl PersonNameError {
+    pub fn copy(&self) -> String {
+        match self {
+            PersonNameError::Empty => "Enter a name.".to_string(),
+            PersonNameError::Existing(name) => {
+                format!("{name} already exists. Choose them from the list.")
+            }
+            PersonNameError::Included(name) => {
+                format!("{name} is already in this group.")
+            }
+            PersonNameError::Staged(name) => format!("{name} is already selected."),
+            PersonNameError::Reserved(name) => {
+                format!("{name} belonged to a removed person. Choose another name.")
+            }
+        }
+    }
+}
+
+/// Validate a new person against active people, tombstones and other staged
+/// chips. Matching is trimmed and exact/case-sensitive; case-distinct names
+/// remain valid. `ignore` is the staged chip being edited, never an entity ID.
+pub fn validate_staged_person_name(
+    model: &Model,
+    ledger_id: Option<Uuid>,
+    staged: &[StagedPerson],
+    name: &str,
+    ignore: Option<Uuid>,
+) -> Result<String, PersonNameError> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(PersonNameError::Empty);
+    }
+    if let Some(entity) = model
+        .entities
+        .iter()
+        .find(|entity| entity.display_name == name)
+    {
+        if entity.removed {
+            return Err(PersonNameError::Reserved(name.to_string()));
+        }
+        if ledger_id.is_some_and(|ledger_id| {
+            model
+                .ledgers
+                .iter()
+                .find(|ledger| ledger.id == ledger_id)
+                .is_some_and(|ledger| ledger.participants.contains(&entity.id))
+        }) {
+            return Err(PersonNameError::Included(name.to_string()));
+        }
+        return Err(PersonNameError::Existing(name.to_string()));
+    }
+    if staged
+        .iter()
+        .any(|person| Some(person.temp_id) != ignore && person.name == name)
+    {
+        return Err(PersonNameError::Staged(name.to_string()));
     }
     Ok(name.to_string())
 }
@@ -217,6 +301,155 @@ fn build_splits(
     }
 }
 
+/// Evaluate local member removal in the required order. Only the currently
+/// loaded group's records are inspected; references in other groups cannot
+/// block this operation and unloaded groups are never guessed about.
+pub fn remove_block_reason(
+    model: &Model,
+    ledger_id: Uuid,
+    entity_id: Uuid,
+) -> Option<RemoveBlockReason> {
+    let ledger = model.ledgers.iter().find(|ledger| ledger.id == ledger_id);
+    if model.session.current_ledger != Some(ledger_id)
+        || model.session.records_loaded_for != Some(ledger_id)
+        || ledger.is_none()
+    {
+        return Some(RemoveBlockReason::GroupNotLoaded);
+    }
+    let ledger = ledger.expect("checked above");
+    let entity = model.entities.iter().find(|entity| entity.id == entity_id);
+    if !ledger.participants.contains(&entity_id) || entity.is_some_and(|entity| entity.removed) {
+        return Some(RemoveBlockReason::NotActiveMember);
+    }
+    if entity.is_none() {
+        return Some(RemoveBlockReason::NotActiveMember);
+    }
+    if model.session.selected_entity == Some(entity_id) {
+        return Some(RemoveBlockReason::SelfMember);
+    }
+    let active: BTreeSet<Uuid> = ledger
+        .participants
+        .iter()
+        .copied()
+        .filter(|id| {
+            model
+                .entities
+                .iter()
+                .any(|entity| entity.id == *id && !entity.removed)
+        })
+        .collect();
+    if active.len() <= 1 {
+        return Some(RemoveBlockReason::LastActiveMember);
+    }
+    if model
+        .session
+        .disputes
+        .iter()
+        .any(|dispute| dispute.ledger_id == ledger_id)
+    {
+        return Some(RemoveBlockReason::OpenDispute);
+    }
+    if model.expenses.iter().any(|expense| {
+        expense.ledger_id == ledger_id
+            && (expense.paid_by == entity_id
+                || expense
+                    .splits
+                    .iter()
+                    .any(|split| split.entity_id == entity_id))
+    }) {
+        return Some(RemoveBlockReason::ExpenseReference);
+    }
+    if model.settlements.iter().any(|settlement| {
+        settlement.ledger_id == ledger_id
+            && (settlement.from == entity_id || settlement.to == entity_id)
+    }) {
+        return Some(RemoveBlockReason::SettlementReference);
+    }
+    None
+}
+
+pub fn remove_block_reason_copy(reason: RemoveBlockReason, name: &str) -> String {
+    match reason {
+        RemoveBlockReason::GroupNotLoaded => {
+            "This group is no longer available. Choose another group.".to_string()
+        }
+        RemoveBlockReason::NotActiveMember => {
+            format!("{name} is no longer an active member of this group.")
+        }
+        RemoveBlockReason::SelfMember => "You can't remove yourself from this group.".to_string(),
+        RemoveBlockReason::LastActiveMember => {
+            "A group needs at least one active member.".to_string()
+        }
+        RemoveBlockReason::OpenDispute => {
+            "Resolve the open conflict before removing members.".to_string()
+        }
+        RemoveBlockReason::ExpenseReference => {
+            format!("{name} is included in an expense in this group.")
+        }
+        RemoveBlockReason::SettlementReference => {
+            format!("{name} is included in a settlement in this group.")
+        }
+    }
+}
+
+/// Return the first field-level membership error in an open draft. Equal and
+/// meaningful custom inputs are checked even when their mode is inactive, so
+/// switching modes cannot hide a removed person or bypass explicit repair.
+/// Blank inactive custom placeholders are preserved without blocking Save.
+pub fn draft_membership_error(
+    model: &Model,
+    ledger_id: Uuid,
+    draft: &ExpenseDraft,
+) -> Option<String> {
+    let ledger = model.ledgers.iter().find(|ledger| ledger.id == ledger_id)?;
+    let active: BTreeSet<Uuid> = ledger
+        .participants
+        .iter()
+        .copied()
+        .filter(|id| {
+            model
+                .entities
+                .iter()
+                .any(|entity| entity.id == *id && !entity.removed)
+        })
+        .collect();
+    let name = |id: Uuid| {
+        model
+            .entities
+            .iter()
+            .find(|entity| entity.id == id)
+            .map(|entity| entity.display_name.as_str())
+            .unwrap_or("Unknown member")
+    };
+    if let Some(payer) = draft.paid_by.filter(|id| !active.contains(id)) {
+        return Some(format!(
+            "{} is no longer in this group. Choose another payer.",
+            name(payer)
+        ));
+    }
+    if let Some(id) = draft
+        .split_among
+        .iter()
+        .copied()
+        .find(|id| !active.contains(id))
+    {
+        return Some(format!(
+            "{} is no longer in this group. Review the split before saving.",
+            name(id)
+        ));
+    }
+    if let Some(share) = draft.custom.iter().find(|share| {
+        !active.contains(&share.entity_id)
+            && (draft.split_mode == SplitMode::Custom || !share.input.trim().is_empty())
+    }) {
+        return Some(format!(
+            "{} is no longer in this group. Review the split before saving.",
+            name(share.entity_id)
+        ));
+    }
+    None
+}
+
 /// Build and validate an expense from the editor draft.
 pub fn build_expense(
     model: &Model,
@@ -229,19 +462,20 @@ pub fn build_expense(
         .ledgers
         .iter()
         .find(|l| l.id == ledger_id)
-        .ok_or_else(|| "Unknown ledger".to_string())?;
+        .ok_or_else(|| "This group is no longer available. Choose another group.".to_string())?;
 
     let paid_by = draft.paid_by.ok_or_else(|| "Choose who paid".to_string())?;
-    if !ledger.participants.contains(&paid_by) {
-        return Err("The payer must be a participant of the ledger".to_string());
+    let payer = model.entities.iter().find(|entity| entity.id == paid_by);
+    if !ledger.participants.contains(&paid_by) || payer.is_some_and(|entity| entity.removed) {
+        let name = payer
+            .map(|entity| entity.display_name.as_str())
+            .unwrap_or("Unknown member");
+        return Err(format!(
+            "{name} is no longer in this group. Choose another payer."
+        ));
     }
-    if model
-        .entities
-        .iter()
-        .find(|e| e.id == paid_by)
-        .is_some_and(|e| e.removed)
-    {
-        return Err("The payer was removed from the group".to_string());
+    if payer.is_none() {
+        return Err("Unknown member is no longer in this group. Choose another payer.".to_string());
     }
 
     // Only the active mode's membership is validated. The inactive mode's
@@ -258,16 +492,20 @@ pub fn build_expense(
         return Err("Duplicate participant in the split.".to_string());
     }
     for p in split_participants {
-        if !ledger.participants.contains(&p) {
-            return Err("Split participants must belong to the ledger".to_string());
+        let entity = model.entities.iter().find(|entity| entity.id == p);
+        if !ledger.participants.contains(&p) || entity.is_some_and(|entity| entity.removed) {
+            let name = entity
+                .map(|entity| entity.display_name.as_str())
+                .unwrap_or("Unknown member");
+            return Err(format!(
+                "{name} is no longer in this group. Review the split before saving."
+            ));
         }
-        if model
-            .entities
-            .iter()
-            .find(|e| e.id == p)
-            .is_some_and(|e| e.removed)
-        {
-            return Err("Removed members cannot be in new splits".to_string());
+        if entity.is_none() {
+            return Err(
+                "Unknown member is no longer in this group. Review the split before saving."
+                    .to_string(),
+            );
         }
     }
 
@@ -328,7 +566,7 @@ pub fn validate_settlement(
     }
     for p in [from, to] {
         if !ledger.participants.contains(&p) {
-            return Err("Payer and receiver must be participants of the ledger".to_string());
+            return Err("Payer and receiver must be participants of the group".to_string());
         }
         if model
             .entities
@@ -363,7 +601,7 @@ pub fn validate_expense(model: &Model, expense: &Expense) -> Result<(), String> 
         .ledgers
         .iter()
         .find(|ledger| ledger.id == expense.ledger_id)
-        .ok_or_else(|| "Unknown ledger".to_string())?;
+        .ok_or_else(|| "This group is no longer available. Choose another group.".to_string())?;
     let mut split_ids = BTreeSet::new();
     if expense
         .splits

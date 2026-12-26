@@ -64,6 +64,9 @@ export struct CustomShareItem {
     initial: string,
     avatar_color: color,
     input: string,
+    valid: bool,
+    impact: string,
+    remove_label: string,
 }
 
 export struct SplitSegment {
@@ -77,6 +80,9 @@ export struct LedgerItem {
     id: string,
     name: string,
     current: bool,
+    accessible_label: string,
+    detail_label: string,
+    secondary_detail: string,
 }
 
 export struct EntityItem {

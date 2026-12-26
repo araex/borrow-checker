@@ -280,6 +280,8 @@ pub enum Screen {
     Groups,
     #[serde(alias = "LedgerDetail")]
     GroupDetail,
+    GroupNew,
+    GroupSettings,
     #[serde(alias = "ExpenseForm")]
     Editor,
     Dispute,
@@ -305,6 +307,8 @@ impl Screen {
             Screen::Onboarding => None,
             Screen::Groups
             | Screen::GroupDetail
+            | Screen::GroupNew
+            | Screen::GroupSettings
             | Screen::Editor
             | Screen::Dispute
             | Screen::Settle => Some(NavTab::Groups),
@@ -380,11 +384,37 @@ pub struct DisputeChoice {
     pub expense: Option<Expense>,
 }
 
-/// The new-ledger form draft.
+/// A person staged in the new-group form. The temporary ID is only a local
+/// chip key; creation allocates a fresh permanent ID exactly once.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StagedPerson {
+    pub temp_id: Uuid,
+    pub name: String,
+    pub selected: bool,
+}
+
+/// The transient new-group form draft. `Session` skips this entire value when
+/// serializing, so neither temporary IDs nor unfinished selections can leak
+/// into an unrelated save or a restart.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct NewLedgerDraft {
     pub name: String,
     pub participants: Vec<Uuid>,
+    pub staged_people: Vec<StagedPerson>,
+    pub person_error: Option<String>,
+    pub show_errors: bool,
+}
+
+impl NewLedgerDraft {
+    pub fn is_meaningful(&self, selected_entity: Option<Uuid>) -> bool {
+        !self.name.trim().is_empty()
+            || self
+                .participants
+                .iter()
+                .any(|id| Some(*id) != selected_entity)
+            || !self.staged_people.is_empty()
+    }
 }
 
 /// The settle-up dialog state.

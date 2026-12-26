@@ -563,9 +563,17 @@ mod tests {
                         );
                     }
                 }
-                Effect::ReadHistory(_) => {
+                Effect::ReadHistory(op) => {
                     let entries = read_history(storage).unwrap();
-                    drive_with_options(core, storage, Event::HistoryLoaded(entries), options);
+                    drive_with_options(
+                        core,
+                        storage,
+                        Event::HistoryLoaded {
+                            generation: op.operation.generation,
+                            entries,
+                        },
+                        options,
+                    );
                 }
                 Effect::Render(_) | Effect::Notify(_) => {}
             }
@@ -1193,7 +1201,7 @@ mod tests {
             },
             &mut options,
         );
-        create_ledger(&mut core, &storage, "Trip");
+        create_ledger(&mut core, &storage, "Group");
         drive(&mut core, &storage, Event::OpenExpenseForm(None));
         let draft = edited_draft(&core, "Lunch", "12");
         drive(&mut core, &storage, Event::UpdateDraft(draft));
@@ -1323,6 +1331,444 @@ mod tests {
             load_error_message(&error),
             "This data was saved by a different app version and can't be opened here."
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn management_core_with_group(storage: &JsonFile) -> (Core<BorrowChecker>, Uuid, Uuid) {
+        let mut core = Core::<BorrowChecker>::new();
+        drive(
+            &mut core,
+            storage,
+            Event::AddEntity {
+                display_name: "Ana".into(),
+            },
+        );
+        let ana = core.view().selected_entity.unwrap();
+        let ledger_id = create_ledger(&mut core, storage, "Old");
+        (core, ana, ledger_id)
+    }
+
+    #[test]
+    fn group_creation_batch_commits_atomically_with_lost_ack_restart_and_rename_link() {
+        use std::collections::BTreeSet;
+
+        let dir =
+            std::env::temp_dir().join(format!("borrowchecker-group-batch-test-{}", Uuid::new_v4()));
+        let storage = JsonFile::new(dir.join("state.json"));
+        let mut core = Core::<BorrowChecker>::new();
+        let mut options = DriveOptions::default();
+        for name in ["Ana", "Bo"] {
+            drive_with_options(
+                &mut core,
+                &storage,
+                Event::AddEntity {
+                    display_name: name.into(),
+                },
+                &mut options,
+            );
+        }
+        let old_ledger = create_ledger(&mut core, &storage, "Old");
+        add_expense(&mut core, &storage, "keep old record", "10");
+        let version_before = storage.current_version().unwrap();
+        let history_before = read_history(&storage).unwrap().len();
+        let commits_before = options.persist_calls;
+
+        drive(
+            &mut core,
+            &storage,
+            Event::Navigate(borrowchecker_core::domain::Screen::GroupNew),
+        );
+        drive(&mut core, &storage, Event::SetNewGroupName("New".into()));
+        drive(
+            &mut core,
+            &storage,
+            Event::StageNewPerson { name: "Cy".into() },
+        );
+        drive(
+            &mut core,
+            &storage,
+            Event::StageNewPerson { name: "Dee".into() },
+        );
+        let temp_ids: Vec<Uuid> = core
+            .view()
+            .group_new
+            .staged_people
+            .iter()
+            .map(|person| person.temp_id)
+            .collect();
+
+        options.lose_next_ack = true;
+        drive_with_options(&mut core, &storage, Event::CreateGroup, &mut options);
+        assert_eq!(core.view().save_state, SaveState::Idle);
+        assert_eq!(options.lookup_calls, 1);
+        assert_eq!(options.persist_calls, commits_before + 1);
+        assert_eq!(storage.current_version().unwrap(), version_before + 1);
+        let new_ledger = core.view().group.unwrap().id;
+        assert!(core.view().group.unwrap().expenses.is_empty());
+
+        let history = read_history(&storage).unwrap();
+        assert_eq!(history.len(), history_before + 3);
+        let batch = &history[history.len() - 3..];
+        assert_eq!(batch[0].event_type, "entity.added");
+        assert_eq!(batch[1].event_type, "entity.added");
+        assert_eq!(batch[2].event_type, "ledger.created");
+        assert_eq!(
+            batch
+                .iter()
+                .map(|event| event.id)
+                .collect::<BTreeSet<_>>()
+                .len(),
+            3
+        );
+        assert!(batch.iter().all(|event| event.previous.is_empty()));
+        let creation_envelope_id = batch[2].id;
+        let full = disk_model(&storage);
+        assert_eq!(full.expenses.len(), 1);
+        assert_eq!(full.expenses[0].ledger_id, old_ledger);
+        assert_eq!(full.expenses[0].description, "keep old record");
+        assert!(
+            full.expenses
+                .iter()
+                .all(|expense| expense.ledger_id != new_ledger)
+        );
+        for envelope in &batch[..2] {
+            let DomainEvent::EntityAdded { entity } = &envelope.payload else {
+                panic!("expected entity.added");
+            };
+            assert_eq!(full.last_event[&entity.id], envelope.id);
+            assert!(!temp_ids.contains(&entity.id));
+        }
+        let DomainEvent::LedgerCreated { ledger } = &batch[2].payload else {
+            panic!("expected ledger.created");
+        };
+        assert_eq!(ledger.id, new_ledger);
+        assert_eq!(full.last_event[&new_ledger], creation_envelope_id);
+        let document = storage.export().unwrap();
+        let state = document["state"].to_string();
+        assert!(!state.contains("\"new_ledger\""));
+        for temp_id in temp_ids {
+            assert!(!state.contains(&temp_id.to_string()));
+        }
+
+        let commits_after_create = options.persist_calls;
+        drive_with_options(&mut core, &storage, Event::RetrySave, &mut options);
+        assert_eq!(options.persist_calls, commits_after_create);
+        assert_eq!(options.lookup_calls, 1);
+        assert_eq!(storage.current_version().unwrap(), version_before + 1);
+        assert_eq!(read_history(&storage).unwrap().len(), history_before + 3);
+
+        drive(
+            &mut core,
+            &storage,
+            Event::RenameLedger {
+                ledger_id: new_ledger,
+                new_display_name: "Renamed".into(),
+            },
+        );
+        assert_eq!(storage.current_version().unwrap(), version_before + 2);
+        let history = read_history(&storage).unwrap();
+        let renamed = history.last().unwrap();
+        assert_eq!(renamed.event_type, "ledger.renamed");
+        assert_eq!(renamed.previous, vec![creation_envelope_id]);
+
+        let restored = load_strict(&storage).unwrap().unwrap();
+        assert_eq!(restored.session.current_ledger, Some(new_ledger));
+        assert!(restored.expenses.is_empty());
+        assert!(restored.settlements.is_empty());
+        assert_eq!(restored.entities.len(), 4);
+        assert_eq!(restored.ledgers.len(), 2);
+        assert!(restored.session.new_ledger.staged_people.is_empty());
+        assert_eq!(read_ledger(&storage, new_ledger).unwrap().expenses.len(), 0);
+        let old_records = read_ledger(&storage, old_ledger).unwrap();
+        assert_eq!(old_records.expenses.len(), 1);
+        assert_eq!(old_records.expenses[0].description, "keep old record");
+        assert_eq!(disk_model(&storage).expenses.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn add_person_batch_rolls_back_atomically_on_version_mismatch() {
+        let dir = std::env::temp_dir().join(format!(
+            "borrowchecker-settings-rollback-test-{}",
+            Uuid::new_v4()
+        ));
+        let storage = JsonFile::new(dir.join("state.json"));
+        let (core, _ana, ledger_id) = management_core_with_group(&storage);
+        let effects = core.process_event(Event::AddPersonToGroup {
+            ledger_id,
+            name: "Cy".into(),
+        });
+        let original = effects
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::Persist(operation) => Some(operation.operation),
+                _ => None,
+            })
+            .unwrap();
+        let prepared = prepare_operation(&storage, &original).unwrap();
+        assert_eq!(prepared.events.len(), 2);
+
+        // A newer authoritative write wins; neither half of the stale batch may land.
+        let mut newer = disk_model(&storage);
+        newer.entities.push(borrowchecker_core::domain::Entity {
+            id: Uuid::new_v4(),
+            display_name: "Newer".into(),
+            removed: false,
+        });
+        let current = storage.current_version().unwrap();
+        storage
+            .commit(&Change {
+                change_id: Uuid::new_v4(),
+                expected_version: current,
+                state: serde_json::to_value(&newer).unwrap(),
+                events: Vec::new(),
+            })
+            .unwrap();
+        let before_failed_batch = storage.export().unwrap();
+        let history_before = read_history(&storage).unwrap().len();
+        let error = commit_prepared(&storage, &prepared).unwrap_err();
+        assert!(matches!(
+            error,
+            StorageError::VersionMismatch { expected, actual }
+                if expected == prepared.expected_version && actual == current + 1
+        ));
+        assert_eq!(storage.export().unwrap(), before_failed_batch);
+        assert_eq!(read_history(&storage).unwrap().len(), history_before);
+        let full = disk_model(&storage);
+        assert!(
+            full.entities
+                .iter()
+                .any(|entity| entity.display_name == "Newer")
+        );
+        assert!(
+            !full
+                .entities
+                .iter()
+                .any(|entity| entity.display_name == "Cy")
+        );
+        assert_eq!(full.ledgers[0].participants.len(), 1);
+        assert_eq!(
+            core.view().entities.len(),
+            1,
+            "staged live state is unchanged"
+        );
+        assert_eq!(core.view().group.unwrap().participants.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn add_person_batch_commit_is_ordered_linked_and_idempotent() {
+        use std::collections::BTreeSet;
+
+        let dir = std::env::temp_dir().join(format!(
+            "borrowchecker-settings-batch-test-{}",
+            Uuid::new_v4()
+        ));
+        let storage = JsonFile::new(dir.join("state.json"));
+        let (core, _ana, ledger_id) = management_core_with_group(&storage);
+        let version_before = storage.current_version().unwrap();
+        let history_before = read_history(&storage).unwrap();
+        let prior_group_event = history_before.last().unwrap().id;
+        let effects = core.process_event(Event::AddPersonToGroup {
+            ledger_id,
+            name: "Cy".into(),
+        });
+        let original = effects
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::Persist(operation) => Some(operation.operation),
+                _ => None,
+            })
+            .unwrap();
+        let prepared = prepare_operation(&storage, &original).unwrap();
+        let version = commit_prepared(&storage, &prepared).unwrap();
+        assert_eq!(version, version_before + 1);
+        core.process_event(Event::SaveSucceeded {
+            change_id: prepared.change_id,
+            version,
+            attempt_id: prepared.attempt_id,
+        });
+
+        let history = read_history(&storage).unwrap();
+        assert_eq!(history.len(), history_before.len() + 2);
+        let batch = &history[history.len() - 2..];
+        assert_eq!(batch[0].event_type, "entity.added");
+        assert_eq!(batch[1].event_type, "ledger.participant_added");
+        assert_eq!(
+            batch
+                .iter()
+                .map(|event| event.id)
+                .collect::<BTreeSet<_>>()
+                .len(),
+            2
+        );
+        assert!(batch[0].previous.is_empty());
+        assert_eq!(batch[1].previous, vec![prior_group_event]);
+        let DomainEvent::EntityAdded { entity } = &batch[0].payload else {
+            panic!("expected entity.added");
+        };
+        let full = disk_model(&storage);
+        assert_eq!(full.last_event[&entity.id], batch[0].id);
+        assert_eq!(full.last_event[&ledger_id], batch[1].id);
+        assert!(full.ledgers[0].participants.contains(&entity.id));
+        assert!(
+            core.view()
+                .group
+                .unwrap()
+                .participants
+                .iter()
+                .any(|member| member.id == entity.id)
+        );
+
+        // Identical retry is a no-op, including after a restart.
+        assert_eq!(commit_prepared(&storage, &prepared).unwrap(), version);
+        assert_eq!(storage.current_version().unwrap(), version);
+        assert_eq!(read_history(&storage).unwrap().len(), history.len());
+        let restarted = JsonFile::new(dir.join("state.json"));
+        assert_eq!(commit_prepared(&restarted, &prepared).unwrap(), version);
+        let restored = load_strict(&restarted).unwrap().unwrap();
+        assert!(restored.ledgers[0].participants.contains(&entity.id));
+        assert!(
+            restored
+                .entities
+                .iter()
+                .any(|candidate| candidate.id == entity.id)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_create_group_preserves_new_group_records_from_another_writer() {
+        let dir = std::env::temp_dir().join(format!(
+            "borrowchecker-reconcile-cross-group-test-{}",
+            Uuid::new_v4()
+        ));
+        let storage = JsonFile::new(dir.join("state.json"));
+        let (mut core, ana, _ledger_a) = management_core_with_group(&storage);
+        drive(
+            &mut core,
+            &storage,
+            Event::Navigate(borrowchecker_core::domain::Screen::GroupNew),
+        );
+        drive(&mut core, &storage, Event::SetNewGroupName("B".to_string()));
+        let original = core
+            .process_event(Event::CreateGroup)
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::Persist(operation) => Some(operation.operation),
+                _ => None,
+            })
+            .unwrap();
+        let prepared = prepare_operation(&storage, &original).unwrap();
+        let ledger_b = prepared.model.session.current_ledger.unwrap();
+        let version_b = commit_prepared(&storage, &prepared).unwrap();
+        core.process_event(Event::SaveUnknown {
+            operation: prepared.clone(),
+            attempt_id: prepared.attempt_id,
+        });
+
+        // Another writer commits an expense in B before the lost ack is resolved.
+        let expense = borrowchecker_core::domain::Expense {
+            id: Uuid::new_v4(),
+            ledger_id: ledger_b,
+            description: "B written elsewhere".to_string(),
+            paid_by: ana,
+            amount: "12".parse().unwrap(),
+            currency: "EUR".to_string(),
+            datetime: chrono::Utc::now(),
+            splits: vec![borrowchecker_core::domain::Split {
+                entity_id: ana,
+                kind: borrowchecker_core::domain::SplitKind::Ratio(
+                    borrowchecker_core::domain::Ratio::equal_share(1).unwrap(),
+                ),
+            }],
+            split_mode: borrowchecker_core::domain::SplitMode::Equal,
+        };
+        let envelope = EventEnvelope {
+            id: Uuid::new_v4(),
+            event_type: "expense.created".to_string(),
+            payload: DomainEvent::ExpenseCreated {
+                expense: expense.clone(),
+            },
+            at: chrono::Utc::now(),
+            by: ana,
+            previous: Vec::new(),
+            corrects: None,
+        };
+        let mut authoritative = disk_model(&storage);
+        authoritative.version = version_b + 1;
+        authoritative.expenses.push(expense.clone());
+        authoritative.last_event.insert(expense.id, envelope.id);
+        let newer_version = commit(
+            &storage,
+            Uuid::new_v4(),
+            version_b,
+            &authoritative,
+            &[envelope],
+        )
+        .unwrap();
+        assert_eq!(newer_version, version_b + 1);
+
+        let lookup = core
+            .process_event(Event::CheckSaveOutcome {
+                change_id: prepared.change_id,
+            })
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::LookupChange(operation) => Some(operation.operation),
+                _ => None,
+            })
+            .unwrap();
+        let (outcome, storage_version) = lookup_change(&storage, &lookup.operation).unwrap();
+        assert_eq!(outcome, Some(LookupOutcome::CommittedIdentical));
+        assert_eq!(storage_version, newer_version);
+        let effects = core.process_event(Event::SaveOutcomeChecked {
+            change_id: prepared.change_id,
+            outcome: SaveOutcome::Committed,
+            storage_version,
+            attempt_id: lookup.attempt_id,
+        });
+        let reload = effects
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::ReloadModel(operation) => Some(operation.operation),
+                _ => None,
+            })
+            .unwrap();
+        let authoritative = load_reconciliation(&storage).unwrap().unwrap();
+        assert_eq!(authoritative.expenses.len(), 1);
+        core.process_event(Event::Reconciled(
+            Box::new(authoritative),
+            reload.attempt_id,
+        ));
+        assert_eq!(core.view().group.unwrap().id, ledger_b);
+        assert_eq!(core.view().group.unwrap().expenses.len(), 1);
+
+        // The next commit must merge B's loaded records, not an empty restriction.
+        drive(
+            &mut core,
+            &storage,
+            Event::RenameLedger {
+                ledger_id: ledger_b,
+                new_display_name: "B renamed".to_string(),
+            },
+        );
+        let full = disk_model(&storage);
+        assert!(
+            full.expenses
+                .iter()
+                .any(|candidate| candidate.id == expense.id
+                    && candidate.ledger_id == ledger_b
+                    && candidate.description == "B written elsewhere")
+        );
+        let reloaded = load_strict(&storage).unwrap().unwrap();
+        assert_eq!(reloaded.session.current_ledger, Some(ledger_b));
+        assert_eq!(reloaded.expenses.len(), 1);
+        assert_eq!(reloaded.expenses[0].id, expense.id);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
