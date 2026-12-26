@@ -44,6 +44,8 @@ SEEDED_EXPENSE = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
 POSITIVE = "#5BC5A7"
 NEGATIVE = "#FF6B57"
 WARNING_INK = "#FFB4AB"
+DISABLED_INK = "#696C6F"
+SELECTION_INK = "#2C80A6"
 SHEET = "#23272D"
 CARD = "#1B1E22"
 
@@ -51,6 +53,8 @@ CARD = "#1B1E22"
 # repeated underlying controls when a sheet is open.
 APP_BAR = (0.01, 0.04, 0.99, 0.16)
 APP_BAR_LEFT = (0.01, 0.04, 0.60, 0.18)
+# Tight title crop excludes the focus ring and action icons after navigation.
+APP_BAR_TITLE = (0.02, 0.10, 0.60, 0.13)
 APP_BAR_RIGHT = (0.68, 0.04, 0.99, 0.18)
 AMOUNT_FIELD = (0.02, 0.14, 0.98, 0.30)
 AMOUNT_LABEL = (60, 400, 500, 470)
@@ -63,12 +67,26 @@ EXPENSES_TAB = (60, 980, 360, 1100)
 BALANCES_TAB = (360, 980, 720, 1100)
 ACTIVITY_TAB = (720, 980, 1020, 1100)
 SHEET_BOTTOM = (0.01, 0.55, 0.99, 0.99)
+SHEET_TITLE = (0.01, 0.44, 0.99, 0.60)
 CONTENT_BOTTOM = (0.02, 0.46, 0.98, 0.94)
 FAB_REGION = (0.70, 0.78, 0.99, 0.98)
 WARN_REGION = (0.79, 0.04, 0.99, 0.18)
 BACK_REGION = (0.02, 0.04, 0.25, 0.18)
+SETTINGS_BACK = (0.02, 0.04, 0.25, 0.15)
 REVIEW_ACTIONS = (0.03, 0.50, 0.97, 0.90)
 REVIEW_CONFLICT_BUTTON = (150, 770, 930, 865)
+GROUP_NAME_FIELD = (0.02, 0.14, 0.98, 0.32)
+GROUP_FORM = (0.02, 0.14, 0.98, 0.94)
+HOME_MEMBERS = (0.40, 0.19, 0.75, 0.22)
+EQUAL_CHIPS = (0.02, 0.50, 0.98, 0.82)
+SETTINGS_CONTENT = (0.02, 0.14, 0.98, 0.94)
+SETTINGS_MEMBERS = (0.18, 0.40, 0.85, 0.75)
+SETTINGS_RENAME = (0.60, 0.20, 0.98, 0.30)
+RENAME_FIELD = (0.02, 0.16, 0.98, 0.25)
+SHEET_FULL = (0.01, 0.44, 0.99, 0.99)
+ADD_MEMBER_SHEET = (0.01, 0.24, 0.99, 0.99)
+EMPTY_GROUP_CTA = (0.02, 0.30, 0.98, 0.44)
+SELF_CHIP = (0.02, 0.36, 0.36, 0.46)
 
 
 class E2EFailure(AssertionError):
@@ -528,6 +546,40 @@ def find_text(
             raise inverted_error
 
 
+def find_positive_text(
+    source,
+    target: str,
+    region: Optional[tuple] = None,
+    psm: int = 7,
+    min_area: int = 500,
+) -> TextMatch:
+    """OCR dark ink inside one filled positive button, excluding its border."""
+    image = load_image(source)
+    clusters = color_clusters(image, POSITIVE, region=region, min_area=min_area)
+    if not clusters:
+        raise NoMatch(f"no positive button for {target!r} in {region}")
+    matches = []
+    errors = []
+    for cluster in clusters:
+        left, top, right, bottom = cluster.bbox
+        width, height = right - left, bottom - top
+        interior = (
+            int(left + width * 0.10),
+            int(top + height * 0.20),
+            int(right - width * 0.10),
+            int(bottom - height * 0.20),
+        )
+        try:
+            matches.append(_find_text_inverted(image, target, interior, 4, psm, True, True))
+        except Exception as error:
+            errors.append(str(error))
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise AmbiguousMatch(f"ambiguous filled OCR {target!r}: {len(matches)} positive buttons matched")
+    raise NoMatch(f"filled OCR {target!r} not found in {len(clusters)} positive clusters: {errors}")
+
+
 def ocr_phrase_present(source, phrase: str, region: Optional[tuple] = None, psm: int = 11) -> bool:
     """Presence check that also works when a long header wraps across lines."""
     lines = ocr_lines(source, region, 2 if region is None else 4, psm)
@@ -577,6 +629,18 @@ class Device:
         self.tap(cluster.centroid)
         return cluster
 
+    def tap_positive_text(
+        self,
+        target: str,
+        region: Optional[tuple] = None,
+        psm: int = 7,
+        min_area: int = 500,
+    ) -> TextMatch:
+        image = self.capture()
+        match = find_positive_text(image, target, region, psm, min_area)
+        self.tap(match.centroid)
+        return match
+
     def input_text(self, text: str) -> None:
         adb("shell", "input", "text", text.replace(" ", "%s"))
         time.sleep(0.45)
@@ -599,6 +663,20 @@ class Device:
         self.key("KEYCODE_MOVE_END")
         for _ in range(24):
             self.key("KEYCODE_DEL")
+
+    def swipe_up(self) -> None:
+        image = self.capture()
+        adb(
+            "shell",
+            "input",
+            "swipe",
+            str(image.width // 2),
+            str(int(image.height * 0.85)),
+            str(image.width // 2),
+            str(int(image.height * 0.35)),
+            "350",
+        )
+        time.sleep(0.45)
 
 
 def wait_for(check: Callable[[], object], timeout: float = 5.0, interval: float = 0.4) -> object:
@@ -671,6 +749,28 @@ def tap_color_retry(
     raise E2EFailure(f"tapping {color} twice did not satisfy check: {errors[-1]}")
 
 
+def tap_positive_text_retry(
+    device: Device,
+    target: str,
+    check: Callable[[], object],
+    region: Optional[tuple] = None,
+    psm: int = 7,
+    min_area: int = 500,
+) -> object:
+    errors = []
+    for attempt in range(2):
+        try:
+            device.tap_positive_text(target, region, psm, min_area)
+        except Exception as error:
+            errors.append(error)
+            continue
+        try:
+            return wait_for(check, timeout=4.0)
+        except Exception as error:
+            errors.append(error)
+    raise E2EFailure(f"tapping filled {target!r} twice did not satisfy check: {errors[-1]}")
+
+
 class Acceptance:
     def __init__(self, state_path: str, shots: Path):
         self.state_path = state_path
@@ -702,6 +802,19 @@ class Acceptance:
             return f"OCR {target!r} matched {match.text!r} at ({match.centroid.x:.0f},{match.centroid.y:.0f})"
         return check
 
+
+    def positive_check(
+        self,
+        target: str,
+        region: Optional[tuple] = None,
+        psm: int = 7,
+        min_area: int = 500,
+    ) -> Callable[[], str]:
+        def check() -> str:
+            image = self.device.capture()
+            match = find_positive_text(image, target, region, psm, min_area)
+            return f"filled OCR {target!r} matched {match.text!r} at ({match.centroid.x:.0f},{match.centroid.y:.0f})"
+        return check
 
     def edit_open_check(self) -> Callable[[], str]:
         """Editor-open check tolerant of tesseract word-order scrambles in the app bar."""
@@ -736,7 +849,27 @@ class Acceptance:
             return "; ".join(str(wait_for(lambda: check(), timeout=0.1)) for check in checks)
         return check
 
+    def dismiss_toast(self) -> None:
+        markers = ("wascreated", "wasaddedto", "grouprenamedto", "wasremovedfrom")
+        image = self.device.capture()
+        region = (0.02, 0.14, 0.98, 0.26)
+        lines = ocr_lines(image, region, psm=11)
+        toast = next((line for line in lines if any(marker in normalize(line.text) for marker in markers)), None)
+        if toast is None:
+            return
+        self.device.tap(Point(image.width * 0.88, toast.centroid.y))
+
+        def dismissed() -> str:
+            image = self.device.capture()
+            lines = ocr_lines(image, region, psm=11)
+            if any(any(marker in normalize(line.text) for marker in markers) for line in lines):
+                raise E2EFailure("management toast is still visible")
+            return "management toast dismissed"
+
+        wait_for(dismissed, timeout=3.0)
+
     def open_editor(self) -> None:
+        self.dismiss_toast()
         tap_color_retry(
             self.device,
             POSITIVE,
@@ -1012,15 +1145,15 @@ class Acceptance:
         tap_text_retry(
             self.device,
             "Trip",
-            self.ocr_check("Choose ledger", SHEET_BOTTOM, psm=6),
-            APP_BAR_LEFT,
-            psm=6,
+            self.ocr_check("Groups", SHEET_TITLE, psm=6),
+            APP_BAR_TITLE,
+            psm=11,
         )
         tap_text_retry(
             self.device,
             "Other",
             self.combined(
-                self.ocr_check("Other", APP_BAR_LEFT, psm=6),
+                self.ocr_check("Other", APP_BAR_TITLE, psm=11),
                 self.state_check(other_selected, "ledger switch to Other"),
             ),
             SHEET_BOTTOM,
@@ -1040,15 +1173,15 @@ class Acceptance:
         tap_text_retry(
             self.device,
             "Other",
-            self.ocr_check("Choose ledger", SHEET_BOTTOM, psm=6),
-            APP_BAR_LEFT,
-            psm=6,
+            self.ocr_check("Groups", SHEET_TITLE, psm=6),
+            APP_BAR_TITLE,
+            psm=11,
         )
         tap_text_retry(
             self.device,
             "Trip",
             self.combined(
-                self.ocr_check("Trip", APP_BAR_LEFT, psm=6),
+                self.ocr_check("Trip", APP_BAR_TITLE, psm=11),
                 self.state_check(trip_selected, "ledger switch back to Trip"),
             ),
             SHEET_BOTTOM,
@@ -1179,6 +1312,677 @@ class Acceptance:
             raise E2EFailure("state.json changed across force-stop/relaunch without pm clear")
         return f"restart preserved equivalent JSON data; Trip/Taxi visible; expenses={len(self.expenses(after))}"
 
+    def entity(self, doc: dict, name: str) -> dict:
+        matches = [entity for entity in doc["state"]["entities"] if entity["display_name"] == name]
+        if len(matches) != 1:
+            raise E2EFailure(f"expected one entity {name!r}, got {len(matches)}")
+        return matches[0]
+
+    def entity_by_id(self, doc: dict, entity_id: str) -> dict:
+        matches = [entity for entity in doc["state"]["entities"] if entity["id"] == entity_id]
+        if len(matches) != 1:
+            raise E2EFailure(f"expected one entity id {entity_id}, got {len(matches)}")
+        return matches[0]
+
+    def ledger(self, doc: dict, name: str) -> dict:
+        matches = [ledger for ledger in doc["state"]["ledgers"] if ledger["display_name"] == name]
+        if len(matches) != 1:
+            raise E2EFailure(f"expected one ledger {name!r}, got {len(matches)}")
+        return matches[0]
+
+    def change_check(
+        self,
+        before: dict,
+        event_types: list[str],
+        predicate: Callable[[dict], tuple[bool, str]],
+        description: str,
+    ) -> Callable[[], str]:
+        """Require one version/CommittedChange delta and an exact event batch."""
+        def check() -> str:
+            after = self.state()
+            if after["version"] != before["version"] + 1:
+                raise E2EFailure(
+                    f"{description}: expected one version bump {before['version']} -> {before['version'] + 1}, "
+                    f"got {after['version']}"
+                )
+            if after["state"].get("version") != after["version"]:
+                raise E2EFailure(f"{description}: state/document versions differ")
+            before_changes = before["changes"]
+            after_changes = after["changes"]
+            if len(after_changes) != len(before_changes) + 1 or after_changes[:-1] != before_changes:
+                raise E2EFailure(
+                    f"{description}: expected exactly one appended CommittedChange, "
+                    f"got {len(before_changes)} -> {len(after_changes)}"
+                )
+            before_history = before["history"]
+            after_history = after["history"]
+            if after_history[: len(before_history)] != before_history:
+                raise E2EFailure(f"{description}: existing history changed")
+            appended = after_history[len(before_history) :]
+            actual_types = [event["event_type"] for event in appended]
+            if actual_types != event_types:
+                raise E2EFailure(
+                    f"{description}: expected atomic events {event_types}, got {actual_types}"
+                )
+            okay, detail = predicate(after)
+            if not okay:
+                raise E2EFailure(f"{description}: {detail}")
+            change_id = after_changes[-1]["change_id"]
+            return (
+                f"{description}: one CommittedChange {change_id} / version {after['version']} "
+                f"with {len(appended)} event(s) {actual_types}; {detail}"
+            )
+        return check
+
+    def reset_management_seed(self) -> dict:
+        adb("shell", "am", "force-stop", PACKAGE)
+        time.sleep(0.5)
+        model = {
+            "version": 0,
+            "entities": [{"id": ANA, "display_name": "Ana", "removed": False}],
+            "ledgers": [],
+            "expenses": [],
+            "settlements": [],
+            "last_event": {},
+            "session": {
+                "screen": "Groups",
+                "selected_entity": ANA,
+                "current_ledger": None,
+                "editing_expense": None,
+                "draft": {
+                    "description": "",
+                    "amount_text": "",
+                    "currency": "EUR",
+                    "datetime_text": "",
+                    "paid_by": None,
+                    "split_mode": "Equal",
+                    "split_among": [],
+                    "custom": [],
+                    "error": None,
+                },
+                "settle": {"from": None, "to": None, "amount_text": "", "error": None},
+            },
+        }
+        document = {
+            "format_version": 1,
+            "version": 0,
+            "changes": [],
+            "history": [],
+            "state": model,
+        }
+        payload = json.dumps(document).encode()
+        adb(
+            "shell",
+            f"su 0 sh -c 'cat > {self.state_path} && chmod 666 {self.state_path}'",
+            stdin=payload,
+        )
+        adb("shell", "am", "start", "-W", "-n", f"{PACKAGE}/{ACTIVITY}")
+        time.sleep(2.0)
+        wait_for(
+            self.combined(
+                self.phrase_check("No groups yet."),
+                self.positive_check("New group", EMPTY_GROUP_CTA),
+            ),
+            timeout=8.0,
+        )
+        self.device.capture("14b-management-empty.png")
+        return document
+
+    def open_group_settings(self) -> None:
+        tap_text_retry(
+            self.device,
+            "Ana",
+            self.ocr_check("Group settings", APP_BAR_TITLE, psm=11),
+            HOME_MEMBERS,
+            psm=11,
+        )
+
+    def go_home(self, title: str) -> None:
+        self.dismiss_toast()
+        tap_color_retry(
+            self.device,
+            CARD,
+            self.ocr_check(title, APP_BAR_TITLE, psm=11),
+            SETTINGS_BACK,
+            min_area=100,
+        )
+
+    def tap_inline_submit(
+        self,
+        target: str,
+        check: Callable[[], object],
+        cancel_region: Optional[tuple] = CONTENT_BOTTOM,
+    ) -> object:
+        """Tap the filled submit button beside Cancel, never the sheet title."""
+        errors = []
+        for attempt in range(2):
+            try:
+                image = self.device.capture()
+                cancel = find_text(image, "Cancel", cancel_region, psm=11)
+                region = (
+                    int(image.width * 0.45),
+                    max(0, int(cancel.bbox[1] - 60)),
+                    int(image.width * 0.99),
+                    min(image.height, int(cancel.bbox[3] + 60)),
+                )
+                try:
+                    match = find_text(image, target, region, psm=11)
+                    point = match.centroid
+                except Exception:
+                    clusters = color_clusters(image, POSITIVE, region=region, min_area=500)
+                    if len(clusters) != 1:
+                        raise E2EFailure(f"expected one filled {target} cluster beside Cancel, got {len(clusters)}")
+                    point = clusters[0].centroid
+                self.device.tap(point)
+            except Exception as error:
+                errors.append(error)
+                continue
+            try:
+                return wait_for(check, timeout=5.0)
+            except Exception as error:
+                errors.append(error)
+                try:
+                    return wait_for(check, timeout=0.8)
+                except Exception:
+                    pass
+                try:
+                    find_text(self.device.capture(), "Cancel", cancel_region, psm=11)
+                except Exception:
+                    raise E2EFailure(f"{target} submitted but check failed: {errors[-1]}")
+        raise E2EFailure(f"tapping inline {target!r} did not satisfy check: {errors[-1]}")
+
+    def assert_self_chip_locked(self) -> str:
+        """The disabled check left of Ana proves selected; a tap must not clear it."""
+        def inspect() -> tuple[TextMatch, int]:
+            image = self.device.capture()
+            match = find_text(image, "Ana", SELF_CHIP, psm=11)
+            check_region = (
+                max(0, int(match.bbox[0] - 65)),
+                max(0, int(match.bbox[1] - 12)),
+                max(0, int(match.bbox[0] - 5)),
+                int(match.bbox[3] + 12),
+            )
+            clusters = color_clusters(image, DISABLED_INK, region=check_region, tolerance=8, min_area=20)
+            if not clusters:
+                raise E2EFailure("Ana self chip has no disabled check mark; it is not visibly preselected+locked")
+            return match, sum(cluster.area for cluster in clusters)
+
+        match, before_area = inspect()
+        self.device.tap(match.centroid)
+        _, after_area = inspect()
+        return f"Ana (you) disabled check present before/after tap (ink area {before_area}/{after_area}); locked and preselected"
+
+    def stage_new_group_person(self, name: str, unchanged: dict) -> None:
+        tap_text_retry(
+            self.device,
+            "New member",
+            self.phrase_check("Save or cancel the open name editor"),
+            psm=11,
+        )
+        self.device.hide_keyboard()
+        image = self.device.capture()
+        cancel = find_text(image, "Cancel", CONTENT_BOTTOM, psm=11)
+        field_region = (
+            0.02,
+            max(0.0, (cancel.bbox[1] - 360) / image.height),
+            0.98,
+            max(0.01, (cancel.bbox[1] - 30) / image.height),
+        )
+        self.device.tap_field("Name", field_region, psm=6)
+        self.device.input_text(name)
+        self.device.hide_keyboard()
+
+        def staged() -> str:
+            if self.state() != unchanged:
+                raise E2EFailure(f"staging {name} persisted data before Create group")
+            image = self.device.capture()
+            match = find_positive_text(image, name, GROUP_FORM, psm=7, min_area=100)
+            return f"staged chip {name!r} at ({match.centroid.x:.0f},{match.centroid.y:.0f}); JSON unchanged"
+
+        detail = self.tap_inline_submit("Add member", staged)
+        print(f"    {detail}", flush=True)
+
+    def create_group(self, check: Callable[[], object]) -> object:
+        errors = []
+        for attempt in range(3):
+            image = self.device.capture()
+            try:
+                try:
+                    match = find_positive_text(image, "Create group", APP_BAR, psm=7)
+                except Exception:
+                    match = find_positive_text(image, "Create group", psm=7)
+                self.device.tap(match.centroid)
+            except Exception as error:
+                errors.append(error)
+                self.device.swipe_up()
+                continue
+            try:
+                return wait_for(check, timeout=5.0)
+            except Exception as error:
+                errors.append(error)
+                try:
+                    return wait_for(check, timeout=0.8)
+                except Exception:
+                    pass
+                try:
+                    find_positive_text(self.device.capture(), "Create group", psm=7)
+                except Exception:
+                    raise E2EFailure(f"Create group submitted but check failed: {errors[-1]}")
+        raise E2EFailure(f"Create group was not found/tapped successfully: {errors[-1]}")
+
+    def step_j(self) -> str:
+        seed = self.reset_management_seed()
+        tap_color_retry(
+            self.device,
+            POSITIVE,
+            self.ocr_check("Group name", GROUP_NAME_FIELD, psm=6),
+            EMPTY_GROUP_CTA,
+            min_area=500,
+        )
+        self.device.tap_field("Group name", GROUP_NAME_FIELD, psm=6)
+        self.device.input_text("Lisbon")
+        self.device.hide_keyboard()
+        self_chip_detail = self.assert_self_chip_locked()
+        print(f"    {self_chip_detail}", flush=True)
+        self.stage_new_group_person("Bo", seed)
+        self.stage_new_group_person("Cy", seed)
+        if self.state() != seed:
+            raise E2EFailure("new-group draft changed persisted state before Create group")
+        image = self.device.capture("15-new-group.png")
+        find_text(image, "Lisbon", GROUP_NAME_FIELD, psm=6)
+        find_positive_text(image, "Bo", GROUP_FORM, psm=7, min_area=100)
+        find_positive_text(image, "Cy", GROUP_FORM, psm=7, min_area=100)
+
+        def created(doc: dict) -> tuple[bool, str]:
+            if len(doc["state"]["ledgers"]) != 1 or len(doc["state"]["expenses"]) != 0:
+                return False, "expected ONE expense-free group"
+            ledger = self.ledger(doc, "Lisbon")
+            names = [entity["display_name"] for entity in doc["state"]["entities"]]
+            if names != ["Ana", "Bo", "Cy"]:
+                return False, f"entities expected [Ana, Bo, Cy], got {names}"
+            if any(entity["removed"] for entity in doc["state"]["entities"]):
+                return False, "new entities must not be tombstoned"
+            participants = [
+                self.entity_by_id(doc, entity_id)["display_name"]
+                for entity_id in ledger["participants"]
+            ]
+            if participants != ["Ana", "Bo", "Cy"]:
+                return False, f"participants expected [Ana, Bo, Cy], got {participants}"
+            if doc["state"]["session"]["current_ledger"] != ledger["id"]:
+                return False, "Lisbon is not the current ledger"
+            added = [
+                event["payload"]["payload"]["entity"]["display_name"]
+                for event in doc["history"]
+                if event["event_type"] == "entity.added"
+            ]
+            if added != ["Bo", "Cy"]:
+                return False, f"entity.added payload names expected [Bo, Cy], got {added}"
+            self.lisbon_id = ledger["id"]
+            self.bo_id = self.entity(doc, "Bo")["id"]
+            self.cy_id = self.entity(doc, "Cy")["id"]
+            return True, f"ledger={ledger['id']}, participants={participants}, entities={names}, expenses=0"
+
+        detail = self.create_group(self.change_check(seed, ["entity.added", "entity.added", "ledger.created"], created, "create Lisbon atomically"))
+        wait_for(self.ocr_check("Lisbon", APP_BAR_TITLE, psm=11), timeout=5.0)
+        self.device.capture("16-home-lisbon.png")
+        return str(detail) + "; Home title Lisbon; " + self_chip_detail
+
+    def step_k(self) -> str:
+        before = self.state()
+        self.open_editor()
+        self.enter_amount_description("12", "Lunch")
+        # Keep Bo unused for the removal flow in step n; equal split is Ana only.
+        self.device.tap_positive_text("Bo", EQUAL_CHIPS, psm=7, min_area=100)
+        self.device.tap_positive_text("Cy", EQUAL_CHIPS, psm=7, min_area=100)
+
+        def created(doc: dict) -> tuple[bool, str]:
+            if len(self.expenses(doc)) != 1:
+                return False, f"expected one expense, got {len(self.expenses(doc))}"
+            lunch = self.expense(doc, "Lunch")
+            if lunch["ledger_id"] != self.lisbon_id:
+                return False, "Lunch landed in the wrong ledger"
+            if Decimal(lunch["amount"]) != Decimal("12.00") or lunch["split_mode"] != "Equal":
+                return False, f"Lunch amount/mode mismatch: {lunch['amount']} {lunch['split_mode']}"
+            split_names = [self.entity_by_id(doc, split["entity_id"])["display_name"] for split in lunch["splits"]]
+            if split_names != ["Ana"]:
+                return False, f"Lunch equal splits expected [Ana], got {split_names}"
+            self.lunch_id = lunch["id"]
+            return True, f"Lunch id={lunch['id']}, amount=12.00, Equal splits={split_names}"
+
+        return str(self.save_and_wait(self.change_check(before, ["expense.created"], created, "create Lunch in Lisbon")))
+
+    def step_l(self) -> str:
+        self.dismiss_toast()
+        self.open_group_settings()
+        before = self.state()
+        tap_text_retry(
+            self.device,
+            "Add member",
+            self.phrase_check("Everyone is already in this group.", ADD_MEMBER_SHEET),
+            SETTINGS_CONTENT,
+            psm=11,
+        )
+        image = self.device.capture()
+        if not ocr_phrase_present(image, "Everyone is already in this group.", ADD_MEMBER_SHEET):
+            raise E2EFailure("add-member sheet does not show the all-included empty state")
+        ledger = self.ledger(before, "Lisbon")
+        if set(ledger["participants"]) != {entity["id"] for entity in before["state"]["entities"]}:
+            raise E2EFailure("add-member empty state precondition failed: not every entity is a participant")
+
+        tap_text_retry(
+            self.device,
+            "New member",
+            self.ocr_check("Name", ADD_MEMBER_SHEET, psm=6),
+            ADD_MEMBER_SHEET,
+            psm=11,
+        )
+        self.device.hide_keyboard()
+        image = self.device.capture()
+        cancel = find_text(image, "Cancel", ADD_MEMBER_SHEET, psm=11)
+        field_region = (
+            0.02,
+            max(0.24, (cancel.bbox[1] - 550) / image.height),
+            0.98,
+            max(0.25, (cancel.bbox[1] - 30) / image.height),
+        )
+        self.device.tap_field("Name", field_region, psm=6)
+        self.device.input_text("Dee")
+        self.device.hide_keyboard()
+
+        def added(doc: dict) -> tuple[bool, str]:
+            dee = self.entity(doc, "Dee")
+            if dee["removed"]:
+                return False, "Dee must be active, not tombstoned"
+            ledger = self.ledger(doc, "Lisbon")
+            participants = [self.entity_by_id(doc, entity_id)["display_name"] for entity_id in ledger["participants"]]
+            if participants != ["Ana", "Bo", "Cy", "Dee"]:
+                return False, f"participants expected [Ana, Bo, Cy, Dee], got {participants}"
+            entity_events = [event for event in doc["history"] if event["event_type"] == "entity.added" and event["payload"]["payload"]["entity"]["id"] == dee["id"]]
+            member_events = [event for event in doc["history"] if event["event_type"] == "ledger.participant_added" and event["payload"]["payload"].get("entity_id") == dee["id"]]
+            if len(entity_events) != 1 or len(member_events) != 1:
+                return False, "Dee entity.added and ledger.participant_added payloads must each occur once"
+            self.dee_id = dee["id"]
+            return True, f"Dee id={dee['id']}, participants={participants}, entity+membership payloads correlated"
+
+        detail = self.tap_inline_submit(
+            "Add member",
+            self.change_check(before, ["entity.added", "ledger.participant_added"], added, "add Dee atomically"),
+            ADD_MEMBER_SHEET,
+        )
+        self.dismiss_toast()
+        wait_for(self.ocr_check("Dee", SETTINGS_MEMBERS, psm=11), timeout=5.0)
+        self.device.capture("17-add-member.png")
+        return str(detail) + "; settings shows Dee"
+
+    def step_m(self) -> str:
+        before = self.state()
+        tap_text_retry(
+            self.device,
+            "Rename",
+            self.ocr_check("Cancel", SETTINGS_CONTENT, psm=11),
+            SETTINGS_RENAME,
+            psm=11,
+        )
+        # Wait for Slint's initial selection, then hide the IME to collapse it
+        # at the end while retaining focus. Separate IME events append cleanly.
+        def selection_visible() -> int:
+            image = self.device.capture()
+            return find_color(image, SELECTION_INK, region=RENAME_FIELD, min_area=500).area
+
+        wait_for(selection_visible, timeout=4.0)
+        self.device.hide_keyboard()
+
+        def selection_collapsed() -> bool:
+            image = self.device.capture()
+            clusters = color_clusters(image, SELECTION_INK, region=RENAME_FIELD, min_area=500)
+            if clusters:
+                raise E2EFailure("rename selection did not collapse after hiding the IME")
+            return True
+
+        wait_for(selection_collapsed, timeout=3.0)
+        for character in " 2026":
+            self.device.input_text(character)
+        self.device.hide_keyboard()
+        image = self.device.capture()
+        field_lines = ocr_lines(image, RENAME_FIELD, psm=11)
+        field_text = " ".join(line.text for line in field_lines)
+        if not re.search(r"Lisbon\D+2026", field_text, re.IGNORECASE):
+            raise E2EFailure(f"rename field is not exactly 'Lisbon 2026' before Save; OCR={field_text!r}")
+
+        def renamed(doc: dict) -> tuple[bool, str]:
+            ledger = self.ledger(doc, "Lisbon 2026")
+            if ledger["id"] != self.lisbon_id:
+                return False, "rename replaced the ledger identity instead of updating it"
+            events = [
+                event for event in doc["history"]
+                if event["event_type"] == "ledger.renamed"
+                and event["payload"]["payload"].get("ledger_id") == self.lisbon_id
+                and event["payload"]["payload"].get("new_display_name") == "Lisbon 2026"
+            ]
+            if len(events) != 1:
+                return False, f"expected one correlated ledger.renamed, got {len(events)}"
+            return True, f"ledger {self.lisbon_id} display_name=Lisbon 2026"
+
+        detail = self.tap_inline_submit(
+            "Save",
+            self.change_check(before, ["ledger.renamed"], renamed, "rename Lisbon"),
+            SETTINGS_CONTENT,
+        )
+        wait_for(self.ocr_check("Lisbon 2026", SETTINGS_CONTENT, psm=11), timeout=5.0)
+        self.go_home("Lisbon 2026")
+        self.device.capture("18-rename.png")
+        return str(detail) + "; settings and Home title show Lisbon 2026"
+
+    def step_n(self) -> str:
+        before_expense = self.state()
+        self.open_editor()
+        self.enter_amount_description("7", "Cy coffee")
+        # Default equal selection includes everyone; leave only Ana and Cy so
+        # Bo remains unused and can be removed later in this step.
+        self.device.tap_positive_text("Bo", EQUAL_CHIPS, psm=7, min_area=100)
+        self.device.tap_positive_text("Dee", EQUAL_CHIPS, psm=7, min_area=100)
+
+        def expense_created(doc: dict) -> tuple[bool, str]:
+            expense = self.expense(doc, "Cy coffee")
+            split_names = [self.entity_by_id(doc, split["entity_id"])["display_name"] for split in expense["splits"]]
+            if expense["ledger_id"] != self.lisbon_id or split_names != ["Ana", "Cy"]:
+                return False, f"Cy coffee ledger/splits mismatch: {expense['ledger_id']} {split_names}"
+            if Decimal(expense["amount"]) != Decimal("7.00") or expense["split_mode"] != "Equal":
+                return False, "Cy coffee amount/mode mismatch"
+            self.cy_expense_id = expense["id"]
+            return True, f"Cy coffee id={expense['id']}, Equal splits={split_names}"
+
+        expense_detail = self.save_and_wait(
+            self.change_check(before_expense, ["expense.created"], expense_created, "create Cy expense")
+        )
+        self.open_group_settings()
+        tap_text_retry(
+            self.device,
+            "Cy",
+            self.phrase_check("Cy is included in an expense in this group.", SHEET_FULL),
+            SETTINGS_MEMBERS,
+            psm=11,
+        )
+        image = self.device.capture("19-remove-blocked.png")
+        find_text(image, "Remove from group", SHEET_FULL, psm=11)
+        negative = color_clusters(image, NEGATIVE, region=SHEET_BOTTOM, min_area=20)
+        if negative:
+            raise E2EFailure(f"Cy Remove appears enabled: {len(negative)} negative clusters")
+        blocked_detail = "Cy typed expense-reference reason visible; Remove from group has no enabled negative ink"
+
+        self.device.tap_text("Close", SHEET_BOTTOM, psm=11)
+        tap_text_retry(
+            self.device,
+            "Bo",
+            self.phrase_check("This removes Bo from Lisbon 2026 only.", SHEET_FULL),
+            SETTINGS_MEMBERS,
+            psm=11,
+        )
+        image = self.device.capture()
+        if not color_clusters(image, NEGATIVE, region=SHEET_BOTTOM, min_area=20):
+            raise E2EFailure("Bo Remove is not enabled (no negative button ink)")
+        before_remove = self.state()
+        for expense in self.expenses(before_remove):
+            if expense["ledger_id"] != self.lisbon_id:
+                continue
+            referenced = expense["paid_by"] == self.bo_id or any(split["entity_id"] == self.bo_id for split in expense["splits"])
+            if referenced:
+                raise E2EFailure(f"Bo removal precondition failed: Bo is referenced by {expense['description']!r}")
+
+        def removed(doc: dict) -> tuple[bool, str]:
+            ledger = self.ledger(doc, "Lisbon 2026")
+            participants = [self.entity_by_id(doc, entity_id)["display_name"] for entity_id in ledger["participants"]]
+            if participants != ["Ana", "Cy", "Dee"]:
+                return False, f"participants after Bo removal expected [Ana, Cy, Dee], got {participants}"
+            bo = self.entity(doc, "Bo")
+            if bo["id"] != self.bo_id or bo["removed"]:
+                return False, "Bo entity must still exist and remain active (not tombstoned)"
+            events = [
+                event for event in doc["history"]
+                if event["event_type"] == "ledger.participant_removed"
+                and event["payload"]["payload"].get("entity_id") == self.bo_id
+                and event["payload"]["payload"].get("ledger_id") == self.lisbon_id
+            ]
+            if len(events) != 1:
+                return False, f"expected one correlated participant_removed, got {len(events)}"
+            if any(event["event_type"] == "entity.removed" for event in doc["history"]):
+                return False, "group-only removal incorrectly emitted entity.removed"
+            return True, f"Bo participant removed; entity {self.bo_id} active; participants={participants}"
+
+        remove_detail = tap_color_retry(
+            self.device,
+            NEGATIVE,
+            self.change_check(before_remove, ["ledger.participant_removed"], removed, "remove unused Bo"),
+            SHEET_BOTTOM,
+            min_area=20,
+            combine=True,
+        )
+        self.dismiss_toast()
+        tap_text_retry(
+            self.device,
+            "Add member",
+            self.ocr_check("Bo", ADD_MEMBER_SHEET, psm=11),
+            SETTINGS_CONTENT,
+            psm=11,
+        )
+        image = self.device.capture("20-remove-bo.png")
+        find_text(image, "Bo", ADD_MEMBER_SHEET, psm=11)
+        return f"{expense_detail}; {blocked_detail}; {remove_detail}; Bo is available in add-member sheet"
+
+    def step_o(self) -> str:
+        self.device.tap_text("Close", ADD_MEMBER_SHEET, psm=11)
+        self.go_home("Lisbon 2026")
+        before = self.state()
+        lisbon_expense_ids = {
+            expense["id"] for expense in self.expenses(before) if expense["ledger_id"] == self.lisbon_id
+        }
+        if len(lisbon_expense_ids) != 2:
+            raise E2EFailure(f"second-group precondition expected two Lisbon expenses, got {len(lisbon_expense_ids)}")
+        entity_ids = {entity["id"] for entity in before["state"]["entities"]}
+
+        tap_text_retry(
+            self.device,
+            "Lisbon 2026",
+            self.ocr_check("Groups", SHEET_TITLE, psm=6),
+            APP_BAR_TITLE,
+            psm=11,
+        )
+        tap_positive_text_retry(
+            self.device,
+            "New group",
+            self.ocr_check("Group name", GROUP_NAME_FIELD, psm=6),
+            SHEET_BOTTOM,
+        )
+        self.device.tap_field("Group name", GROUP_NAME_FIELD, psm=6)
+        self.device.input_text("Weekend")
+        self.device.hide_keyboard()
+        before_create = self.state()
+
+        def created(doc: dict) -> tuple[bool, str]:
+            if len(doc["state"]["ledgers"]) != 2:
+                return False, f"expected two ledgers, got {len(doc['state']['ledgers'])}"
+            weekend = self.ledger(doc, "Weekend")
+            participants = [self.entity_by_id(doc, entity_id)["display_name"] for entity_id in weekend["participants"]]
+            if participants != ["Ana"]:
+                return False, f"Weekend participants expected [Ana], got {participants}"
+            if {entity["id"] for entity in doc["state"]["entities"]} != entity_ids:
+                return False, "second group changed the entity directory"
+            remaining_lisbon = {
+                expense["id"] for expense in self.expenses(doc) if expense["ledger_id"] == self.lisbon_id
+            }
+            if remaining_lisbon != lisbon_expense_ids:
+                return False, "Lisbon expenses changed during Weekend creation"
+            if any(expense["ledger_id"] == weekend["id"] for expense in self.expenses(doc)):
+                return False, "new Weekend group is not expense-free"
+            if doc["state"]["session"]["current_ledger"] != weekend["id"]:
+                return False, "Weekend did not become current"
+            self.weekend_id = weekend["id"]
+            return True, f"Weekend id={weekend['id']}, participants=[Ana], Lisbon expenses preserved={len(remaining_lisbon)}"
+
+        create_detail = self.create_group(
+            self.change_check(before_create, ["ledger.created"], created, "create Weekend")
+        )
+        wait_for(self.ocr_check("Weekend", APP_BAR_TITLE, psm=11), timeout=5.0)
+        self.dismiss_toast()
+        tap_text_retry(
+            self.device,
+            "Weekend",
+            self.ocr_check("Groups", SHEET_TITLE, psm=6),
+            APP_BAR_TITLE,
+            psm=11,
+        )
+        image = self.device.capture("21-groups-sheet.png")
+        find_text(image, "Lisbon 2026", SHEET_BOTTOM, psm=11)
+        find_text(image, "Weekend", SHEET_BOTTOM, psm=11)
+
+        def assert_row_summary(group: str, summary: str) -> None:
+            match = find_text(image, group, SHEET_BOTTOM, psm=11)
+            row_region = (
+                int(image.width * 0.03),
+                max(0, int(match.bbox[3] - 5)),
+                int(image.width * 0.97),
+                min(image.height, int(match.bbox[3] + 170)),
+            )
+            if not ocr_phrase_present(image, summary, row_region):
+                lines = ocr_lines(image, row_region)
+                raise E2EFailure(f"{group} row lacks member summary {summary!r}: {[line.text for line in lines]}")
+
+        assert_row_summary("Lisbon 2026", "Ana Cy Dee")
+        assert_row_summary("Weekend", "Ana")
+
+        before_switch = self.state()
+
+        def switched(doc: dict) -> tuple[bool, str]:
+            if doc["state"]["session"]["current_ledger"] != self.lisbon_id:
+                return False, "Lisbon 2026 did not become current"
+            remaining_lisbon = {
+                expense["id"] for expense in self.expenses(doc) if expense["ledger_id"] == self.lisbon_id
+            }
+            if remaining_lisbon != lisbon_expense_ids:
+                return False, "Lisbon expense IDs changed across group switch"
+            if any(expense["ledger_id"] == self.weekend_id for expense in self.expenses(doc)):
+                return False, "Weekend gained unexpected expenses"
+            if {ledger["display_name"] for ledger in doc["state"]["ledgers"]} != {"Lisbon 2026", "Weekend"}:
+                return False, "both group records are not intact"
+            return True, f"current=Lisbon 2026; both groups intact; Lisbon expense IDs preserved={len(remaining_lisbon)}"
+
+        switch_detail = tap_text_retry(
+            self.device,
+            "Lisbon 2026",
+            self.change_check(before_switch, [], switched, "switch Weekend to Lisbon 2026"),
+            SHEET_BOTTOM,
+            psm=11,
+        )
+        wait_for(self.ocr_check("Lisbon 2026", APP_BAR_TITLE, psm=11), timeout=5.0)
+        return f"{create_detail}; title sheet shows both rows with Ana/Cy/Dee and Ana summaries; {switch_detail}"
+
+    def step_p(self) -> str:
+        doc = self.state()
+        return (
+            "forced save-failure injection SKIP on device as requested; recovery paths are core/shell-tested "
+            f"outside this pixel run; final JSON readable with {len(doc['state']['ledgers'])} groups"
+        )
+
     def run(self) -> int:
         steps = [
             ("a Home renders", self.step_a),
@@ -1190,6 +1994,13 @@ class Acceptance:
             ("g Ledger switch regression", self.step_g),
             ("h Dispute Keep and Delete", self.step_h),
             ("i Restart durability", self.step_i),
+            ("j Create group atomically", self.step_j),
+            ("k Add expense in new group", self.step_k),
+            ("l Add new member atomically", self.step_l),
+            ("m Rename group", self.step_m),
+            ("n Remove member guards", self.step_n),
+            ("o Second group and switch", self.step_o),
+            ("p Recovery smoke scope", self.step_p),
         ]
         for name, step in steps:
             print(f"RUN {name}", flush=True)

@@ -16,19 +16,19 @@ Starting: Intent { cmp=dev.borrowchecker.poc/android.app.NativeActivity }
 Status: ok
 LaunchState: COLD
 Activity: dev.borrowchecker.poc/android.app.NativeActivity
-TotalTime: 306
-WaitTime: 306
+TotalTime: 309
+WaitTime: 321
 Complete
-  mCurrentFocus=Window{d9841ad u0 dev.borrowchecker.poc/android.app.NativeActivity}
+  mCurrentFocus=Window{dfad2b5 u0 dev.borrowchecker.poc/android.app.NativeActivity}
 ==> acceptance
 RUN a Home renders
 PASS a Home renders — OCR Trip/Expenses/Balances/Activity/Lunch and 'You are owed 6.00 EUR'; JSON expenses=1
 RUN b Create equal expense
-PASS b Create equal expense — create equal expense: expenses=2, Dinner id=2ab318ea-6240-473b-bc95-26e3d2042180, amount=18.00, Equal, expense.created=1; header changed to 15.00 EUR
+PASS b Create equal expense — create equal expense: expenses=2, Dinner id=1b0ad612-2cee-483d-8c24-2b82f096ad47, amount=18.00, Equal, expense.created=1; header changed to 15.00 EUR
 RUN c Custom split
-PASS c Custom split — create custom split: Taxi Custom splits Ana=Fixed 20 Bo=Ratio 1/1 id=095fd422-fb36-45e9-9237-f2f392f2f325
+PASS c Custom split — create custom split: Taxi Custom splits Ana=Fixed 20 Bo=Ratio 1/1 id=0e397082-c77f-4d67-983d-2f1700d79edc
 RUN d Edit expense
-PASS d Edit expense — edit equal expense: same id=2ab318ea-6240-473b-bc95-26e3d2042180, desc 'Dinner'->'2Dinner', amount=185.00, expense.updated=1
+PASS d Edit expense — edit equal expense: same id=1b0ad612-2cee-483d-8c24-2b82f096ad47, desc 'Dinner'->'2Dinner', amount=185.00, expense.updated=1
 RUN e Delete expense
 PASS e Delete expense — delete expense: Dinner removed; expenses=2; expense.deleted=1
 RUN f Balances and Activity tabs
@@ -39,4 +39,21 @@ RUN h Dispute Keep and Delete
 PASS h Dispute Keep and Delete — resolve dispute with Keep: Keep applied 'Lunch (conflicting edit)'; expense.updated=1; resolve dispute with Delete: Lunch deleted by dispute; expense.deleted=1; expenses=1
 RUN i Restart durability
 PASS i Restart durability — restart preserved equivalent JSON data; Trip/Taxi visible; expenses=1
+RUN j Create group atomically
+    Ana (you) disabled check present before/after tap (ink area 84/84); locked and preselected
+    staged chip 'Bo' at (528,971); JSON unchanged
+    staged chip 'Cy' at (832,975); JSON unchanged
+PASS j Create group atomically — create Lisbon atomically: one CommittedChange 4ddefa11-263f-4a9b-832f-971f76d4990b / version 1 with 3 event(s) ['entity.added', 'entity.added', 'ledger.created']; ledger=aa1ffdbd-1a5c-4e97-bdd3-73176347c0ad, participants=['Ana', 'Bo', 'Cy'], entities=['Ana', 'Bo', 'Cy'], expenses=0; Home title Lisbon; Ana (you) disabled check present before/after tap (ink area 84/84); locked and preselected
+RUN k Add expense in new group
+PASS k Add expense in new group — create Lunch in Lisbon: one CommittedChange 0e344f7f-5efd-4740-bced-04dd62d70661 / version 2 with 1 event(s) ['expense.created']; Lunch id=850a9bc7-fbf8-491f-8d9f-73eae2208ee9, amount=12.00, Equal splits=['Ana']
+RUN l Add new member atomically
+PASS l Add new member atomically — add Dee atomically: one CommittedChange 8caf4737-ee82-4bd9-9a18-05addb7aa346 / version 3 with 2 event(s) ['entity.added', 'ledger.participant_added']; Dee id=553dadc1-736c-49a8-b9ce-3f6e2c40c722, participants=['Ana', 'Bo', 'Cy', 'Dee'], entity+membership payloads correlated; settings shows Dee
+RUN m Rename group
+PASS m Rename group — rename Lisbon: one CommittedChange 90ef9f15-9935-46da-9d60-881f07b275ac / version 4 with 1 event(s) ['ledger.renamed']; ledger aa1ffdbd-1a5c-4e97-bdd3-73176347c0ad display_name=Lisbon 2026; settings and Home title show Lisbon 2026
+RUN n Remove member guards
+PASS n Remove member guards — create Cy expense: one CommittedChange a838e4c5-3411-4368-a114-acaa0dc8f819 / version 5 with 1 event(s) ['expense.created']; Cy coffee id=795a9ff7-f029-4d22-af05-25e2d3ca06ed, Equal splits=['Ana', 'Cy']; Cy typed expense-reference reason visible; Remove from group has no enabled negative ink; remove unused Bo: one CommittedChange 3beab73c-91d9-489d-982a-c6b13d26b9a0 / version 6 with 1 event(s) ['ledger.participant_removed']; Bo participant removed; entity 495c9d84-ae4d-4817-9d54-ac43239a72ed active; participants=['Ana', 'Cy', 'Dee']; Bo is available in add-member sheet
+RUN o Second group and switch
+PASS o Second group and switch — create Weekend: one CommittedChange 9e899c98-823c-43ea-9952-e5e4cdb599f8 / version 7 with 1 event(s) ['ledger.created']; Weekend id=7482b6ed-d031-4b54-99a7-8c83ead3eaf9, participants=[Ana], Lisbon expenses preserved=2; title sheet shows both rows with Ana/Cy/Dee and Ana summaries; switch Weekend to Lisbon 2026: one CommittedChange 56c021ed-bf3f-4989-812d-900b4ab948a9 / version 8 with 0 event(s) []; current=Lisbon 2026; both groups intact; Lisbon expense IDs preserved=2
+RUN p Recovery smoke scope
+PASS p Recovery smoke scope — forced save-failure injection SKIP on device as requested; recovery paths are core/shell-tested outside this pixel run; final JSON readable with 2 groups
 PASS e2e — all acceptance steps
