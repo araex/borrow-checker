@@ -2,7 +2,7 @@
 
 **Design proposal · Android-first · Slint · Local-only MVP**
 
-> Status: DRAFT v3 — final candidate (2026-12-26). Incorporates Sol#high + Astra#high reviews of v2.
+> Status: DRAFT v3.1 — SOLID (confirmed by Sol + Astra final passes, 2026-12-26). Nits folded in.
 > v1/v2 superseded; see git history. Proposed behavior, not implemented functionality.
 
 **Recommendation:** Home-first navigation, contextual member creation and membership changes that preserve financial history. A first-time user should be able to enter their name → create a group → add friends by name → start recording expenses. No directory visit, invitation flow or configuration wizard.
@@ -125,12 +125,12 @@ A full screen for naming, multiple selections and keyboard space.
 ```
 
 - Focus `Group name` initially. On narrow layouts move the primary action below the form if necessary. Preselect and lock self; other active people start unselected. Chips wrap.
-- `New member` expands the inline editor and focuses `Name`. `Add member` validates and creates a selected **draft chip**, not a persisted person. Explain: `New people are saved when you create the group.`
+- `New member` expands the inline editor and focuses `Name`. `Add member` validates and creates a selected **draft chip**, not a persisted person. Explain: `Only selected new people are saved when you create the group.` (keep the hint visible after the inline editor closes). A deselected staged chip can be reselected; `Edit name` on a staged chip reopens its name without toggling selection.
 - Give staged people temporary IDs. Deselect to exclude, reselect to restore. `Edit name` reopens a staged name for correction without changing its ID or selection. Existing identities are not renamed.
 - Require `Add member` / `Save` or `Cancel` for an open name editor before creating. Never silently drop partial input.
 - Keep the entire management draft transient, outside the serialized session snapshot. Unrelated saves must not persist staged names, temporary IDs or unfinished selections.
 - Back preserves meaningful drafts for this session. Replace `New group` with `Resume new group` on **both** empty Home and the switcher. `Discard draft` clears the staged people too.
-- Duplicate group names are advisory on creation and rename. For exactly one other match, offer `Open existing group` without losing the draft; for multiple matches use the switcher and member summaries.
+- Duplicate group names are advisory on creation and rename. For exactly one other match, offer `Open existing group` without losing the draft; for multiple matches use the switcher and member summaries. On name collisions, disambiguate rows with a secondary detail (creation date; fallback for same-day duplicates), never by internal ID.
 
 ### Creation semantics
 
@@ -177,7 +177,7 @@ Each action saves independently; there is no screen-wide Save.
 
 The scope text and explicit negative action are the confirmation; no second modal. The person remains reusable in other groups. Omit removal for self. For other blocked members disable it and show the core-provided reason as readable text, not just a disabled-control label. Never suggest settling a balance to bypass a historical reference.
 
-On acknowledgment close the sheet if still open, refresh membership and announce the result. On failure retain the saved membership and recovery context. Preserve existing no-confirm expense deletion.
+On acknowledgment close the sheet if still open, refresh membership and announce the result. Focus the sheet heading or `Close` after the action — never the destructive `Remove from group`. If an open expense draft is affected, warn before tapping: `You'll need to update an unfinished expense.` On failure retain the saved membership and recovery context. Preserve existing no-confirm expense deletion.
 
 ### 6.2 Required core removal rule
 
@@ -271,7 +271,7 @@ Use field-level `error`, advisory `warning`, operational `ErrorBanner` and visua
 | Ineligible person / missing group | `{name} is no longer available. Choose another person.` / `This group is no longer available. Choose another group.` + `Choose group`. |
 | Disputed group | `Balances are hidden while a conflict is open` + `Review conflict`. |
 
-**Recovery is persistent.** Show the pending/recovery action inside the active sheet or editor and on the underlying screen after Back, including onboarding and empty Home. `DismissError` hides explanatory detail only; it cannot clear the operation or its sole recovery control. Reopening restores the target and inputs. Retry is single-flight.
+**Recovery is persistent within the running session.** Show the pending/recovery action inside the active sheet or editor and on the underlying screen after Back, including onboarding and empty Home. After process death, reload authoritative storage; do not promise restart recovery of uncommitted transient inputs. `DismissError` hides explanatory detail only; it cannot clear the operation or its sole recovery control. Reopening restores the target and inputs. Retry is single-flight.
 
 On confirmed noncommit allow explicit `Cancel` to retire the frozen operation and return to editable state without losing inputs. Never cancel an unknown outcome as if it failed. After verified commit, confirmed cancellation or successful resynchronization, release the write gate. No permanently blocked retry-only state.
 
@@ -329,6 +329,7 @@ Reuse `entities`, `selected_entity`, `ledgers`, `new_ledger`, `group.participant
 - Lost acknowledgment → lookup finds commit → publish once without another write. Lookup absent at unchanged version permits identical retry. Failed lookup retries checking only.
 - Version mismatch or advanced storage → authoritative re-read → current model/version, preserved intent and actionable error. Revalidation and a subsequent save succeed; no stale overwrite or permanent write lock.
 - Storage adapter tests cover ordered creation and settings batches, atomic rollback, one version bump, distinct envelope IDs, creation links, subsequent rename linking, lost-ack retry, restart and preservation of other groups' records. New group records start empty.
+- The write gate stays engaged during group reads. Confirmed-noncommit `Cancel` may retire only staged writes; legacy optimistic mutations must not be silently rolled back. Add acceptance cases: verified commit followed by a newer storage version (reconcile, no overwrite); failed reconciliation read whose Retry only re-reads.
 - Failed group read preserves the previous title and records. Confirmed selection-save failure keeps the loaded destination; Retry performs only the save. Synchronous and delayed dispatch obey the same outcome guards.
 
 ### Membership safety and disputes
