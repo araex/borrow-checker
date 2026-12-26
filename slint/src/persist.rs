@@ -663,10 +663,8 @@ mod tests {
             ledger_b
         );
         assert_eq!(vm.group.unwrap().expenses[0].description, "in B");
-        assert_eq!(
-            vm.error.as_deref(),
-            Some("Something went wrong. Try again.")
-        );
+        assert_eq!(vm.ledger_load_error.unwrap().ledger_id, ledger_a);
+        assert!(!vm.loading_ledger);
 
         options.fail_ledger_reads = false;
         drive_with_options(

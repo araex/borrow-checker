@@ -1,0 +1,77 @@
+{
+  "page": "editor",
+  "form-amount": "12",
+  "form-description": "Lunch",
+  "form-currency": "EUR",
+  "form-payer": "Ana",
+  "form-payer-id": "20000000-0000-0000-0000-000000000001",
+  "payer-options": [
+    {
+      "id": "20000000-0000-0000-0000-000000000001",
+      "name": "Ana",
+      "initial": "A",
+      "color_index": 0,
+      "checked": true
+    },
+    {
+      "id": "20000000-0000-0000-0000-000000000002",
+      "name": "Bo",
+      "initial": "B",
+      "color_index": 1,
+      "checked": false
+    }
+  ],
+  "equal-split": true,
+  "equal-participants": [
+    {
+      "id": "20000000-0000-0000-0000-000000000001",
+      "name": "Ana",
+      "initial": "A",
+      "color_index": 0,
+      "checked": true
+    },
+    {
+      "id": "20000000-0000-0000-0000-000000000002",
+      "name": "Bo",
+      "initial": "B",
+      "color_index": 1,
+      "checked": true
+    }
+  ],
+  "custom-shares": [
+    {
+      "entity_id": "20000000-0000-0000-0000-000000000001",
+      "name": "Ana",
+      "initial": "A",
+      "color_index": 0,
+      "input": "6"
+    },
+    {
+      "entity_id": "20000000-0000-0000-0000-000000000002",
+      "name": "Bo",
+      "initial": "B",
+      "color_index": 1,
+      "input": "1/2"
+    }
+  ],
+  "save-enabled": false,
+  "save-hint": "Select at least one participant.",
+  "split-summary": "6.00 EUR each",
+  "running-total": "12.00 EUR of 12.00 EUR ✓",
+  "remainder-text": "0.00 EUR remaining",
+  "running-ok": true,
+  "remainder-ok": true,
+  "preview-valid": true,
+  "assigned-ok": true,
+  "split-segments": [
+    {
+      "color_index": 0,
+      "fraction": -0.5
+    },
+    {
+      "color_index": 1,
+      "fraction": 1.5
+    }
+  ],
+  "empty-split": true
+}

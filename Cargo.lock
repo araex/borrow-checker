@@ -612,6 +612,7 @@ dependencies = [
  "cc",
  "chrono",
  "crux_core",
+ "i-slint-backend-testing",
  "serde_json",
  "slint",
  "slint-build",

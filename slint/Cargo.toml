@@ -42,6 +42,11 @@ slint = { version = "=1.19.1", default-features = false, features = [
     "accessibility",
 ] }
 
+[dev-dependencies]
+# Internal Slint crate, pinned to the exact runtime/compiler version so
+# ElementHandle and the generated AppWindow ABI stay in lockstep.
+i-slint-backend-testing = "=1.19.1"
+
 [build-dependencies]
 slint-build.workspace = true
 # used by build.rs only when CARGO_CFG_TARGET_OS=android (host-compiled build script)

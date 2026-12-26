@@ -1,0 +1,17 @@
+{
+  "page": "home",
+  "has-group": true,
+  "disputed": true,
+  "can-resume-draft": true,
+  "group-title": "Trip home",
+  "balance-amount": "Balances are hidden while a conflict is open",
+  "dispute-text": "1 expense needs review",
+  "disputes": [
+    {
+      "expense_id": "30000000-0000-0000-0000-000000000001",
+      "selected": "",
+      "choices": []
+    }
+  ],
+  "balances": []
+}

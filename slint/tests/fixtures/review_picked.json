@@ -1,0 +1,12 @@
+{
+  "page": "review",
+  "review-disputes": [
+    {
+      "expense_id":"30000000-0000-0000-0000-000000000001",
+      "selected":"40000000-0000-0000-0000-000000000001",
+      "choices": [
+        {"version":"40000000-0000-0000-0000-000000000001","author":"Ana","initial":"A","color_index":0,"time":"Dec 25 12:53","summary":"Lunch","amount":"12.00 EUR"}
+      ]
+    }
+  ]
+}

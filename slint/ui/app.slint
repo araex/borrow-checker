@@ -1,247 +1,1467 @@
-import { Button } from "std-widgets.slint";
-import { Theme } from "theme.slint";
-import { EntityEntry, LedgerEntry, LedgerDetailData, ParticipantEntry } from "model.slint";
-import { IdentityPage } from "pages/identity.slint";
-import { LedgersPage } from "pages/ledgers.slint";
-import { LedgerDetailPage } from "pages/ledger_detail.slint";
-import { ExpenseFormPage } from "pages/expense_form.slint";
-import { SettlePage } from "pages/settle.slint";
-import { SettingsPage } from "pages/settings.slint";
+import { Colors, Metrics } from "theme.slint";
+import {
+    ActivityItem, BalanceItem, ChoiceItem, CustomShareItem, DisputeItem,
+    EntityItem, ExpenseItem, LedgerItem, ParticipantItem, SplitSegment
+} from "model.slint";
 
-// Screen ids (mirror of borrowchecker_core::domain::Screen).
-// 0 = Identity, 1 = Ledgers, 2 = LedgerDetail, 3 = ExpenseForm, 4 = Settle, 5 = Settings
+component Body inherits Text {
+    font-size: 14px;
+    color: Colors.ink;
+    wrap: word-wrap;
+    vertical-alignment: center;
+    min-height: 20px;
+}
 
-export component AppWindow inherits Window {
-    title: "BorrowChecker";
-    width: 430px;
-    height: 740px;
-    background: Theme.bg;
+component Small inherits Body {
+    font-size: 12px;
+    color: Colors.muted;
+    min-height: 16px;
+}
 
-    in-out property <int> screen: 0;
-    in-out property <string> toast: "";
+component Heading inherits Body {
+    font-size: 16px;
+    font-weight: 600;
+    min-height: 24px;
+}
 
-    in-out property <[EntityEntry]> entities: [];
-    in-out property <string> selected_entity: "";
-    in-out property <string> selected_entity_name: "";
-    in-out property <[LedgerEntry]> ledgers: [];
-    in-out property <LedgerDetailData> ledger: { id: "", display_name: "", expenses: [], balances: [] };
+// Vector paths only: Android/AOSP must never receive icon font glyphs.
+component Icon inherits Path {
+    in property <string> kind;
+    in property <color> color: Colors.ink;
+    width: 24px;
+    height: 24px;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    fill: root.kind == "caret" ? root.color : #00000000;
+    stroke: root.kind == "caret" ? #00000000 : root.color;
+    stroke-width: root.width / 12;
+    commands: root.kind == "sync" ? "M 19 8 A 8 8 0 1 0 20 12 M 19 8 L 19 3 M 19 8 L 14 8" :
+        root.kind == "expense" ? "M 7 4 L 17 4 Q 20 4 20 7 L 20 17 Q 20 20 17 20 L 7 20 Q 4 20 4 17 L 4 7 Q 4 4 7 4 Z M 12 11 A 1 1 0 1 0 12 13 A 1 1 0 1 0 12 11" :
+        root.kind == "tag" ? "M 20 13 L 13 20 L 4 11 L 4 4 L 11 4 Z M 7 8 A 1 1 0 1 0 9 8 A 1 1 0 1 0 7 8" :
+        root.kind == "back" ? "M 20 12 L 4 12 M 10 6 L 4 12 L 10 18" :
+        root.kind == "caret" ? "M 6 9 L 18 9 L 12 16 Z" :
+        root.kind == "check" ? "M 4 12 L 9 17 L 20 6" :
+        root.kind == "chevron" ? "M 9 5 L 16 12 L 9 19" :
+        root.kind == "x" ? "M 6 6 L 18 18 M 18 6 L 6 18" :
+        root.kind == "warn" ? "M 12 3 L 22 20 L 2 20 Z M 12 9 L 12 14 M 12 16 L 12 17" :
+        root.kind == "plus" ? "M 12 5 L 12 19 M 5 12 L 19 12" :
+        root.kind == "diamond" ? "M 12 3 L 21 12 L 12 21 L 3 12 Z" : "";
+}
 
-    in-out property <bool> draft_editing: false;
-    in-out property <string> draft_description: "";
-    in-out property <string> draft_amount: "";
-    in-out property <[string]> draft_payer_names: [];
-    in-out property <int> draft_payer_index: -1;
-    in-out property <[ParticipantEntry]> draft_participants: [];
-    in-out property <string> draft_error: "";
-
-    in-out property <string> new_ledger_name: "";
-    in-out property <[ParticipantEntry]> new_ledger_participants: [];
-
-    in-out property <[string]> settle_option_names: [];
-    in-out property <int> settle_from_index: -1;
-    in-out property <int> settle_to_index: -1;
-    in-out property <string> settle_amount: "";
-    in-out property <string> settle_error: "";
-
-    in-out property <[EntityEntry]> ledger_participants: [];
-    in-out property <[string]> addable_names: [];
-
-    callback navigate(int);
-    callback select_entity(string);
-    callback add_entity(string);
-    callback open_ledger(string);
-    callback set_new_ledger_name(string);
-    callback toggle_new_ledger_participant(string, bool);
-    callback create_ledger();
-    callback open_expense_form();
-    callback edit_expense(string);
-    callback open_settle();
-    callback set_draft_description(string);
-    callback set_draft_amount(string);
-    callback set_draft_payer_index(int);
-    callback toggle_draft_participant(string, bool);
-    callback submit_expense();
-    callback delete_expense();
-    callback cancel_form();
-    callback set_settle_from_index(int);
-    callback set_settle_to_index(int);
-    callback set_settle_amount(string);
-    callback record_settlement();
-    callback cancel_settle();
-    callback rename_entity(string, string);
-    callback remove_entity(string);
-    callback rename_ledger(string, string);
-    callback add_participant_index(int);
-    callback remove_participant(string);
-    callback reset_user();
-    callback dismiss_toast();
-    callback retry_save();
-    callback retry_load();
-
+component Card inherits Rectangle {
+    in property <length> gap: Metrics.s3;
+    in property <color> card-color: Colors.card;
+    background: root.card-color;
+    border-color: Colors.outline;
+    border-width: 1px;
+    border-radius: Metrics.radius-card;
     VerticalLayout {
-        padding: 0px;
-        spacing: 0px;
+        padding: Metrics.s4;
+        spacing: root.gap;
+        @children
+    }
+}
 
-        if root.toast != "": Rectangle {
-            background: Theme.surface2;
-            height: 40px;
+component Target inherits Rectangle {
+    in property <bool> enabled: true;
+    callback clicked();
+    min-height: Metrics.touch;
+    accessible-role: button;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
+    out property <bool> pressed: touch.pressed;
+    out property <bool> hovered: touch.has-hover || keys.has-focus;
+    forward-focus: keys;
+    keys := FocusScope {
+        enabled: root.enabled;
+        key-pressed(event) => {
+            if event.text == Key.Space || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { if root.enabled { root.clicked(); } }
+    }
+    Rectangle {
+        width: 100%; height: 100%;
+        border-width: keys.has-focus ? 2px : 0px;
+        border-color: Colors.focus;
+        border-radius: Metrics.radius-card;
+        accessible-role: none;
+    }
+}
+
+component Btn inherits Target {
+    in property <string> text;
+    in property <string> leading-icon;
+    in property <string> trailing-icon;
+    in property <bool> leading-icon-visible: true;
+    in property <bool> filled: false;
+    in property <bool> negative: false;
+    in property <bool> chip: false;
+    out property <length> leading-width: root.leading-icon != "" && root.leading-icon-visible ? 14px + (root.text != "" || root.trailing-icon != "" ? Metrics.s1 : 0px) : 0px;
+    out property <length> trailing-width: root.trailing-icon != "" ? 14px + (root.text != "" || (root.leading-icon != "" && root.leading-icon-visible) ? Metrics.s1 : 0px) : 0px;
+    accessible-label: root.text;
+    height: Metrics.touch;
+    preferred-width: label.preferred-width + (root.chip ? 28px : 40px) + root.leading-width + root.trailing-width;
+    Rectangle {
+        property <length> content-width: label.preferred-width + root.leading-width + root.trailing-width;
+        property <length> content-x: (self.width - self.content-width) / 2;
+        y: (root.height - self.height) / 2;
+        width: parent.width;
+        height: root.chip ? 36px : 44px;
+        border-radius: root.chip ? 18px : 22px;
+        border-width: 1px;
+        border-color: !root.enabled ? Colors.outline : root.negative ? Colors.negative : root.filled ? Colors.positive : Colors.outline;
+        background: !root.enabled ? Colors.card : root.negative ? Colors.card : root.filled ? Colors.positive : Colors.card;
+        Rectangle {
+            border-radius: parent.border-radius;
+            background: Colors.ink.with-alpha(root.pressed ? 0.15 : root.hovered ? 0.08 : 0);
+        }
+        label := Text {
+            x: parent.content-x + root.leading-width;
+            y: 0px;
+            width: self.preferred-width;
+            height: parent.height;
+            text: root.text;
+            font-size: 14px;
+            font-weight: 600;
+            color: !root.enabled ? Colors.disabled : root.negative ? Colors.negative : root.filled ? Colors.on-positive : Colors.ink;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        if root.leading-icon != "" && root.leading-icon-visible: Icon {
+            x: parent.content-x;
+            y: (parent.height - self.height) / 2;
+            width: 14px;
+            height: 14px;
+            kind: root.leading-icon;
+            color: label.color;
+        }
+        if root.trailing-icon != "": Icon {
+            x: parent.content-x + parent.content-width - self.width;
+            y: (parent.height - self.height) / 2;
+            width: 14px;
+            height: 14px;
+            kind: root.trailing-icon;
+            color: label.color;
+        }
+    }
+}
+
+component StatusLine inherits Rectangle {
+    in property <string> text;
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.text;
+    in property <bool> status-ok;
+    in property <color> status-color: root.status-ok ? Colors.positive : Colors.negative;
+    in property <bool> show-icon: false;
+    height: max(Metrics.s4, content.preferred-height);
+    content := HorizontalLayout {
+        width: root.width;
+        spacing: Metrics.s1;
+        alignment: start;
+        Small {
+            text: root.text;
+            color: root.status-color;
+            horizontal-stretch: 1;
+        }
+        Icon {
+            kind: root.status-ok ? "check" : "x";
+            color: root.status-color;
+            visible: root.show-icon && root.text != "";
+            width: 12px;
+            height: 12px;
+            horizontal-stretch: 0;
+            vertical-stretch: 0;
+        }
+    }
+}
+
+component PendingBadge inherits Rectangle {
+    in property <int> count;
+    visible: root.count > 0;
+    min-width: 20px;
+    height: 20px;
+    border-radius: 10px;
+    background: Colors.positive;
+    accessible-role: text;
+    accessible-label: root.count + " pending";
+    Text {
+        text: root.count + "";
+        color: Colors.on-positive;
+        font-size: 12px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component Avatar inherits Rectangle {
+    in property <string> name;
+    in property <string> initial;
+    in property <color> avatar-color: Colors.avatar0;
+    width: 40px;
+    height: 40px;
+    border-radius: self.width / 2;
+    background: root.avatar-color;
+    accessible-role: image;
+    accessible-label: root.name;
+    Text {
+        text: root.initial;
+        color: Colors.surface;
+        font-size: 16px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component AppBar inherits Rectangle {
+    in property <string> page;
+    in property <string> title;
+    in property <int> pending;
+    in property <bool> editing;
+    in property <bool> save-enabled;
+    in property <bool> debug: false;
+    callback back-clicked();
+    callback sync-clicked();
+    callback ledger-clicked();
+    callback save-clicked();
+    callback delete-clicked();
+    callback inject-clicked();
+    height: 64px;
+    HorizontalLayout {
+        padding-left: Metrics.s1;
+        padding-right: Metrics.s1;
+        spacing: Metrics.s2;
+        height: 64px;
+        if root.page != "home": Btn {
+            leading-icon: "back";
+            width: Metrics.touch;
+            horizontal-stretch: 0;
+            accessible-label: "Back";
+            clicked => { root.back-clicked(); }
+        }
+        if root.page == "home": Target {
+            horizontal-stretch: 1;
+            accessible-label: "Choose ledger: " + root.title;
+            clicked => { root.ledger-clicked(); }
             HorizontalLayout {
-                padding: 8px;
-                padding-left: 12px;
-                padding-right: 12px;
-                spacing: 8px;
-                Text {
-                    text: root.toast;
-                    color: Theme.text;
-                    vertical-alignment: center;
+                spacing: Metrics.s1;
+                Heading {
+                    text: root.title;
                     horizontal-stretch: 1;
+                    vertical-alignment: center;
+                    overflow: elide;
                 }
-                Button {
-                    text: "✕";
-                    clicked => {
-                        root.dismiss_toast();
+                Icon {
+                    kind: "caret";
+                    color: Colors.ink;
+                    width: 14px;
+                    height: 14px;
+                    vertical-stretch: 0;
+                }
+            }
+        }
+        if root.page != "home": Heading {
+            text: root.title;
+            horizontal-stretch: 1;
+            vertical-alignment: center;
+            overflow: elide;
+            accessible-label: root.title;
+        }
+        if root.page == "home": Target {
+            width: Metrics.touch;
+            horizontal-stretch: 0;
+            accessible-label: "Sync";
+            clicked => { root.sync-clicked(); }
+            Icon {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                kind: "sync";
+                color: Colors.ink;
+                width: 24px;
+                height: 24px;
+            }
+            PendingBadge {
+                x: parent.width - 20px;
+                y: 2px;
+                count: root.pending;
+            }
+        }
+        if root.page == "home" && root.debug: Target {
+            width: Metrics.touch;
+            horizontal-stretch: 0;
+            accessible-label: "Inject test dispute";
+            clicked => { root.inject-clicked(); }
+            Icon {
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                kind: "warn";
+                color: Colors.warning-ink;
+                width: 22px;
+                height: 22px;
+            }
+        }
+        if root.page == "editor": Btn {
+            text: "Save";
+            filled: true;
+            enabled: root.save-enabled;
+            width: 72px;
+            horizontal-stretch: 0;
+            clicked => { root.save-clicked(); }
+        }
+        if root.page == "editor" && root.editing: Btn {
+            text: "Delete expense";
+            negative: true;
+            width: 144px;
+            horizontal-stretch: 0;
+            clicked => { root.delete-clicked(); }
+        }
+    }
+}
+
+component BalanceHeader inherits Rectangle {
+    in property <string> caption;
+    in property <string> amount;
+    in property <int> direction;
+    in property <bool> hidden: false;
+    callback review();
+    // Reserved once for both states: disputed content never pushes tabs down.
+    height: Metrics.header-height;
+    clip: true;
+    accessible-role: groupbox;
+    accessible-label: "Balance header";
+    content := VerticalLayout {
+        width: root.width;
+        height: root.height;
+        padding: Metrics.s4;
+        spacing: Metrics.s2;
+        alignment: center;
+        if root.caption != "": Small {
+            text: root.caption;
+            color: root.direction > 0 ? Colors.positive : root.direction < 0 ? Colors.negative : Colors.muted;
+        }
+        Text {
+            text: root.amount;
+            font-size: root.hidden ? 16px : 30px;
+            font-weight: 600;
+            color: root.hidden ? Colors.warning-ink : root.direction > 0 ? Colors.positive : root.direction < 0 ? Colors.negative : Colors.ink;
+            min-height: 40px;
+            vertical-alignment: center;
+            wrap: word-wrap;
+            accessible-label: root.amount;
+        }
+        if root.hidden: Btn {
+            text: "Review conflict";
+            filled: true;
+            clicked => { root.review(); }
+        }
+    }
+}
+
+component SegmentedControl inherits Rectangle {
+    in property <int> selected;
+    callback tab-selected(index: int);
+    height: 52px;
+    background: Colors.card;
+    border-color: Colors.outline;
+    border-width: 1px;
+    border-radius: 26px;
+    HorizontalLayout {
+        padding: Metrics.s1;
+        spacing: Metrics.s2;
+        for name[index] in ["Expenses", "Balances", "Activity"]: Target {
+            horizontal-stretch: 1;
+            accessible-label: name;
+            accessible-checked: root.selected == index;
+            clicked => { root.tab-selected(index); }
+            Rectangle {
+                border-radius: 20px;
+                background: root.selected == index ? Colors.sheet : Colors.card;
+                border-color: root.selected == index ? Colors.focus : Colors.card;
+                border-width: root.selected == index ? 1px : 0px;
+                Text {
+                    text: name;
+                    color: root.selected == index ? Colors.positive : Colors.muted;
+                    font-size: 14px;
+                    font-weight: root.selected == index ? 600 : 400;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+    }
+}
+
+component ExpenseRow inherits Target {
+    in property <ExpenseItem> item;
+    background: Colors.card;
+    border-color: Colors.outline;
+    border-width: 1px;
+    border-radius: Metrics.radius-card;
+    accessible-label: root.item.description + " · " + root.item.meta + " · " + root.item.total;
+    VerticalLayout {
+        padding: Metrics.s4;
+        spacing: Metrics.s1;
+        HorizontalLayout {
+            spacing: Metrics.s2;
+            Small {
+                text: root.item.date;
+                width: 56px;
+                horizontal-stretch: 0;
+            }
+            Icon {
+                kind: "expense";
+                color: Colors.muted;
+                width: 14px;
+                height: 14px;
+                horizontal-stretch: 0;
+                vertical-stretch: 0;
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: Metrics.s1;
+                Body { text: root.item.description; accessible-label: root.item.description; }
+                Small { text: root.item.meta; accessible-label: root.item.meta; }
+            }
+            Body {
+                text: root.item.total;
+                horizontal-alignment: right;
+                horizontal-stretch: 0;
+                accessible-label: root.item.total;
+            }
+        }
+        Small {
+            text: root.item.share_text;
+            color: root.item.share_lent ? Colors.positive : Colors.negative;
+            horizontal-alignment: right;
+            accessible-label: root.item.share_text;
+        }
+    }
+}
+
+component BalanceRow inherits Rectangle {
+    in property <BalanceItem> item;
+    min-height: 72px;
+    background: Colors.card;
+    border-color: Colors.outline;
+    border-width: 1px;
+    border-radius: Metrics.radius-card;
+    HorizontalLayout {
+        padding: Metrics.s4;
+        spacing: Metrics.s3;
+        Avatar {
+            name: root.item.person;
+            initial: root.item.initial;
+            avatar-color: root.item.avatar_color;
+        }
+        Body {
+            text: root.item.person;
+            horizontal-stretch: 1;
+            overflow: elide;
+            accessible-label: root.item.person;
+        }
+        Body {
+            text: root.item.amount;
+            color: root.item.direction > 0 ? Colors.positive : root.item.direction < 0 ? Colors.negative : Colors.muted;
+            horizontal-alignment: right;
+            horizontal-stretch: 0;
+            accessible-label: root.item.amount;
+        }
+    }
+}
+
+component ActivityRow inherits Rectangle {
+    in property <ActivityItem> item;
+    min-height: 64px;
+    background: Colors.card;
+    border-color: Colors.outline;
+    border-width: 1px;
+    border-radius: Metrics.radius-card;
+    HorizontalLayout {
+        padding: Metrics.s4;
+        spacing: Metrics.s3;
+        Body {
+            text: root.item.text;
+            horizontal-stretch: 1;
+            accessible-label: root.item.text;
+        }
+        PendingBadge {
+            count: root.item.pending ? 1 : 0;
+            accessible-label: "Pending";
+        }
+    }
+}
+
+component Fab inherits Target {
+    width: Metrics.s14;
+    height: Metrics.s14;
+    border-radius: Metrics.s7;
+    background: Colors.positive;
+    accessible-label: "Add expense";
+    Icon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        kind: "plus";
+        color: Colors.on-positive;
+        width: 30px;
+        height: 30px;
+    }
+}
+
+component TextField inherits Rectangle {
+    in property <string> label;
+    in property <string> icon;
+    in property <string> prefix;
+    in property <InputType> input-type: InputType.text;
+    in property <bool> big: false;
+    in property <bool> autofocus: false;
+    in-out property <string> value;
+    callback edited(text: string);
+    height: root.big ? 80px : 64px;
+    horizontal-stretch: 1;
+    forward-focus: editor;
+    init => { if root.autofocus { editor.focus(); } }
+    Rectangle {
+        background: Colors.card;
+        border-color: editor.has-focus ? Colors.focus : Colors.outline;
+        border-width: editor.has-focus ? 2px : 1px;
+        border-radius: Metrics.radius-card;
+        HorizontalLayout {
+            padding-left: Metrics.s4;
+            padding-right: Metrics.s4;
+            padding-top: root.label != "" ? (root.big ? 30px : 22px) : Metrics.s4;
+            padding-bottom: root.label != "" ? 6px : Metrics.s4;
+            spacing: Metrics.s2;
+            Icon {
+                kind: root.icon;
+                visible: root.icon != "";
+                color: Colors.muted;
+                width: 20px;
+                height: 20px;
+                vertical-stretch: 0;
+                horizontal-stretch: 0;
+            }
+            Text {
+                text: root.prefix;
+                visible: root.prefix != "";
+                accessible-role: AccessibleRole.text;
+                accessible-label: root.prefix;
+                color: root.big ? Colors.positive : Colors.muted;
+                font-size: root.big ? 30px : 14px;
+                font-weight: 600;
+                vertical-alignment: center;
+                horizontal-stretch: 0;
+            }
+            editor := TextInput {
+                text <=> root.value;
+                accessible-label: root.label;
+                input-type: root.input-type;
+                single-line: true;
+                font-size: root.big ? 30px : 16px;
+                color: Colors.ink;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                edited => { root.edited(root.value); }
+            }
+        }
+    }
+    Text {
+        text: root.label;
+        visible: root.label != "";
+        x: Metrics.s4;
+        y: 6px;
+        font-size: 12px;
+        color: editor.has-focus ? Colors.focus : Colors.muted;
+        accessible-label: root.label;
+    }
+}
+
+component SplitBar inherits Rectangle {
+    in property <[SplitSegment]> segments: [];
+    height: 16px;
+    border-radius: Metrics.radius-bar;
+    background: Colors.outline;
+    clip: true;
+    accessible-role: image;
+    accessible-label: "Split proportions";
+    HorizontalLayout {
+        spacing: 0px;
+        for segment in root.segments: Rectangle {
+            // Visual-only clamp; exact draft validation remains in core.
+            width: root.width * min(1.0, max(0.0, segment.fraction));
+            height: 100%;
+            background: segment.avatar_color;
+        }
+    }
+}
+
+component DisputeBanner inherits Target {
+    in property <string> text;
+    height: max(Metrics.s14, content.preferred-height);
+    background: Colors.warning-bg;
+    border-color: Colors.outline;
+    border-width: 1px;
+    border-radius: Metrics.radius-card;
+    accessible-label: root.text;
+    content := HorizontalLayout {
+        width: root.width;
+        padding: Metrics.s4;
+        spacing: Metrics.s3;
+        Icon { kind: "warn"; color: Colors.warning-ink; width: 14px; height: 14px; horizontal-stretch: 0; vertical-stretch: 0; }
+        Body { text: root.text; color: Colors.warning-ink; horizontal-stretch: 1; }
+        Icon { kind: "chevron"; color: Colors.warning-ink; width: 14px; height: 14px; horizontal-stretch: 0; vertical-stretch: 0; }
+    }
+}
+
+component ErrorBanner inherits Rectangle {
+    in property <string> text;
+    in property <bool> retry-visible: false;
+    in property <bool> dismissible: true;
+    in property <string> retry-accessible-label: "Retry";
+    callback dismiss();
+    callback retry();
+    height: max(Metrics.s14, content.preferred-height);
+    background: Colors.error-bg;
+    border-color: Colors.error;
+    border-width: 1px;
+    border-radius: Metrics.radius-card;
+    content := VerticalLayout {
+        width: root.width;
+        padding-left: Metrics.s4;
+        padding-right: Metrics.s4;
+        padding-top: Metrics.s2;
+        padding-bottom: Metrics.s2;
+        spacing: Metrics.s2;
+        HorizontalLayout {
+            spacing: Metrics.s3;
+            Icon { kind: "warn"; color: Colors.error; width: 16px; height: 16px; horizontal-stretch: 0; vertical-stretch: 0; }
+            Body { text: root.text; color: Colors.error-ink; horizontal-stretch: 1; accessible-label: root.text; }
+            if root.dismissible: Target {
+                width: Metrics.touch;
+                horizontal-stretch: 0;
+                accessible-label: "Dismiss error";
+                clicked => { root.dismiss(); }
+                Icon {
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    kind: "x";
+                    color: Colors.error-ink;
+                    width: 14px;
+                    height: 14px;
+                }
+            }
+        }
+        if root.retry-visible: Btn {
+            text: "Retry";
+            accessible-label: root.retry-accessible-label;
+            filled: true;
+            clicked => { root.retry(); }
+        }
+    }
+}
+
+component EmptyState inherits Rectangle {
+    in property <string> text;
+    min-height: Metrics.s30;
+    VerticalLayout {
+        padding: Metrics.s6;
+        spacing: Metrics.s2;
+        alignment: center;
+        HorizontalLayout {
+            height: 30px;
+            alignment: center;
+            Icon {
+                kind: "diamond";
+                color: Colors.muted;
+                width: 30px;
+                height: 30px;
+                horizontal-stretch: 0;
+                vertical-stretch: 0;
+            }
+        }
+        Body {
+            text: root.text;
+            color: Colors.muted;
+            horizontal-alignment: center;
+            accessible-label: root.text;
+        }
+    }
+}
+
+component LoadingSpinner inherits Rectangle {
+    in property <bool> reduced-motion: false;
+    width: Metrics.s6;
+    height: Metrics.s6;
+    accessible-role: progress-indicator;
+    accessible-label: "Loading ledger";
+    Rectangle {
+        width: 100%; height: 100%;
+        transform-rotation: root.reduced-motion ? 0deg : mod(animation-tick(), 1s) / 1s * 360deg;
+        Path {
+            width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
+            commands: "M 12 2 A 10 10 0 1 1 2 12";
+            stroke: Colors.positive; stroke-width: 2px; fill: transparent;
+        }
+    }
+}
+
+component BottomSheet inherits Rectangle {
+    in property <string> kind;
+    in property <string> payer;
+    in property <string> payer-id;
+    in property <bool> equal;
+    in property <[ParticipantItem]> payer-options: [];
+    in property <[LedgerItem]> ledgers: [];
+    in property <length> safe-left;
+    in property <length> safe-top;
+    in property <length> safe-right;
+    in property <length> safe-bottom;
+    in property <length> keyboard-height;
+    in property <bool> reduced-motion: false;
+    callback dismiss();
+    callback payer-selected(id: string, name: string);
+    callback mode-selected(equal: bool);
+    callback ledger-selected(id: string);
+    background: Colors.scrim;
+    accessible-role: groupbox;
+    accessible-label: root.kind == "payer" ? "Choose payer" : root.kind == "mode" ? "Choose split mode" : "Choose ledger";
+    TouchArea { clicked => { root.dismiss(); } }
+    sheet-focus := FocusScope {
+        width: 100%; height: 100%;
+        enabled: root.kind != "";
+        Rectangle {
+            x: root.safe-left;
+            y: root.height - max(root.safe-bottom, root.keyboard-height) - self.height;
+            width: root.width - root.safe-left - root.safe-right;
+            height: min(320px, max(0px, root.height - root.safe-top - max(root.safe-bottom, root.keyboard-height) - Metrics.s4));
+            background: Colors.sheet;
+            border-color: Colors.outline;
+            border-width: 1px;
+            border-radius: Metrics.radius-card;
+            clip: true;
+            TouchArea { clicked => { } }
+            VerticalLayout {
+                padding: Metrics.s4;
+                spacing: Metrics.s3;
+                Heading {
+                    text: root.kind == "payer" ? "Choose payer" : root.kind == "mode" ? "Choose split mode" : "Choose ledger";
+                    accessible-label: self.text;
+                }
+                Flickable {
+                    content-width: self.width;
+                    content-height: options.preferred-height;
+                    options := VerticalLayout {
+                        width: parent.width;
+                        height: self.preferred-height;
+                        spacing: Metrics.s2;
+                        if root.kind == "payer": VerticalLayout {
+                            spacing: Metrics.s2;
+                            for option in root.payer-options: Target {
+                                background: Colors.card;
+                                border-color: Colors.outline;
+                                border-width: 1px;
+                                border-radius: Metrics.radius-card;
+                                accessible-label: "Payer " + option.name;
+                                clicked => { root.payer-selected(option.id, option.name); }
+                                HorizontalLayout {
+                                    padding: Metrics.s3;
+                                    spacing: Metrics.s3;
+                                    Avatar {
+                                        name: option.name;
+                                        initial: option.initial;
+                                        avatar-color: option.avatar_color;
+                                    }
+                                    Body { text: option.name; horizontal-stretch: 1; overflow: elide; accessible-label: option.name; }
+                                    Icon { kind: "check"; color: Colors.positive; visible: root.payer-id == option.id; width: 14px; height: 14px; horizontal-stretch: 0; vertical-stretch: 0; }
+                                }
+                            }
+                        }
+                        if root.kind == "mode": VerticalLayout {
+                            spacing: Metrics.s2;
+                            for name[index] in ["Equally", "Custom"]: Target {
+                                background: Colors.card;
+                                border-color: Colors.outline;
+                                border-width: 1px;
+                                border-radius: Metrics.radius-card;
+                                accessible-label: "Mode " + name;
+                                clicked => { root.mode-selected(index == 0); }
+                                HorizontalLayout {
+                                    padding: Metrics.s4;
+                                    spacing: Metrics.s3;
+                                    Body { text: name; horizontal-stretch: 1; }
+                                    Icon { kind: "check"; color: Colors.positive; visible: root.equal == (index == 0); width: 14px; height: 14px; horizontal-stretch: 0; vertical-stretch: 0; }
+                                }
+                            }
+                        }
+                        if root.kind == "ledger": VerticalLayout {
+                            spacing: Metrics.s2;
+                            for ledger in root.ledgers: Target {
+                                background: Colors.card;
+                                border-color: Colors.outline;
+                                border-width: 1px;
+                                border-radius: Metrics.radius-card;
+                                accessible-label: "Ledger " + ledger.name;
+                                clicked => { root.ledger-selected(ledger.id); }
+                                HorizontalLayout {
+                                    padding: Metrics.s4;
+                                    spacing: Metrics.s3;
+                                    Body { text: ledger.name; horizontal-stretch: 1; overflow: elide; accessible-label: ledger.name; }
+                                    Icon { kind: "check"; color: Colors.positive; visible: ledger.current; width: 14px; height: 14px; horizontal-stretch: 0; vertical-stretch: 0; }
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
+    }
+}
 
-        if root.screen == 0: IdentityPage {
-            vertical-stretch: 1;
-            entities: root.entities;
-            select_entity(id) => {
-                root.select_entity(id);
-            }
-            add_entity(name) => {
-                root.add_entity(name);
+component ChoiceRow inherits Target {
+    in property <ChoiceItem> item;
+    in property <bool> checked;
+    min-height: Metrics.s22;
+    accessible-role: radio-button;
+    accessible-label: root.item.author + " · " + root.item.time + " · " + root.item.summary + (root.item.is_deleted ? "" : " · " + root.item.amount);
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    HorizontalLayout {
+        padding: Metrics.s3;
+        spacing: Metrics.s3;
+        Rectangle {
+            width: 28px;
+            horizontal-stretch: 0;
+            Rectangle {
+                width: 22px;
+                height: 22px;
+                border-radius: 11px;
+                border-width: 2px;
+                border-color: root.checked ? Colors.focus : Colors.warning-ink;
+                if root.checked: Rectangle {
+                    width: 12px;
+                    height: 12px;
+                    border-radius: 6px;
+                    background: Colors.positive;
+                }
             }
         }
-        if root.screen == 1: LedgersPage {
-            vertical-stretch: 1;
+        Avatar {
+            name: root.item.author;
+            initial: root.item.initial;
+            avatar-color: root.item.avatar_color;
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: Metrics.s1;
+            Small { text: root.item.author + " · " + root.item.time; color: Colors.warning-ink; accessible-label: root.item.author + " · " + root.item.time; }
+            Body { text: root.item.summary; color: root.item.is_deleted ? Colors.negative : Colors.warning-ink; accessible-label: root.item.summary; }
+        }
+        Body {
+            text: root.item.amount;
+            visible: !root.item.is_deleted;
+            color: Colors.warning-ink;
+            horizontal-alignment: right;
+            horizontal-stretch: 0;
+            accessible-label: root.item.amount;
+        }
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "Trip expenses";
+    preferred-width: 420px;
+    preferred-height: 790px;
+    default-font-size: 14px;
+    background: Colors.surface;
+
+    in-out property <string> page: "onboarding";
+    in-out property <int> tab: 0;
+    in-out property <string> sheet: "";
+    in-out property <int> pending: 0;
+    in-out property <string> error-text: "";
+    in-out property <string> load-error-text: "";
+    in-out property <string> ledger-error-text: "";
+    in-out property <string> ledger-error-id: "";
+    in-out property <bool> loading-ledger: false;
+    in-out property <string> dispute-text: "";
+    in-out property <string> group-title: "Trip";
+    in-out property <string> participant-names: "";
+    in-out property <bool> has-group: false;
+    in-out property <bool> disputed: false;
+    in-out property <bool> can-resume-draft: false;
+    in-out property <[EntityItem]> entities: [];
+    in-out property <string> selected-entity-name: "";
+    in-out property <[LedgerItem]> ledgers: [];
+    in-out property <[ParticipantItem]> participants: [];
+    in-out property <[ExpenseItem]> expenses: [];
+    in-out property <[BalanceItem]> balances: [];
+    in-out property <[ActivityItem]> history: [];
+    in-out property <[DisputeItem]> disputes: [];
+    in-out property <[DisputeItem]> review-disputes: [];
+    in-out property <string> balance-caption: "";
+    in-out property <string> balance-amount: "All settled";
+    in-out property <int> balance-direction: 0;
+
+    in-out property <string> form-description: "";
+    in-out property <string> form-amount: "";
+    in-out property <string> form-currency: "EUR";
+    in-out property <string> form-payer: "Choose payer";
+    in-out property <string> form-payer-id: "";
+    in-out property <[ParticipantItem]> payer-options: [];
+    in-out property <string> editing-version: "";
+    in-out property <bool> editing: false;
+    in-out property <bool> equal-split: true;
+    in-out property <[ParticipantItem]> equal-participants: [];
+    in-out property <[CustomShareItem]> custom-shares: [];
+    in-out property <bool> empty-split: false;
+    in-out property <bool> save-enabled: false;
+    in-out property <string> save-hint: "Select at least one participant.";
+    in-out property <string> editor-error: "";
+    in-out property <string> split-summary: "";
+    in-out property <string> running-total: "";
+    in-out property <string> remainder-text: "";
+    in-out property <bool> running-ok: false;
+    in-out property <bool> remainder-ok: false;
+    in-out property <bool> preview-valid: false;
+    in-out property <bool> assigned-ok: false;
+    in-out property <[SplitSegment]> split-segments: [];
+    in-out property <length> home-scroll-offset: 0px;
+    in-out property <string> last-event: "";
+    in-out property <string> toast: "";
+    in property <bool> debug: false;
+    in property <bool> reduced-motion: false;
+    in property <length> keyboard-height: root.virtual-keyboard-size.height;
+
+    callback sync-clicked();
+    callback add-clicked();
+    callback resume-draft-clicked();
+    callback cancel-clicked();
+    callback review-clicked();
+    callback tab-selected(index: int);
+    callback edit-clicked(version: string);
+    callback save-clicked();
+    callback delete-clicked(version: string);
+    callback dismiss-error();
+    callback retry-save();
+    callback retry-load();
+    callback retry-ledger-load();
+    callback open-payer();
+    callback open-mode();
+    callback open-ledger();
+    callback dismiss-sheet();
+    callback payer-selected(id: string, name: string);
+    callback change-mode(equal: bool);
+    callback ledger-selected(id: string);
+    callback participant-toggled(id: string, checked: bool);
+    callback description-changed(text: string);
+    callback amount-changed(text: string);
+    callback custom-share-changed(id: string, text: string);
+    callback choice-selected(expense-id: string, version: string);
+    callback keep-clicked(expense-id: string, version: string);
+    callback dispute-delete-clicked(expense-id: string);
+    callback revise-clicked(expense-id: string, version: string);
+    callback select-entity(id: string);
+    callback add-entity(name: string);
+    callback inject-test-dispute();
+    callback dismiss-toast();
+    callback back-pressed() -> bool;
+
+    function record-event(name: string) {
+        root.last-event = name;
+    }
+
+    function show-sheet(kind: string) {
+        root.sheet = kind;
+    }
+
+    function close-sheet() {
+        root.sheet = "";
+    }
+
+    function select-tab(index: int) {
+        root.tab = index;
+        root.tab-selected(index);
+    }
+
+    back-pressed => {
+        if root.sheet != "" {
+            root.close-sheet();
+            root.dismiss-sheet();
+            true
+        } else if root.page == "onboarding" || root.page == "home" {
+            false
+        } else {
+            root.cancel-clicked();
+            true
+        }
+    }
+
+    changed page => {
+        root.sheet = "";
+    }
+
+    back_scope := FocusScope {
+        width: 100%; height: 100%;
+        key-pressed(event) => {
+            if event.text == Key.Back {
+                return root.back-pressed() ? accept : reject;
+            }
+            return reject;
+        }
+        content := FocusScope {
+            width: 100%; height: 100%;
+            enabled: root.sheet == "";
+            global-banners := VerticalLayout {
+                x: root.safe-area-insets.left;
+                y: root.safe-area-insets.top;
+                width: root.width - root.safe-area-insets.left - root.safe-area-insets.right;
+                height: self.preferred-height;
+                spacing: 0px;
+                if root.loading-ledger: Rectangle {
+                    height: Metrics.touch;
+                    background: Colors.card;
+                    HorizontalLayout {
+                        padding-left: Metrics.s4;
+                        padding-right: Metrics.s4;
+                        spacing: Metrics.s3;
+                        LoadingSpinner { reduced-motion: root.reduced-motion; }
+                        Text {
+                            text: "Loading ledger…";
+                            color: Colors.muted;
+                            font-size: 14px;
+                            vertical-alignment: center;
+                            accessible-label: "Loading ledger…";
+                        }
+                    }
+                }
+                if root.error-text != "": ErrorBanner {
+                    text: root.error-text;
+                    retry-visible: true;
+                    dismissible: true;
+                    retry-accessible-label: "Retry save";
+                    dismiss => { root.record-event("dismiss_error"); root.dismiss-error(); }
+                    retry => { root.record-event("retry_save"); root.retry-save(); }
+                }
+                if root.load-error-text != "": ErrorBanner {
+                    text: root.load-error-text;
+                    retry-visible: true;
+                    dismissible: false;
+                    retry-accessible-label: "Retry load";
+                    retry => { root.record-event("retry_load"); root.retry-load(); }
+                }
+                if root.ledger-error-text != "": ErrorBanner {
+                    text: root.ledger-error-text;
+                    retry-visible: true;
+                    dismissible: false;
+                    retry-accessible-label: "Retry ledger load";
+                    retry => { root.record-event("retry_ledger_load"); root.retry-ledger-load(); }
+                }
+
+            }
+
+                if root.page == "onboarding": Flickable {
+                    x: root.safe-area-insets.left;
+                    y: root.safe-area-insets.top + global-banners.height;
+                    width: root.width - self.x - root.safe-area-insets.right;
+                    height: root.height - self.y - max(root.safe-area-insets.bottom, root.keyboard-height);
+                    content-height: onboarding-body.preferred-height + Metrics.s8;
+                    onboarding-body := VerticalLayout {
+                        width: parent.width;
+                        padding: Metrics.s6;
+                        spacing: Metrics.s4;
+                        Heading {
+                            text: "Who are you?";
+                            font-size: 30px;
+                            accessible-label: "Who are you?";
+                        }
+                        Body {
+                            text: "Pick your name to continue, or create a new member.";
+                            color: Colors.muted;
+                        }
+                        if root.entities.length == 0: EmptyState {
+                            text: "No members yet — create the first one below.";
+                        }
+                        for entity in root.entities: Target {
+                            background: Colors.card;
+                            border-color: Colors.outline;
+                            border-width: 1px;
+                            border-radius: Metrics.radius-card;
+                            accessible-label: entity.name + (entity.removed ? " (removed)" : "");
+                            enabled: !entity.removed;
+                            clicked => { root.record-event("select_entity"); root.select-entity(entity.id); }
+                            HorizontalLayout {
+                                padding: Metrics.s3;
+                                spacing: Metrics.s3;
+                                Avatar {
+                                    name: entity.name;
+                                    initial: entity.initial;
+                                    avatar-color: entity.avatar_color;
+                                }
+                                Body {
+                                    text: entity.name + (entity.removed ? " (removed)" : "");
+                                    color: entity.removed ? Colors.disabled : Colors.ink;
+                                    horizontal-stretch: 1;
+                                    overflow: elide;
+                                    accessible-label: entity.name;
+                                }
+                                if entity.selected: Icon {
+                                    kind: "check";
+                                    color: Colors.positive;
+                                    width: 18px;
+                                    height: 18px;
+                                }
+                            }
+                        }
+                        Heading { text: "New member"; }
+                        new-name := TextField {
+                            label: "Display name";
+                            value <=> root.new-member-name;
+                        }
+                        Btn {
+                            text: "Create member";
+                            filled: true;
+                            enabled: root.new-member-name != "";
+                            clicked => {
+                                root.record-event("add_entity");
+                                root.add-entity(root.new-member-name);
+                                root.new-member-name = "";
+                            }
+                        }
+                    }
+                }
+
+                if root.page == "home": home-scroll := Flickable {
+                    x: root.safe-area-insets.left;
+                    y: root.safe-area-insets.top + global-banners.height;
+                    width: root.width - self.x - root.safe-area-insets.right;
+                    height: root.height - self.y - max(root.safe-area-insets.bottom, root.keyboard-height);
+                    content-width: self.width;
+                    content-height: home-body.preferred-height + Metrics.s22;
+                    content-y <=> root.home-scroll-offset;
+                    home-body := VerticalLayout {
+                        x: (home-scroll.width - self.width) / 2;
+                        y: Metrics.s4;
+                        width: min(600px, home-scroll.width - 32px);
+                        height: self.preferred-height;
+                        padding-bottom: Metrics.s22;
+                        spacing: Metrics.s4;
+                        home-app-bar := AppBar {
+                            page: "home";
+                            title: root.group-title;
+                            pending: root.pending;
+                            debug: root.debug;
+                            sync-clicked => { root.record-event("sync"); root.sync-clicked(); }
+                            ledger-clicked => { root.record-event("open_ledger"); root.show-sheet("ledger"); root.open-ledger(); }
+                            inject-clicked => { root.record-event("inject_test_dispute"); root.inject-test-dispute(); }
+                        }
+                        if !root.has-group: EmptyState { text: "No groups yet."; }
+                        if root.has-group: VerticalLayout {
+                            spacing: Metrics.s4;
+                            HorizontalLayout {
+                                spacing: Metrics.s2;
+                                height: Metrics.touch;
+                                for participant in root.participants: Avatar {
+                                    name: participant.name;
+                                    initial: participant.initial;
+                                    avatar-color: participant.avatar_color;
+                                }
+                                Body {
+                                    text: root.participant-names;
+                                    color: Colors.muted;
+                                    horizontal-stretch: 1;
+                                    overflow: elide;
+                                    accessible-label: root.participant-names;
+                                }
+                            }
+                            if root.can-resume-draft: Btn {
+                                text: "Resume draft";
+                                filled: true;
+                                clicked => { root.record-event("resume_draft"); root.resume-draft-clicked(); }
+                            }
+                            BalanceHeader {
+                                caption: root.balance-caption;
+                                amount: root.balance-amount;
+                                direction: root.balance-direction;
+                                hidden: root.disputed;
+                                review => { root.record-event("review_dispute"); root.review-clicked(); }
+                            }
+                            SegmentedControl {
+                                selected: root.tab;
+                                tab-selected(index) => { root.record-event("tab"); root.select-tab(index); }
+                            }
+                            if root.disputes.length > 0: DisputeBanner {
+                                text: root.dispute-text;
+                                clicked => { root.record-event("review_dispute"); root.review-clicked(); }
+                            }
+                            if root.tab == 0: VerticalLayout {
+                                spacing: Metrics.s3;
+                                if root.expenses.length == 0: EmptyState { text: "No expenses yet — tap + to add one"; }
+                                for expense in root.expenses: ExpenseRow {
+                                    item: expense;
+                                    clicked => { root.record-event("edit_expense"); root.edit-clicked(expense.version); }
+                                }
+                            }
+                            if root.tab == 1: VerticalLayout {
+                                spacing: Metrics.s3;
+                                if root.disputed: Card {
+                                    Small { text: "Balances are hidden while a conflict is open"; color: Colors.warning-ink; accessible-label: "Balances are hidden while a conflict is open"; }
+                                    Btn { text: "Review conflict"; filled: true; clicked => { root.record-event("review_dispute"); root.review-clicked(); } }
+                                }
+                                if !root.disputed && root.balances.length == 0: EmptyState { text: "All settled"; }
+                                for balance in root.balances: BalanceRow {
+                                    item: balance;
+                                    visible: !root.disputed;
+                                }
+                            }
+                            if root.tab == 2: VerticalLayout {
+                                spacing: Metrics.s3;
+                                if root.history.length == 0: EmptyState { text: "No activity yet."; }
+                                for entry in root.history: ActivityRow { item: entry; }
+                            }
+                        }
+                    }
+                }
+
+                if root.page == "editor": editor-scroll := Flickable {
+                    x: root.safe-area-insets.left;
+                    y: root.safe-area-insets.top + global-banners.height;
+                    width: root.width - self.x - root.safe-area-insets.right;
+                    height: root.height - self.y - max(root.safe-area-insets.bottom, root.keyboard-height);
+                    content-width: self.width;
+                    content-height: editor-body.preferred-height + Metrics.s8;
+                    editor-body := VerticalLayout {
+                        x: (editor-scroll.width - self.width) / 2;
+                        y: Metrics.s4;
+                        width: min(600px, editor-scroll.width - 32px);
+                        height: self.preferred-height;
+                        spacing: Metrics.s4;
+                        AppBar {
+                            page: "editor";
+                            title: root.editing ? "Edit expense" : "Add expense";
+                            editing: root.editing;
+                                            back-clicked => { root.record-event("cancel_form"); root.cancel-clicked(); }
+                            save-clicked => { root.record-event("submit_expense"); root.save-clicked(); }
+                            delete-clicked => { root.record-event("delete_expense"); root.delete-clicked(root.editing-version); }
+                        }
+                        if root.editor-error != "": ErrorBanner {
+                            text: root.editor-error;
+                            dismissible: false;
+                        }
+                        TextField {
+                            label: "Amount in " + root.form-currency;
+                            prefix: root.form-currency;
+                            input-type: InputType.decimal;
+                            big: true;
+                            autofocus: true;
+                            value <=> root.form-amount;
+                            edited(text) => { root.record-event("set_draft_amount"); root.amount-changed(text); }
+                        }
+                        TextField {
+                            label: "Description";
+                            icon: "tag";
+                            value <=> root.form-description;
+                            edited(text) => { root.record-event("set_draft_description"); root.description-changed(text); }
+                        }
+                        VerticalLayout {
+                            spacing: Metrics.s2;
+                            accessible-role: groupbox;
+                            accessible-label: "Paid by " + root.form-payer + " and split " + (root.equal-split ? "equally" : "custom");
+                            HorizontalLayout {
+                                spacing: Metrics.s2;
+                                Body { text: "Paid by"; horizontal-stretch: 0; vertical-alignment: center; }
+                                payer-button := Btn {
+                                    text: root.form-payer;
+                                    trailing-icon: "caret";
+                                    chip: true;
+                                    horizontal-stretch: 0;
+                                    accessible-label: "Paid by " + root.form-payer;
+                                    clicked => { root.record-event("open_payer"); root.show-sheet("payer"); root.open-payer(); }
+                                }
+                            }
+                            HorizontalLayout {
+                                alignment: start;
+                                spacing: Metrics.s2;
+                                Body { text: "and split"; horizontal-stretch: 0; vertical-alignment: center; }
+                                mode-button := Btn {
+                                    text: root.equal-split ? "equally" : "custom";
+                                    trailing-icon: "caret";
+                                    chip: true;
+                                    horizontal-stretch: 0;
+                                    accessible-label: "and split " + (root.equal-split ? "equally" : "custom");
+                                    clicked => { root.record-event("open_mode"); root.show-sheet("mode"); root.open-mode(); }
+                                }
+                            }
+                        }
+                        if root.equal-split: VerticalLayout {
+                            spacing: Metrics.s3;
+                            accessible-role: groupbox;
+                            accessible-label: "Split equally";
+                            HorizontalLayout {
+                                spacing: Metrics.s2;
+                                for participant in root.equal-participants: Btn {
+                                    text: participant.name;
+                                    leading-icon: "check";
+                                    leading-icon-visible: participant.checked;
+                                    chip: true;
+                                    filled: participant.checked;
+                                    horizontal-stretch: 1;
+                                    accessible-label: participant.name;
+                                    clicked => {
+                                        participant.checked = !participant.checked;
+                                        root.participant-toggled(participant.id, participant.checked);
+                                    }
+                                }
+                            }
+                            SplitBar {
+                                width: min(600px, editor-scroll.width - 32px);
+                                segments: root.split-segments;
+                            }
+                            Small { text: root.split-summary; color: Colors.ink; accessible-label: root.split-summary; }
+                            StatusLine { text: root.running-total; status-ok: root.running-ok; }
+                            if root.empty-split: Small { text: root.save-hint; color: Colors.error; accessible-label: root.save-hint; }
+                        }
+                        if !root.equal-split: VerticalLayout {
+                            spacing: Metrics.s3;
+                            accessible-role: groupbox;
+                            accessible-label: "Custom split";
+                            for share in root.custom-shares: TextField {
+                                label: share.name + " share";
+                                value <=> share.input;
+                                edited(text) => { root.record-event("set_custom_share"); root.custom-share-changed(share.entity_id, text); }
+                            }
+                            Small {
+                                text: "Leave blank to exclude. Enter an amount (20 = " + root.form-currency + " 20.00) or a ratio (1/2 = half the remainder).";
+                                accessible-label: self.text;
+                            }
+                            StatusLine { text: root.remainder-text; status-ok: root.remainder-ok; }
+                        }
+                    }
+                }
+
+                if root.page == "review": review-scroll := Flickable {
+                    x: root.safe-area-insets.left;
+                    y: root.safe-area-insets.top + global-banners.height;
+                    width: root.width - self.x - root.safe-area-insets.right;
+                    height: root.height - self.y - max(root.safe-area-insets.bottom, root.keyboard-height);
+                    content-width: self.width;
+                    content-height: review-body.preferred-height + Metrics.s8;
+                    review-body := VerticalLayout {
+                        x: (review-scroll.width - self.width) / 2;
+                        y: Metrics.s4;
+                        width: min(600px, review-scroll.width - 32px);
+                        height: self.preferred-height;
+                        spacing: Metrics.s4;
+                        AppBar {
+                            page: "review";
+                            title: "Conflict review";
+                            back-clicked => { root.record-event("cancel_review"); root.cancel-clicked(); }
+                        }
+                        if root.review-disputes.length == 0: EmptyState { text: "No conflicts open"; }
+                        for dispute in root.review-disputes: Card {
+                            gap: Metrics.s2;
+                            card-color: Colors.warning-bg;
+                            for choice in dispute.choices: ChoiceRow {
+                                item: choice;
+                                checked: choice.version == dispute.selected;
+                                clicked => { root.record-event("pick_dispute"); root.choice-selected(dispute.expense_id, choice.version); }
+                            }
+                            Btn {
+                                text: "Keep this version";
+                                filled: true;
+                                enabled: dispute.selected != "" && !dispute.selected_is_deleted;
+                                clicked => { root.record-event("resolve_keep"); root.keep-clicked(dispute.expense_id, dispute.selected); }
+                            }
+                            Btn {
+                                text: "Revise instead";
+                                enabled: dispute.selected != "" && !dispute.selected_is_deleted;
+                                clicked => { root.record_event("revise_dispute"); root.revise-clicked(dispute.expense_id, dispute.selected); }
+                            }
+                            Btn {
+                                text: "Delete expense";
+                                negative: true;
+                                enabled: true;
+                                clicked => { root.record-event("resolve_delete"); root.dispute-delete-clicked(dispute.expense_id); }
+                            }
+                        }
+                    }
+                }
+        }
+
+        if root.toast != "": Rectangle {
+            x: root.safe-area-insets.left + Metrics.s4;
+            y: root.safe-area-insets.top + global-banners.height + Metrics.s2;
+            width: root.width - root.safe-area-insets.left - root.safe-area-insets.right - 2 * Metrics.s4;
+            height: max(Metrics.touch, toast-content.preferred-height);
+            background: Colors.sheet;
+            border-color: Colors.outline;
+            border-width: 1px;
+            border-radius: Metrics.radius-card;
+            toast-content := HorizontalLayout {
+                width: parent.width;
+                padding: Metrics.s3;
+                spacing: Metrics.s2;
+                Body { text: root.toast; horizontal-stretch: 1; accessible-label: root.toast; }
+                Target {
+                    width: Metrics.touch;
+                    accessible-label: "Dismiss notification";
+                    clicked => { root.toast = ""; root.dismiss-toast(); }
+                    Icon { kind: "x"; color: Colors.ink; width: 16px; height: 16px; }
+                }
+            }
+        }
+
+        if root.page == "home" && root.has-group: Fab {
+            enabled: root.sheet == "";
+            x: root.width - root.safe-area-insets.right - self.width - Metrics.s4;
+            y: root.height - max(root.safe-area-insets.bottom, root.keyboard-height) - self.height - Metrics.s4;
+            clicked => { root.record-event("open_expense_form"); root.add-clicked(); }
+        }
+
+        if root.sheet != "": BottomSheet {
+            width: root.width;
+            height: root.height;
+            kind: root.sheet;
+            payer: root.form-payer;
+            payer-id: root.form-payer-id;
+            equal: root.equal-split;
+            payer-options: root.payer-options;
             ledgers: root.ledgers;
-            new_ledger_name: root.new_ledger_name;
-            new_ledger_participants: root.new_ledger_participants;
-            open_ledger(id) => {
-                root.open_ledger(id);
+            safe-left: root.safe-area-insets.left;
+            safe-top: root.safe-area-insets.top;
+            safe-right: root.safe-area-insets.right;
+            safe-bottom: root.safe-area-insets.bottom;
+            keyboard-height: root.keyboard-height;
+            reduced-motion: root.reduced-motion;
+            dismiss => { root.close-sheet(); root.record-event("dismiss_sheet"); root.dismiss-sheet(); }
+            payer-selected(id, name) => {
+                root.form-payer-id = id;
+                root.form-payer = name;
+                root.close-sheet();
+                root.record-event("set_draft_payer");
+                root.payer-selected(id, name);
             }
-            set_new_ledger_name(name) => {
-                root.set_new_ledger_name(name);
+            mode-selected(equal) => {
+                root.equal-split = equal;
+                root.close-sheet();
+                root.record-event("set_draft_split_mode");
+                root.change-mode(equal);
             }
-            toggle_new_ledger_participant(id, checked) => {
-                root.toggle_new_ledger_participant(id, checked);
-            }
-            create_ledger() => {
-                root.create_ledger();
-            }
-            go_settings() => {
-                root.navigate(5);
-            }
-        }
-        if root.screen == 2: LedgerDetailPage {
-            vertical-stretch: 1;
-            ledger: root.ledger;
-            go_ledgers() => {
-                root.navigate(1);
-            }
-            go_settings() => {
-                root.navigate(5);
-            }
-            open_expense_form() => {
-                root.open_expense_form();
-            }
-            edit_expense(id) => {
-                root.edit_expense(id);
-            }
-            open_settle() => {
-                root.open_settle();
-            }
-        }
-        if root.screen == 3: ExpenseFormPage {
-            vertical-stretch: 1;
-            editing: root.draft_editing;
-            description: root.draft_description;
-            amount: root.draft_amount;
-            payer_names: root.draft_payer_names;
-            payer_index: root.draft_payer_index;
-            participants: root.draft_participants;
-            error: root.draft_error;
-            set_description(text) => {
-                root.set_draft_description(text);
-            }
-            set_amount(text) => {
-                root.set_draft_amount(text);
-            }
-            set_payer_index(idx) => {
-                root.set_draft_payer_index(idx);
-            }
-            toggle_participant(id, checked) => {
-                root.toggle_draft_participant(id, checked);
-            }
-            submit() => {
-                root.submit_expense();
-            }
-            delete() => {
-                root.delete_expense();
-            }
-            cancel() => {
-                root.cancel_form();
-            }
-        }
-        if root.screen == 4: SettlePage {
-            vertical-stretch: 1;
-            option_names: root.settle_option_names;
-            from_index: root.settle_from_index;
-            to_index: root.settle_to_index;
-            amount: root.settle_amount;
-            error: root.settle_error;
-            set_from_index(idx) => {
-                root.set_settle_from_index(idx);
-            }
-            set_to_index(idx) => {
-                root.set_settle_to_index(idx);
-            }
-            set_amount(text) => {
-                root.set_settle_amount(text);
-            }
-            confirm() => {
-                root.record_settlement();
-            }
-            cancel() => {
-                root.cancel_settle();
-            }
-        }
-        if root.screen == 5: SettingsPage {
-            vertical-stretch: 1;
-            entities: root.entities;
-            selected_entity: root.selected_entity;
-            selected_entity_name: root.selected_entity_name;
-            current_ledger_id: root.ledger.id;
-            current_ledger_name: root.ledger.display_name;
-            ledger_participants: root.ledger_participants;
-            addable_names: root.addable_names;
-            go_back() => {
-                root.navigate(2);
-            }
-            add_entity(name) => {
-                root.add_entity(name);
-            }
-            rename_entity(id, name) => {
-                root.rename_entity(id, name);
-            }
-            remove_entity(id) => {
-                root.remove_entity(id);
-            }
-            rename_ledger(id, name) => {
-                root.rename_ledger(id, name);
-            }
-            add_participant_index(idx) => {
-                root.add_participant_index(idx);
-            }
-            remove_participant(entity_id) => {
-                root.remove_participant(entity_id);
-            }
-            reset_user() => {
-                root.reset_user();
+            ledger-selected(id) => {
+                root.close-sheet();
+                root.record-event("open_ledger");
+                root.ledger-selected(id);
             }
         }
     }
+
+    in-out property <string> new-member-name: "";
 }

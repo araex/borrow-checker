@@ -1,0 +1,12 @@
+{
+  "page": "onboarding",
+  "error-text": "Couldn't save locally — the change wasn't saved. Try again.",
+  "load-error-text": "Something went wrong. Try again.",
+  "ledger-error-text": "Something went wrong. Try again.",
+  "ledger-error-id": "10000000-0000-0000-0000-000000000001",
+  "new-member-name": "New person",
+  "entities": [
+    {"id":"20000000-0000-0000-0000-000000000001","name":"Ana","initial":"A","color_index":0,"selected":false},
+    {"id":"20000000-0000-0000-0000-000000000002","name":"Bo","initial":"B","color_index":1,"selected":false}
+  ]
+}

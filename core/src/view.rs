@@ -33,6 +33,14 @@ pub struct LedgerSummaryVm {
     pub is_current: bool,
 }
 
+/// A failed on-demand ledger read. The last good ledger remains in `group`;
+/// this typed error lets the frontend offer RetryLedgerLoad without confusing
+/// it with a startup load or a persistence failure.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LedgerLoadErrorVm {
+    pub ledger_id: Uuid,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ParticipantOptionVm {
     pub id: Uuid,
@@ -171,6 +179,12 @@ pub struct EditorVm {
     pub assigned_text: String,
     pub remainder_text: String,
     pub bar: Vec<BarSegmentVm>,
+    /// Whether the draft's amount/share inputs form a valid preview. This is
+    /// independent of `can_save`, which only describes participant selection.
+    pub preview_valid: bool,
+    /// Whether the exact assigned amount equals the exact total. Display
+    /// rounding never participates in this comparison.
+    pub assigned_ok: bool,
     pub can_save: bool,
     pub save_hint: String,
     pub error: Option<String>,
@@ -213,6 +227,8 @@ pub struct ViewModel {
     pub pending: u32,
     pub error: Option<String>,
     pub load_error: Option<String>,
+    pub ledger_load_error: Option<LedgerLoadErrorVm>,
+    pub loading_ledger: bool,
     pub entities: Vec<EntityVm>,
     pub selected_entity: Option<Uuid>,
     pub selected_entity_name: String,
@@ -220,6 +236,9 @@ pub struct ViewModel {
     pub new_ledger: NewLedgerVm,
     pub group: Option<GroupVm>,
     pub editor: EditorVm,
+    /// A draft left by navigating away from the editor. The outer option is
+    /// the affordance; the inner option is the editing expense (None = new).
+    pub draft_open: Option<Option<Uuid>>,
     /// All open disputes in the current ledger.
     pub disputes: Vec<DisputeVm>,
     /// The dispute selected for the conflict-review screen.
@@ -603,6 +622,42 @@ struct EditorPreviews {
     assigned_text: String,
     remainder_text: String,
     bar: Vec<BarSegmentVm>,
+    preview_valid: bool,
+    assigned_ok: bool,
+}
+
+/// PoC-compatible empty/invalid amount preview. Keep one zero-width segment
+/// per participant so the track and avatar colors remain stable while every
+/// proportion is exactly zero. No currency-formatted placeholder is invented.
+fn invalid_amount_previews(
+    draft: &ExpenseDraft,
+    equal_participants: &[ParticipantVm],
+    custom_shares: &[CustomShareVm],
+) -> EditorPreviews {
+    let bar = match draft.split_mode {
+        SplitMode::Equal => equal_participants
+            .iter()
+            .map(|participant| BarSegmentVm {
+                color_index: participant.color_index,
+                fraction: 0.0,
+            })
+            .collect(),
+        SplitMode::Custom => custom_shares
+            .iter()
+            .map(|share| BarSegmentVm {
+                color_index: share.color_index,
+                fraction: 0.0,
+            })
+            .collect(),
+    };
+    EditorPreviews {
+        each_text: "— each".to_string(),
+        assigned_text: "— of —".to_string(),
+        remainder_text: "— remaining".to_string(),
+        bar,
+        preview_valid: false,
+        assigned_ok: false,
+    }
 }
 
 fn editor_previews(
@@ -622,12 +677,7 @@ fn editor_previews(
                 .filter(|participant| participant.checked)
                 .collect();
             let Some(total) = total else {
-                return EditorPreviews {
-                    each_text: "— each".to_string(),
-                    assigned_text: "— of —".to_string(),
-                    remainder_text: String::new(),
-                    bar: Vec::new(),
-                };
+                return invalid_amount_previews(draft, equal_participants, custom_shares);
             };
             if picked.is_empty() {
                 return EditorPreviews {
@@ -639,6 +689,10 @@ fn editor_previews(
                     ),
                     remainder_text: String::new(),
                     bar: Vec::new(),
+                    // A valid amount is still a valid equal-split preview;
+                    // participant selection is deliberately left to can_save.
+                    preview_valid: true,
+                    assigned_ok: false,
                 };
             }
             let count = BigInt::from(picked.len() as u64);
@@ -663,16 +717,13 @@ fn editor_previews(
                         fraction,
                     })
                     .collect(),
+                preview_valid: true,
+                assigned_ok: true,
             }
         }
         SplitMode::Custom => {
             let Some(total) = total else {
-                return EditorPreviews {
-                    each_text: String::new(),
-                    assigned_text: "— of —".to_string(),
-                    remainder_text: "— remaining".to_string(),
-                    bar: Vec::new(),
-                };
+                return invalid_amount_previews(draft, equal_participants, custom_shares);
             };
             let mut kinds = Vec::new();
             for share in custom_shares {
@@ -685,6 +736,8 @@ fn editor_previews(
                             assigned_text: "— of —".to_string(),
                             remainder_text: message,
                             bar: Vec::new(),
+                            preview_valid: false,
+                            assigned_ok: false,
                         };
                     }
                 }
@@ -751,6 +804,10 @@ fn editor_previews(
                 ),
                 remainder_text: format!("{} remaining", approximate_amount(&remainder, currency)),
                 bar,
+                preview_valid: valid,
+                // This comparison is exact and intentionally independent of
+                // whether ratio/fixed-share validation accepted the draft.
+                assigned_ok: allocated == total,
             }
         }
     }
@@ -830,6 +887,8 @@ fn build_editor(model: &Model) -> EditorVm {
         assigned_text: previews.assigned_text,
         remainder_text: previews.remainder_text,
         bar: previews.bar,
+        preview_valid: previews.preview_valid,
+        assigned_ok: previews.assigned_ok,
         can_save,
         save_hint: if can_save {
             String::new()
@@ -968,12 +1027,25 @@ pub fn build(model: &Model) -> ViewModel {
             .collect(),
     };
 
+    let draft_open = if model.session.draft_ledger.is_some()
+        && model.session.draft_ledger == model.session.current_ledger
+    {
+        model.session.draft_open
+    } else {
+        None
+    };
+
     ViewModel {
         screen,
         nav: screen.nav_tab(),
         pending: 0,
         error: model.session.error.clone(),
         load_error: model.session.load_error.clone(),
+        ledger_load_error: model
+            .session
+            .failed_ledger
+            .map(|ledger_id| LedgerLoadErrorVm { ledger_id }),
+        loading_ledger: model.session.pending_ledger.is_some(),
         selected_entity: model.session.selected_entity,
         selected_entity_name,
         entities,
@@ -981,6 +1053,7 @@ pub fn build(model: &Model) -> ViewModel {
         new_ledger,
         group,
         editor: build_editor(model),
+        draft_open,
         disputes,
         dispute_review,
         settle: build_settle(model),

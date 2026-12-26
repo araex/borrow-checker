@@ -1,0 +1,65 @@
+{
+  "page": "home",
+  "has-group": true,
+  "group-title": "Trip home",
+  "participant-names": "Ana · Bo",
+  "participants": [
+    {
+      "id": "20000000-0000-0000-0000-000000000001",
+      "name": "Ana",
+      "initial": "A",
+      "color_index": 0
+    },
+    {
+      "id": "20000000-0000-0000-0000-000000000002",
+      "name": "Bo",
+      "initial": "B",
+      "color_index": 1
+    }
+  ],
+  "ledgers": [
+    {
+      "id": "10000000-0000-0000-0000-000000000001",
+      "name": "Trip home",
+      "current": true
+    },
+    {
+      "id": "10000000-0000-0000-0000-000000000002",
+      "name": "Second",
+      "current": false
+    }
+  ],
+  "balance-amount": "You are owed 6.00 EUR",
+  "balance-direction": 1,
+  "pending": 2,
+  "debug": true,
+  "expenses": [
+    {
+      "version": "30000000-0000-0000-0000-000000000001",
+      "date": "Dec 25",
+      "description": "Lunch",
+      "total": "12.00 EUR",
+      "meta": "Ana paid · split equally",
+      "share_text": "you lent 6.00 EUR",
+      "share_lent": true
+    }
+  ],
+  "balances": [
+    {
+      "person": "Bo",
+      "amount": "-6.00 EUR",
+      "direction": -1,
+      "color_index": 1,
+      "initial": "B"
+    }
+  ],
+  "history": [
+    {
+      "actor": "Ana",
+      "verb": "added",
+      "summary": "Lunch · 12.00 EUR",
+      "text": "Ana · added · Lunch · 12.00 EUR",
+      "pending": true
+    }
+  ]
+}

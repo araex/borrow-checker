@@ -1,51 +1,89 @@
-// View-model structs mirrored from borrowchecker-core's ViewModel.
-// UUIDs travel as strings; the shell parses them back.
+// Display models mirrored from core/src/view.rs. UUIDs/version IDs are opaque
+// strings. Colors and initials are derived by the host from VM color_index and
+// names; formatted amounts/dates are never parsed back into editor inputs.
 
-export struct EntityEntry {
-    id: string,
-    display_name: string,
-    removed: bool,
-    is_selected: bool,
-}
-
-export struct LedgerEntry {
-    id: string,
-    display_name: string,
-    is_current: bool,
-}
-
-export struct ShareEntry {
-    entity_name: string,
-    amount_text: string,
-}
-
-export struct ExpenseEntry {
-    id: string,
+export struct ExpenseItem {
+    version: string,
+    date: string,
+    payer: string,
     description: string,
-    amount_text: string,
-    currency: string,
-    paid_by_name: string,
-    datetime_text: string,
-    shares: [ShareEntry],
+    total: string,
+    meta: string,
+    share_text: string,
+    share_lent: bool,
+    approximate: bool,
 }
 
-export struct BalanceEntry {
-    entity_name: string,
-    currency: string,
-    exact_text: string,
-    payable_text: string,
-    is_negative: bool,
+export struct BalanceItem {
+    person: string,
+    amount: string,
+    // PoC direction: positive = 1, negative = -1, neutral = 0.
+    direction: int,
+    avatar_color: color,
+    initial: string,
 }
 
-export struct LedgerDetailData {
+export struct ActivityItem {
+    actor: string,
+    verb: string,
+    summary: string,
+    text: string,
+    pending: bool,
+}
+
+export struct ChoiceItem {
+    version: string,
+    author: string,
+    time: string,
+    amount: string,
+    summary: string,
+    avatar_color: color,
+    initial: string,
+    is_deleted: bool,
+}
+
+export struct DisputeItem {
+    expense_id: string,
+    choices: [ChoiceItem],
+    selected: string,
+    // Host-computed from the picked ChoiceVm: true only for a deletion version.
+    selected_is_deleted: bool,
+}
+
+export struct ParticipantItem {
     id: string,
-    display_name: string,
-    expenses: [ExpenseEntry],
-    balances: [BalanceEntry],
-}
-
-export struct ParticipantEntry {
-    id: string,
-    display_name: string,
+    name: string,
+    initial: string,
+    avatar_color: color,
     checked: bool,
+}
+
+export struct CustomShareItem {
+    entity_id: string,
+    name: string,
+    initial: string,
+    avatar_color: color,
+    input: string,
+}
+
+export struct SplitSegment {
+    avatar_color: color,
+    // Invalid drafts may emit out-of-range values. The UI clamps only this
+    // visual proportion; core retains exact validation and preview flags.
+    fraction: float,
+}
+
+export struct LedgerItem {
+    id: string,
+    name: string,
+    current: bool,
+}
+
+export struct EntityItem {
+    id: string,
+    name: string,
+    initial: string,
+    avatar_color: color,
+    removed: bool,
+    selected: bool,
 }
