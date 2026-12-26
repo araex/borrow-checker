@@ -1,0 +1,42 @@
+{
+  "page": "group-new",
+  "new-group-name": "Lisbon",
+  "new-group-can-create": true,
+  "has-new-group-draft": true,
+  "new-group-members-hint": "Choose who shares expenses in this group.",
+  "new-group-selection-hint": "Only selected new people are saved when you create the group.",
+  "new-group-duplicate-message": "A group named Lisbon already exists.",
+  "new-group-duplicate-open-id": "10000000-0000-0000-0000-000000000009",
+  "new-group-participants": [
+    {
+      "id": "20000000-0000-0000-0000-000000000001",
+      "name": "Ana",
+      "label": "Ana (you)",
+      "initial": "A",
+      "color_index": 0,
+      "checked": true,
+      "locked": true,
+      "is_self": true
+    },
+    {
+      "id": "20000000-0000-0000-0000-000000000002",
+      "name": "Bo",
+      "label": "Bo",
+      "initial": "B",
+      "color_index": 1,
+      "checked": false,
+      "locked": false,
+      "is_self": false
+    }
+  ],
+  "staged-people": [
+    {
+      "id": "50000000-0000-0000-0000-000000000001",
+      "name": "Cy",
+      "initial": "C",
+      "color_index": 2,
+      "checked": true,
+      "edit_label": "Edit name for Cy"
+    }
+  ]
+}

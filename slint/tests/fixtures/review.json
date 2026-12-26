@@ -1,0 +1,54 @@
+{
+  "page": "review",
+  "review-disputes": [
+    {
+      "expense_id": "30000000-0000-0000-0000-000000000001",
+      "selected": "",
+      "choices": [
+        {
+          "version": "40000000-0000-0000-0000-000000000001",
+          "author": "Ana",
+          "initial": "A",
+          "color_index": 0,
+          "time": "Dec 25 12:53",
+          "summary": "Lunch",
+          "amount": "12.00 EUR"
+        },
+        {
+          "version": "40000000-0000-0000-0000-000000000002",
+          "author": "Bo",
+          "initial": "B",
+          "color_index": 1,
+          "time": "Dec 25 12:54",
+          "summary": "Dinner",
+          "amount": "10.00 EUR"
+        },
+        {
+          "version": "40000000-0000-0000-0000-000000000003",
+          "author": "Ana",
+          "initial": "A",
+          "color_index": 0,
+          "time": "Dec 25 12:55",
+          "summary": "Deleted",
+          "amount": "",
+          "is_deleted": true
+        }
+      ]
+    },
+    {
+      "expense_id": "30000000-0000-0000-0000-000000000002",
+      "selected": "",
+      "choices": [
+        {
+          "version": "40000000-0000-0000-0000-000000000004",
+          "author": "Bo",
+          "initial": "B",
+          "color_index": 1,
+          "time": "Dec 26 09:30",
+          "summary": "Second expense",
+          "amount": "13.00 EUR"
+        }
+      ]
+    }
+  ]
+}

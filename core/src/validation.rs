@@ -1,0 +1,671 @@
+//! Validation rules per `docs/spec/features.md`: every shared change is
+//! checked before saving; on failure the error is returned and nothing is
+//! saved. Error strings are the UI copy from `docs/spec/ui-copy.md` — plain
+//! language, say what failed and what to do next.
+
+use std::collections::BTreeSet;
+use std::str::FromStr;
+
+use bigdecimal::BigDecimal;
+use chrono::{DateTime, Utc};
+use num_bigint::BigInt;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::Model;
+use crate::accounting::MAX_DECIMAL_SCALE;
+use crate::domain::{
+    CustomShareDraft, Entity, Expense, ExpenseDraft, Ledger, Ratio, Split, SplitKind, SplitMode,
+    StagedPerson,
+};
+
+/// Why a member cannot be removed from the currently loaded group. The
+/// predicate and the command share this type; frontends never infer eligibility.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RemoveBlockReason {
+    GroupNotLoaded,
+    NotActiveMember,
+    SelfMember,
+    LastActiveMember,
+    OpenDispute,
+    ExpenseReference,
+    SettlementReference,
+}
+
+/// Currencies selectable in this milestone (no FX yet).
+pub const SUPPORTED_CURRENCIES: &[&str] = &["EUR"];
+/// Largest accepted expense/settlement amount in currency units.
+pub const MAX_AMOUNT: &str = "1000000000000.00";
+fn amount_too_large(amount: &BigDecimal) -> bool {
+    let (_, scale) = amount.as_bigint_and_scale();
+    !(-MAX_DECIMAL_SCALE..=MAX_DECIMAL_SCALE).contains(&scale)
+        || amount > &BigDecimal::from_str(MAX_AMOUNT).expect("valid maximum amount")
+}
+
+fn is_whole_payment_unit(amount: &BigDecimal) -> bool {
+    let cents = crate::accounting::exact_decimal(amount) * BigInt::from(100);
+    cents.denom() == &BigInt::from(1)
+}
+
+fn payment_unit_error(currency: &str) -> String {
+    // Interim copy choice for the whole-cent rule in docs/spec/accounting.md.
+    format!("The amount must be a whole number of {currency} cents.")
+}
+
+/// Entity display names are non-empty and unique within the group
+/// (tombstones included, so history stays unambiguous).
+pub fn validate_entity_name(
+    entities: &[Entity],
+    name: &str,
+    ignore: Option<Uuid>,
+) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Name must not be empty".to_string());
+    }
+    if entities
+        .iter()
+        .any(|e| Some(e.id) != ignore && e.display_name == name)
+    {
+        return Err(format!("The name '{name}' is already taken"));
+    }
+    Ok(name.to_string())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PersonNameError {
+    Empty,
+    Existing(String),
+    Included(String),
+    Staged(String),
+    Reserved(String),
+}
+
+impl PersonNameError {
+    pub fn copy(&self) -> String {
+        match self {
+            PersonNameError::Empty => "Enter a name.".to_string(),
+            PersonNameError::Existing(name) => {
+                format!("{name} already exists. Choose them from the list.")
+            }
+            PersonNameError::Included(name) => {
+                format!("{name} is already in this group.")
+            }
+            PersonNameError::Staged(name) => format!("{name} is already selected."),
+            PersonNameError::Reserved(name) => {
+                format!("{name} belonged to a removed person. Choose another name.")
+            }
+        }
+    }
+}
+
+/// Validate a new person against active people, tombstones and other staged
+/// chips. Matching is trimmed and exact/case-sensitive; case-distinct names
+/// remain valid. `ignore` is the staged chip being edited, never an entity ID.
+pub fn validate_staged_person_name(
+    model: &Model,
+    ledger_id: Option<Uuid>,
+    staged: &[StagedPerson],
+    name: &str,
+    ignore: Option<Uuid>,
+) -> Result<String, PersonNameError> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(PersonNameError::Empty);
+    }
+    if let Some(entity) = model
+        .entities
+        .iter()
+        .find(|entity| entity.display_name == name)
+    {
+        if entity.removed {
+            return Err(PersonNameError::Reserved(name.to_string()));
+        }
+        if ledger_id.is_some_and(|ledger_id| {
+            model
+                .ledgers
+                .iter()
+                .find(|ledger| ledger.id == ledger_id)
+                .is_some_and(|ledger| ledger.participants.contains(&entity.id))
+        }) {
+            return Err(PersonNameError::Included(name.to_string()));
+        }
+        return Err(PersonNameError::Existing(name.to_string()));
+    }
+    if staged
+        .iter()
+        .any(|person| Some(person.temp_id) != ignore && person.name == name)
+    {
+        return Err(PersonNameError::Staged(name.to_string()));
+    }
+    Ok(name.to_string())
+}
+
+/// Ledger participants must be existing, non-removed group entities.
+pub fn validate_participants(model: &Model, participants: &[Uuid]) -> Result<(), String> {
+    if participants.is_empty() {
+        return Err("Pick at least one participant".to_string());
+    }
+    for p in participants {
+        let Some(entity) = model.entities.iter().find(|e| e.id == *p) else {
+            return Err("Unknown participant".to_string());
+        };
+        if entity.removed {
+            return Err(format!(
+                "'{}' was removed from the group",
+                entity.display_name
+            ));
+        }
+    }
+    let mut dedup = participants.to_vec();
+    dedup.sort();
+    dedup.dedup();
+    if dedup.len() != participants.len() {
+        return Err("Duplicate participants".to_string());
+    }
+    Ok(())
+}
+
+/// Parse one custom-share input: blank = excluded, "1/2" = ratio, "20" = fixed
+/// amount in the expense currency.
+pub(crate) fn parse_share_input(input: &str, currency: &str) -> Result<Option<SplitKind>, String> {
+    let t = input.trim();
+    if t.is_empty() {
+        return Ok(None);
+    }
+    if let Some((num, den)) = t.split_once('/') {
+        let num = BigInt::from_str(num.trim())
+            .map_err(|_| format!("'{t}' is not a valid ratio — use e.g. 1/2"))?;
+        let den = BigInt::from_str(den.trim())
+            .map_err(|_| format!("'{t}' is not a valid ratio — use e.g. 1/2"))?;
+        return Ok(Some(SplitKind::Ratio(Ratio::new(num, den)?)));
+    }
+    let amount = BigDecimal::from_str(t)
+        .map_err(|_| format!("'{t}' is not a valid amount or ratio — use 20 or 1/2"))?;
+    if amount <= 0 {
+        return Err(format!("'{t}' must be positive"));
+    }
+    if amount_too_large(&amount) {
+        return Err("The amount is too large.".to_string());
+    }
+    if !is_whole_payment_unit(&amount) {
+        return Err(payment_unit_error(currency));
+    }
+    Ok(Some(SplitKind::Fixed(amount)))
+}
+
+/// Build the splits for a draft, validating the exact totals per
+/// docs/spec/accounting.md#allocating-shares and the ui-copy error messages.
+fn build_splits(
+    draft: &ExpenseDraft,
+    ledger: &Ledger,
+    total: &BigDecimal,
+) -> Result<(Vec<Split>, SplitMode), String> {
+    // Payer and split membership are independent: the payer may be outside
+    // the split (ui-screen-data invariant).
+    let members: Vec<Uuid> = ledger.participants.clone();
+    match draft.split_mode {
+        SplitMode::Equal => {
+            let picked: Vec<Uuid> = draft
+                .split_among
+                .iter()
+                .copied()
+                .filter(|p| members.contains(p))
+                .collect();
+            if picked.is_empty() {
+                // Save is disabled in the UI; this is the fallback error.
+                return Err("Select at least one participant.".to_string());
+            }
+            let n = picked.len();
+            let ratio = Ratio::equal_share(n)?;
+            Ok((
+                picked
+                    .into_iter()
+                    .map(|entity_id| Split {
+                        entity_id,
+                        kind: SplitKind::Ratio(ratio.clone()),
+                    })
+                    .collect(),
+                SplitMode::Equal,
+            ))
+        }
+        SplitMode::Custom => {
+            let mut splits: Vec<Split> = Vec::new();
+            for share in &draft.custom {
+                if !members.contains(&share.entity_id) {
+                    continue;
+                }
+                if let Some(kind) = parse_share_input(&share.input, &draft.currency)? {
+                    splits.push(Split {
+                        entity_id: share.entity_id,
+                        kind,
+                    });
+                }
+            }
+            if splits.is_empty() {
+                return Err("Select at least one participant.".to_string());
+            }
+            // Exact checks on the exact values — never on rounded previews.
+            let fixed_sum: BigDecimal = splits
+                .iter()
+                .filter_map(|s| match &s.kind {
+                    SplitKind::Fixed(f) => Some(f.clone()),
+                    _ => None,
+                })
+                .fold(BigDecimal::from(0), |a, b| a + b);
+            let has_ratio = splits.iter().any(|s| matches!(s.kind, SplitKind::Ratio(_)));
+            if has_ratio {
+                if fixed_sum >= *total {
+                    return Err(
+                        "The fixed shares already cover the total. Remove some or leave a remainder."
+                            .to_string(),
+                    );
+                }
+                let ratio_sum: Ratio = splits
+                    .iter()
+                    .filter_map(|s| match &s.kind {
+                        SplitKind::Ratio(r) => Some(r.clone()),
+                        _ => None,
+                    })
+                    .try_fold(
+                        // Zero start bypasses `Ratio::new` (positive-only);
+                        // every partial sum after a real ratio is positive.
+                        Ratio {
+                            numerator: BigInt::from(0),
+                            denominator: BigInt::from(1),
+                        },
+                        |acc, r| {
+                            Ratio::new(
+                                acc.numerator * r.denominator.clone()
+                                    + r.numerator * acc.denominator.clone(),
+                                acc.denominator * r.denominator,
+                            )
+                        },
+                    )?;
+                let one = Ratio::new(BigInt::from(1), BigInt::from(1)).unwrap();
+                if ratio_sum != one {
+                    return Err(format!(
+                        "The ratios add up to {}, but must total 1. Adjust them.",
+                        ratio_sum
+                    ));
+                }
+            } else if fixed_sum != *total {
+                return Err(format!(
+                    "Fixed shares add up to {}, but the total is {}. Make them match exactly.",
+                    crate::accounting::format_display(&fixed_sum, &draft.currency).0,
+                    crate::accounting::format_display(total, &draft.currency).0,
+                ));
+            }
+            Ok((splits, SplitMode::Custom))
+        }
+    }
+}
+
+/// Evaluate local member removal in the required order. Only the currently
+/// loaded group's records are inspected; references in other groups cannot
+/// block this operation and unloaded groups are never guessed about.
+pub fn remove_block_reason(
+    model: &Model,
+    ledger_id: Uuid,
+    entity_id: Uuid,
+) -> Option<RemoveBlockReason> {
+    let ledger = model.ledgers.iter().find(|ledger| ledger.id == ledger_id);
+    if model.session.current_ledger != Some(ledger_id)
+        || model.session.records_loaded_for != Some(ledger_id)
+        || ledger.is_none()
+    {
+        return Some(RemoveBlockReason::GroupNotLoaded);
+    }
+    let ledger = ledger.expect("checked above");
+    let entity = model.entities.iter().find(|entity| entity.id == entity_id);
+    if !ledger.participants.contains(&entity_id) || entity.is_some_and(|entity| entity.removed) {
+        return Some(RemoveBlockReason::NotActiveMember);
+    }
+    if entity.is_none() {
+        return Some(RemoveBlockReason::NotActiveMember);
+    }
+    if model.session.selected_entity == Some(entity_id) {
+        return Some(RemoveBlockReason::SelfMember);
+    }
+    let active: BTreeSet<Uuid> = ledger
+        .participants
+        .iter()
+        .copied()
+        .filter(|id| {
+            model
+                .entities
+                .iter()
+                .any(|entity| entity.id == *id && !entity.removed)
+        })
+        .collect();
+    if active.len() <= 1 {
+        return Some(RemoveBlockReason::LastActiveMember);
+    }
+    if model
+        .session
+        .disputes
+        .iter()
+        .any(|dispute| dispute.ledger_id == ledger_id)
+    {
+        return Some(RemoveBlockReason::OpenDispute);
+    }
+    if model.expenses.iter().any(|expense| {
+        expense.ledger_id == ledger_id
+            && (expense.paid_by == entity_id
+                || expense
+                    .splits
+                    .iter()
+                    .any(|split| split.entity_id == entity_id))
+    }) {
+        return Some(RemoveBlockReason::ExpenseReference);
+    }
+    if model.settlements.iter().any(|settlement| {
+        settlement.ledger_id == ledger_id
+            && (settlement.from == entity_id || settlement.to == entity_id)
+    }) {
+        return Some(RemoveBlockReason::SettlementReference);
+    }
+    None
+}
+
+pub fn remove_block_reason_copy(reason: RemoveBlockReason, name: &str) -> String {
+    match reason {
+        RemoveBlockReason::GroupNotLoaded => {
+            "This group is no longer available. Choose another group.".to_string()
+        }
+        RemoveBlockReason::NotActiveMember => {
+            format!("{name} is no longer an active member of this group.")
+        }
+        RemoveBlockReason::SelfMember => "You can't remove yourself from this group.".to_string(),
+        RemoveBlockReason::LastActiveMember => {
+            "A group needs at least one active member.".to_string()
+        }
+        RemoveBlockReason::OpenDispute => {
+            "Resolve the open conflict before removing members.".to_string()
+        }
+        RemoveBlockReason::ExpenseReference => {
+            format!("{name} is included in an expense in this group.")
+        }
+        RemoveBlockReason::SettlementReference => {
+            format!("{name} is included in a settlement in this group.")
+        }
+    }
+}
+
+/// Return the first field-level membership error in an open draft. Payer,
+/// equal selections and every custom row are checked in both modes, including
+/// inactive selections and blank rows, so switching modes cannot hide a removed
+/// person or bypass explicit repair.
+pub fn draft_membership_error(
+    model: &Model,
+    ledger_id: Uuid,
+    draft: &ExpenseDraft,
+) -> Option<String> {
+    let ledger = model.ledgers.iter().find(|ledger| ledger.id == ledger_id)?;
+    let active: BTreeSet<Uuid> = ledger
+        .participants
+        .iter()
+        .copied()
+        .filter(|id| {
+            model
+                .entities
+                .iter()
+                .any(|entity| entity.id == *id && !entity.removed)
+        })
+        .collect();
+    let name = |id: Uuid| {
+        model
+            .entities
+            .iter()
+            .find(|entity| entity.id == id)
+            .map(|entity| entity.display_name.as_str())
+            .unwrap_or("Unknown member")
+    };
+    if let Some(payer) = draft.paid_by.filter(|id| !active.contains(id)) {
+        return Some(format!(
+            "{} is no longer in this group. Choose another payer.",
+            name(payer)
+        ));
+    }
+    if let Some(id) = draft
+        .split_among
+        .iter()
+        .copied()
+        .find(|id| !active.contains(id))
+    {
+        return Some(format!(
+            "{} is no longer in this group. Review the split before saving.",
+            name(id)
+        ));
+    }
+    if let Some(share) = draft
+        .custom
+        .iter()
+        .find(|share| !active.contains(&share.entity_id))
+    {
+        return Some(format!(
+            "{} is no longer in this group. Review the split before saving.",
+            name(share.entity_id)
+        ));
+    }
+    None
+}
+
+/// Build and validate an expense from the editor draft.
+pub fn build_expense(
+    model: &Model,
+    ledger_id: Uuid,
+    expense_id: Uuid,
+    draft: &ExpenseDraft,
+    preserve_datetime: Option<DateTime<Utc>>,
+) -> Result<Expense, String> {
+    let ledger = model
+        .ledgers
+        .iter()
+        .find(|l| l.id == ledger_id)
+        .ok_or_else(|| "This group is no longer available. Choose another group.".to_string())?;
+
+    let paid_by = draft.paid_by.ok_or_else(|| "Choose who paid".to_string())?;
+    let payer = model.entities.iter().find(|entity| entity.id == paid_by);
+    if !ledger.participants.contains(&paid_by) || payer.is_some_and(|entity| entity.removed) {
+        let name = payer
+            .map(|entity| entity.display_name.as_str())
+            .unwrap_or("Unknown member");
+        return Err(format!(
+            "{name} is no longer in this group. Choose another payer."
+        ));
+    }
+    if payer.is_none() {
+        return Err("Unknown member is no longer in this group. Choose another payer.".to_string());
+    }
+
+    // Only the active mode's membership is validated. The inactive mode's
+    // inputs are kept so switching modes never discards the user's work.
+    let split_participants: Vec<Uuid> = match draft.split_mode {
+        SplitMode::Equal => draft.split_among.clone(),
+        SplitMode::Custom => draft.custom.iter().map(|c| c.entity_id).collect(),
+    };
+    let mut unique_participants = BTreeSet::new();
+    if split_participants
+        .iter()
+        .any(|id| !unique_participants.insert(*id))
+    {
+        return Err("Duplicate participant in the split.".to_string());
+    }
+    for p in split_participants {
+        let entity = model.entities.iter().find(|entity| entity.id == p);
+        if !ledger.participants.contains(&p) || entity.is_some_and(|entity| entity.removed) {
+            let name = entity
+                .map(|entity| entity.display_name.as_str())
+                .unwrap_or("Unknown member");
+            return Err(format!(
+                "{name} is no longer in this group. Review the split before saving."
+            ));
+        }
+        if entity.is_none() {
+            return Err(
+                "Unknown member is no longer in this group. Review the split before saving."
+                    .to_string(),
+            );
+        }
+    }
+
+    let currency = draft.currency.trim().to_string();
+    if !SUPPORTED_CURRENCIES.contains(&currency.as_str()) {
+        return Err(format!("Unsupported currency '{currency}'"));
+    }
+
+    let amount_text = draft.amount_text.trim();
+    let amount = BigDecimal::from_str(amount_text)
+        .map_err(|_| format!("The amount must be a positive number in {currency}."))?;
+    if amount <= 0 {
+        return Err(format!(
+            "The amount must be a positive number in {currency}."
+        ));
+    }
+    if amount_too_large(&amount) {
+        return Err("The amount is too large.".to_string());
+    }
+
+    let (splits, split_mode) = build_splits(draft, ledger, &amount)?;
+
+    // Time: the draft's RFC 3339 when valid, else now; an edit without a
+    // changed time keeps the original timestamp.
+    let datetime = if draft.datetime_text.trim().is_empty() {
+        preserve_datetime.unwrap_or_else(Utc::now)
+    } else {
+        DateTime::parse_from_rfc3339(draft.datetime_text.trim())
+            .map_err(|_| "The time must look like 2026-12-25 12:53".to_string())?
+            .with_timezone(&Utc)
+    };
+
+    Ok(Expense {
+        id: expense_id,
+        ledger_id,
+        description: draft.description.trim().to_string(),
+        paid_by,
+        amount,
+        currency,
+        datetime,
+        splits,
+        split_mode,
+    })
+}
+
+/// Validate a settlement: payer and receiver are distinct, non-removed
+/// participants of the ledger, and the amount is a positive decimal in the
+/// ledger's currency (same-currency only in this milestone — no FX).
+pub fn validate_settlement(
+    model: &Model,
+    ledger: &Ledger,
+    from: Uuid,
+    to: Uuid,
+    amount_text: &str,
+) -> Result<(BigDecimal, String), String> {
+    if from == to {
+        return Err("Payer and receiver must differ".to_string());
+    }
+    for p in [from, to] {
+        if !ledger.participants.contains(&p) {
+            return Err("Payer and receiver must be participants of the group".to_string());
+        }
+        if model
+            .entities
+            .iter()
+            .find(|e| e.id == p)
+            .is_some_and(|e| e.removed)
+        {
+            return Err("Removed members cannot settle new payments".to_string());
+        }
+    }
+    let currency = ledger_currency(model, ledger.id);
+    let amount = BigDecimal::from_str(amount_text.trim())
+        .map_err(|_| format!("The amount must be a positive number in {currency}."))?;
+    if amount <= 0 {
+        return Err(format!(
+            "The amount must be a positive number in {currency}."
+        ));
+    }
+    if amount_too_large(&amount) {
+        return Err("The amount is too large.".to_string());
+    }
+    if !is_whole_payment_unit(&amount) {
+        return Err(payment_unit_error(&currency));
+    }
+    Ok((amount, currency))
+}
+
+/// Validate an existing snapshot with the same rules as editor input. This is
+/// used before applying a conflict version or injecting the e2e fixture.
+pub fn validate_expense(model: &Model, expense: &Expense) -> Result<(), String> {
+    let ledger = model
+        .ledgers
+        .iter()
+        .find(|ledger| ledger.id == expense.ledger_id)
+        .ok_or_else(|| "This group is no longer available. Choose another group.".to_string())?;
+    let mut split_ids = BTreeSet::new();
+    if expense
+        .splits
+        .iter()
+        .any(|split| !split_ids.insert(split.entity_id))
+    {
+        return Err("Duplicate participant in the split.".to_string());
+    }
+    let mut custom: Vec<CustomShareDraft> = ledger
+        .participants
+        .iter()
+        .map(|entity_id| CustomShareDraft {
+            entity_id: *entity_id,
+            input: String::new(),
+        })
+        .collect();
+    for split in &expense.splits {
+        let input = match &split.kind {
+            SplitKind::Fixed(amount) => amount.to_string(),
+            SplitKind::Ratio(ratio) => ratio.to_string(),
+        };
+        if let Some(share) = custom
+            .iter_mut()
+            .find(|share| share.entity_id == split.entity_id)
+        {
+            share.input = input;
+        } else {
+            custom.push(CustomShareDraft {
+                entity_id: split.entity_id,
+                input,
+            });
+        }
+    }
+    let draft = ExpenseDraft {
+        description: expense.description.clone(),
+        amount_text: expense.amount.to_string(),
+        currency: expense.currency.clone(),
+        datetime_text: expense.datetime.to_rfc3339(),
+        paid_by: Some(expense.paid_by),
+        split_mode: expense.split_mode,
+        split_among: expense.splits.iter().map(|split| split.entity_id).collect(),
+        custom,
+        error: None,
+    };
+    let rebuilt = build_expense(
+        model,
+        expense.ledger_id,
+        expense.id,
+        &draft,
+        Some(expense.datetime),
+    )?;
+    if rebuilt.splits != expense.splits {
+        return Err("That conflict version is no longer valid.".to_string());
+    }
+    Ok(())
+}
+
+/// The ledger's currency: the first expense's currency, else EUR.
+pub fn ledger_currency(model: &Model, ledger_id: Uuid) -> String {
+    model
+        .expenses
+        .iter()
+        .find(|e| e.ledger_id == ledger_id)
+        .map(|e| e.currency.clone())
+        .unwrap_or_else(|| "EUR".to_string())
+}

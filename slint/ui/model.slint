@@ -1,0 +1,143 @@
+// Display models mirrored from core/src/view.rs. UUIDs/version IDs are opaque
+// strings. Colors and initials are derived by the host from VM color_index and
+// names; formatted amounts/dates are never parsed back into editor inputs.
+
+export struct ExpenseItem {
+    version: string,
+    date: string,
+    payer: string,
+    description: string,
+    total: string,
+    meta: string,
+    share_text: string,
+    share_lent: bool,
+    approximate: bool,
+    accessible_label: string,
+}
+
+export struct BalanceItem {
+    person: string,
+    amount: string,
+    // PoC direction: positive = 1, negative = -1, neutral = 0.
+    direction: int,
+    avatar_color: color,
+    initial: string,
+}
+
+export struct ActivityItem {
+    actor: string,
+    verb: string,
+    summary: string,
+    text: string,
+    pending: bool,
+    pending_label: string,
+    pending_count_text: string,
+}
+
+export struct ChoiceItem {
+    version: string,
+    author: string,
+    time: string,
+    amount: string,
+    summary: string,
+    avatar_color: color,
+    initial: string,
+    is_deleted: bool,
+    accessible_label: string,
+    meta_label: string,
+}
+
+export struct DisputeItem {
+    expense_id: string,
+    choices: [ChoiceItem],
+    selected: string,
+    // Host-computed from the picked ChoiceVm: true only for a deletion version.
+    selected_is_deleted: bool,
+}
+
+export struct ParticipantItem {
+    id: string,
+    name: string,
+    initial: string,
+    avatar_color: color,
+    checked: bool,
+    accessible_label: string,
+    valid: bool,
+    impact: string,
+}
+
+export struct CustomShareItem {
+    entity_id: string,
+    name: string,
+    initial: string,
+    avatar_color: color,
+    input: string,
+    valid: bool,
+    impact: string,
+    remove_label: string,
+    field_label: string,
+}
+
+export struct SplitSegment {
+    avatar_color: color,
+    // Invalid drafts may emit out-of-range values. The UI clamps only this
+    // visual proportion; core retains exact validation and preview flags.
+    fraction: float,
+}
+
+export struct LedgerItem {
+    id: string,
+    name: string,
+    current: bool,
+    accessible_label: string,
+    detail_label: string,
+    secondary_detail: string,
+}
+
+export struct EntityItem {
+    id: string,
+    name: string,
+    initial: string,
+    avatar_color: color,
+    removed: bool,
+    selected: bool,
+    action_label: string,
+    display_label: string,
+    accessible_label: string,
+}
+
+export struct NewGroupParticipantItem {
+    id: string,
+    name: string,
+    label: string,
+    initial: string,
+    avatar_color: color,
+    checked: bool,
+    locked: bool,
+    is_self: bool,
+}
+
+export struct StagedPersonItem {
+    id: string,
+    name: string,
+    initial: string,
+    avatar_color: color,
+    checked: bool,
+    edit_label: string,
+}
+
+export struct SettingsMemberItem {
+    id: string,
+    name: string,
+    group_name: string,
+    label: string,
+    initial: string,
+    avatar_color: color,
+    is_self: bool,
+    can_remove: bool,
+    removal_reason: string,
+    removal_scope: string,
+    manage_label: string,
+    remove_label: string,
+    draft_warning: string,
+}

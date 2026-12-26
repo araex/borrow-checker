@@ -1,0 +1,58 @@
+// Dark-only design tokens from the PoC and docs/spec/ui-design-system.md.
+// Android converts logical px to physical pixels using density/160, so 48px is
+// 48dp. Text roles are logical px rather than sp: following system font_scale
+// remains a documented exception. Slint's Android backend has no accessibility
+// tree upstream; accessible names do not replace a shipping AT check.
+export global Colors {
+    out property <color> surface: #101214;
+    out property <color> card: #1B1E22;
+    out property <color> sheet: #23272D;
+    out property <color> scrim: #00000099;
+    out property <color> ink: #E8EAED;
+    out property <color> muted: #9AA0A6;
+    out property <color> outline: #2E3238;
+    out property <color> positive: #5BC5A7;
+    out property <color> on-positive: #0B2B22;
+    out property <color> negative: #FF6B57;
+    out property <color> error: #FF8A80;
+    out property <color> error-bg: #3A1D1D;
+    out property <color> error-ink: #FFB4AB;
+    out property <color> warning-bg: #3A1D1D;
+    out property <color> warning-ink: #FFB4AB;
+    out property <color> disabled: #E8EAED61;
+    out property <color> focus: #5BC5A7;
+    out property <color> avatar0: #F2A65A;
+    out property <color> avatar1: #6CB4EE;
+    out property <color> avatar2: #B48BE0;
+    out property <color> avatar3: #7BD88F;
+    out property <color> avatar4: #F28B82;
+    out property <color> avatar5: #FFD166;
+    out property <color> avatar6: #80CBC4;
+    out property <color> avatar7: #F48FB1;
+}
+
+export global Metrics {
+    out property <length> s1: 4px;
+    out property <length> s2: 8px;
+    out property <length> s3: 12px;
+    out property <length> s4: 16px;
+    out property <length> s5: 20px;
+    out property <length> s6: 24px;
+    out property <length> s7: 28px;
+    out property <length> s8: 32px;
+    out property <length> s10: 40px;
+    out property <length> s12: 48px;
+    out property <length> s14: 56px;
+    out property <length> s16: 64px;
+    out property <length> s18: 72px;
+    out property <length> s20: 80px;
+    out property <length> s22: 88px;
+    out property <length> s24: 96px;
+    out property <length> s28: 112px;
+    out property <length> s30: 120px;
+    out property <length> touch: 48px;
+    out property <length> header-height: 128px;
+    out property <length> radius-card: 16px;
+    out property <length> radius-bar: 8px;
+    out property <length> radius-pill: 24px;
+}

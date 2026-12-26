@@ -1,0 +1,11 @@
+[package]
+name = "borrowchecker-storage"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+description = "Storage API for BorrowChecker: one trait covering the full backend contract, with JSON-file and in-memory adapters"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true

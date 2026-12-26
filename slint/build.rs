@@ -1,0 +1,21 @@
+fn main() {
+    // ElementHandle lookups in slint/tests/ui_fixture.rs need compiler debug
+    // info. Keep release/Android builds free of this test-only metadata.
+    if cfg!(debug_assertions) {
+        println!("cargo:rustc-env=SLINT_EMIT_DEBUG_INFO=1");
+    }
+    slint_build::compile_with_config(
+        "ui/app.slint",
+        slint_build::CompilerConfiguration::new().with_debug_info(cfg!(debug_assertions)),
+    )
+    .expect("failed to compile ui/app.slint");
+
+    // Android only: provide std::__ndk1::__hash_memory, which prebuilt Skia
+    // references but NDK r28+'s libc++_shared.so no longer exports.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("android") {
+        cc::Build::new()
+            .cpp(true)
+            .file("android-compat/hash_memory_shim.cpp")
+            .compile("android_compat_shim");
+    }
+}
