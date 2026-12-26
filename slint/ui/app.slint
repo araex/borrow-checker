@@ -1248,6 +1248,7 @@ export component AppWindow inherits Window {
                             page: "editor";
                             title: root.editing ? "Edit expense" : "Add expense";
                             editing: root.editing;
+                            save-enabled: root.save-enabled;
                                             back-clicked => { root.record-event("cancel_form"); root.cancel-clicked(); }
                             save-clicked => { root.record-event("submit_expense"); root.save-clicked(); }
                             delete-clicked => { root.record-event("delete_expense"); root.delete-clicked(root.editing-version); }

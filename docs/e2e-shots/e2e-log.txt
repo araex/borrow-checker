@@ -1,0 +1,42 @@
+==> emulator emulator-5570
+Physical size: 1080x2340
+Physical density: 440
+uid=0(root) gid=0(root) groups=0(root),1004(input),1007(log),1011(adb),1015(sdcard_rw),1028(sdcard_r),1078(ext_data_rw),1079(ext_obb_rw),3001(net_bt_admin),3002(net_bt),3003(inet),3006(net_bw_stats),3009(readproc),3011(uhid),3012(readtracefs) context=u:r:su:s0
+==> clean
+Success
+==> seed /data/user/0/dev.borrowchecker.poc/cache/borrowchecker/state.json and /data/local/tmp/borrowchecker/state.json
+/data/user/0/dev.borrowchecker.poc/cache:10126:20126:2771
+/data/user/0/dev.borrowchecker.poc/cache/borrowchecker:10126:20126:777
+/data/user/0/dev.borrowchecker.poc/cache/borrowchecker/state.json:10126:20126:666
+==> install /Users/araex/dev/borrow-checker-mvp-ui-spec/android/app/build/outputs/apk/debug/app-debug.apk
+Performing Streamed Install
+Success
+==> launch
+Starting: Intent { cmp=dev.borrowchecker.poc/android.app.NativeActivity }
+Status: ok
+LaunchState: COLD
+Activity: dev.borrowchecker.poc/android.app.NativeActivity
+TotalTime: 306
+WaitTime: 306
+Complete
+  mCurrentFocus=Window{d9841ad u0 dev.borrowchecker.poc/android.app.NativeActivity}
+==> acceptance
+RUN a Home renders
+PASS a Home renders — OCR Trip/Expenses/Balances/Activity/Lunch and 'You are owed 6.00 EUR'; JSON expenses=1
+RUN b Create equal expense
+PASS b Create equal expense — create equal expense: expenses=2, Dinner id=2ab318ea-6240-473b-bc95-26e3d2042180, amount=18.00, Equal, expense.created=1; header changed to 15.00 EUR
+RUN c Custom split
+PASS c Custom split — create custom split: Taxi Custom splits Ana=Fixed 20 Bo=Ratio 1/1 id=095fd422-fb36-45e9-9237-f2f392f2f325
+RUN d Edit expense
+PASS d Edit expense — edit equal expense: same id=2ab318ea-6240-473b-bc95-26e3d2042180, desc 'Dinner'->'2Dinner', amount=185.00, expense.updated=1
+RUN e Delete expense
+PASS e Delete expense — delete expense: Dinner removed; expenses=2; expense.deleted=1
+RUN f Balances and Activity tabs
+PASS f Balances and Activity tabs — signed balance OCR '@ »: +86.00 EUR'; activity OCR 'Ana added - Taxi: 100.00 EUR'
+RUN g Ledger switch regression
+PASS g Ledger switch regression — Other then Trip selected; 2 Trip expenses survived both switches
+RUN h Dispute Keep and Delete
+PASS h Dispute Keep and Delete — resolve dispute with Keep: Keep applied 'Lunch (conflicting edit)'; expense.updated=1; resolve dispute with Delete: Lunch deleted by dispute; expense.deleted=1; expenses=1
+RUN i Restart durability
+PASS i Restart durability — restart preserved equivalent JSON data; Trip/Taxi visible; expenses=1
+PASS e2e — all acceptance steps
