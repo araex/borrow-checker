@@ -22,15 +22,14 @@ impl Memory {
 
 impl Storage for Memory {
     fn load(&self) -> Result<Option<VersionedState>, StorageError> {
-        Ok(self
-            .doc
-            .lock()
-            .expect("memory storage lock")
-            .as_ref()
-            .map(|d| VersionedState {
-                version: d.version,
-                state: d.state.clone(),
-            }))
+        let guard = self.doc.lock().expect("memory storage lock");
+        if let Some(document) = guard.as_ref() {
+            super::validate_format(document)?;
+        }
+        Ok(guard.as_ref().map(|d| VersionedState {
+            version: d.version,
+            state: d.state.clone(),
+        }))
     }
 
     fn commit(&self, change: &Change) -> Result<u64, StorageError> {
@@ -60,8 +59,10 @@ impl Storage for Memory {
     }
 
     fn import(&self, data: serde_json::Value) -> Result<(), StorageError> {
+        super::validate_format_value(&data)?;
         let doc: Document =
             serde_json::from_value(data).map_err(|e| StorageError::Corrupt(e.to_string()))?;
+        super::validate_format(&doc)?;
         *self.doc.lock().expect("memory storage lock") = Some(doc);
         Ok(())
     }

@@ -22,9 +22,16 @@ impl JsonFile {
 
     fn read_doc(&self) -> Result<Option<Document>, StorageError> {
         match fs::read(&self.path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map(Some)
-                .map_err(|e| StorageError::Corrupt(e.to_string())),
+            Ok(bytes) => {
+                let value: serde_json::Value = serde_json::from_slice(&bytes)
+                    .map_err(|e| StorageError::Corrupt(e.to_string()))?;
+                // Reject a future envelope before looking at its unknown schema.
+                super::validate_format_value(&value)?;
+                let document: Document = serde_json::from_value(value)
+                    .map_err(|e| StorageError::Corrupt(e.to_string()))?;
+                super::validate_format(&document)?;
+                Ok(Some(document))
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(StorageError::Io(e)),
         }
@@ -53,6 +60,16 @@ impl Storage for JsonFile {
 
     fn commit(&self, change: &Change) -> Result<u64, StorageError> {
         let mut doc = self.read_doc()?;
+        if let Some(document) = doc.as_ref()
+            && let Some(existing) = document
+                .changes
+                .iter()
+                .find(|committed| committed.change_id == change.change_id)
+            && existing.content_hash == super::hash_content(change)
+        {
+            // Identical retry: return before creating a temp file or renaming.
+            return Ok(document.version);
+        }
         let version = super::apply_commit(&mut doc, change)?;
         let doc = doc.expect("document exists after a successful commit");
         self.write_doc(&doc)?;
@@ -80,8 +97,10 @@ impl Storage for JsonFile {
     }
 
     fn import(&self, data: serde_json::Value) -> Result<(), StorageError> {
+        super::validate_format_value(&data)?;
         let doc: Document =
             serde_json::from_value(data).map_err(|e| StorageError::Corrupt(e.to_string()))?;
+        super::validate_format(&doc)?;
         self.write_doc(&doc)
     }
 

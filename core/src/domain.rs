@@ -31,6 +31,18 @@ pub struct Ledger {
     pub participants: Vec<Uuid>,
 }
 
+/// How the expense is split. "Equal" is its own mode — equal fixed amounts
+/// entered by hand stay a custom split (ui-screen-data invariant).
+///
+/// Compatibility: documents written before this field existed were all
+/// equal splits (the old UI only offered equal), so the default is `Equal`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SplitMode {
+    #[default]
+    Equal,
+    Custom,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Expense {
     pub id: Uuid,
@@ -41,6 +53,8 @@ pub struct Expense {
     pub currency: String,
     pub datetime: DateTime<Utc>,
     pub splits: Vec<Split>,
+    #[serde(default)]
+    pub split_mode: SplitMode,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -95,9 +109,9 @@ impl Ratio {
         Ratio::new(BigInt::from(1), BigInt::from(count))
     }
 
-    /// The ratio as an exact decimal value.
-    pub fn decimal(&self) -> BigDecimal {
-        BigDecimal::from(self.numerator.clone()) / BigDecimal::from(self.denominator.clone())
+    /// The ratio as an exact rational; never pre-round through BigDecimal.
+    pub fn rational(&self) -> num_rational::Ratio<BigInt> {
+        num_rational::Ratio::new(self.numerator.clone(), self.denominator.clone())
     }
 }
 
@@ -252,25 +266,118 @@ pub struct EventEnvelope {
 }
 
 /// Which page the shell is showing (local session state, owned by the core).
+///
+/// Navigation model per docs/spec/ui.md: bottom nav Groups · Friends ·
+/// Activity · Me; Groups hosts the ledger list, the group detail, the expense
+/// editor, the conflict review and settle-up. Onboarding is the identity
+/// gate shown until an identity is picked.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Screen {
     #[default]
-    Identity,
-    Ledgers,
-    LedgerDetail,
-    ExpenseForm,
+    #[serde(alias = "Identity")]
+    Onboarding,
+    #[serde(alias = "Ledgers")]
+    Groups,
+    #[serde(alias = "LedgerDetail")]
+    GroupDetail,
+    #[serde(alias = "ExpenseForm")]
+    Editor,
+    Dispute,
     Settle,
-    Settings,
+    Friends,
+    Activity,
+    #[serde(alias = "Settings")]
+    Me,
 }
 
-/// The expense form draft (core-owned so it survives across shells).
-#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+/// The bottom-nav tab a screen belongs to (Onboarding has none).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NavTab {
+    Groups,
+    Friends,
+    Activity,
+    Me,
+}
+
+impl Screen {
+    pub fn nav_tab(self) -> Option<NavTab> {
+        match self {
+            Screen::Onboarding => None,
+            Screen::Groups
+            | Screen::GroupDetail
+            | Screen::Editor
+            | Screen::Dispute
+            | Screen::Settle => Some(NavTab::Groups),
+            Screen::Friends => Some(NavTab::Friends),
+            Screen::Activity => Some(NavTab::Activity),
+            Screen::Me => Some(NavTab::Me),
+        }
+    }
+}
+
+/// One line of a custom split being edited: blank = excluded, "20" = fixed
+/// amount in the expense currency, "1/2" = ratio of the remainder.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CustomShareDraft {
+    pub entity_id: Uuid,
+    pub input: String,
+}
+
+/// The expense editor draft (core-owned so it survives across shells).
+/// Amount/datetime/split inputs stay raw text — only the host parses them, and
+/// never back from a formatted display string.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ExpenseDraft {
     pub description: String,
     pub amount_text: String,
+    pub currency: String,
+    /// RFC 3339; empty means "now" when saving.
+    pub datetime_text: String,
     pub paid_by: Option<Uuid>,
+    pub split_mode: SplitMode,
+    /// Equal mode: the picked participants.
     pub split_among: Vec<Uuid>,
+    /// Custom mode: one input per ledger participant.
+    pub custom: Vec<CustomShareDraft>,
     pub error: Option<String>,
+}
+
+impl Default for ExpenseDraft {
+    fn default() -> Self {
+        ExpenseDraft {
+            description: String::new(),
+            amount_text: String::new(),
+            currency: "EUR".to_string(),
+            datetime_text: String::new(),
+            paid_by: None,
+            split_mode: SplitMode::Equal,
+            split_among: Vec::new(),
+            custom: Vec::new(),
+            error: None,
+        }
+    }
+}
+
+/// A transient, ledger-keyed dispute injected for e2e testing (this build has
+/// no sync, so disputes cannot occur naturally). Never persisted — the durable
+/// `expense.resolved` flow arrives with the sync/git milestone.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Dispute {
+    pub expense_id: Uuid,
+    pub ledger_id: Uuid,
+    pub choices: Vec<DisputeChoice>,
+    /// The version picked in the review UI (transient UI state).
+    pub picked: Option<Uuid>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DisputeChoice {
+    pub version_id: Uuid,
+    pub author: Uuid,
+    pub at: DateTime<Utc>,
+    /// `None` = this version deletes the expense.
+    pub expense: Option<Expense>,
 }
 
 /// The new-ledger form draft.

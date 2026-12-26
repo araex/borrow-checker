@@ -26,10 +26,18 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub const STORAGE_FORMAT_VERSION: u32 = 1;
+
+fn default_format_version() -> u32 {
+    STORAGE_FORMAT_VERSION
+}
+
 /// The whole persisted document: current state with its version, the
 /// committed change IDs (for idempotent retries) and the event history.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Document {
+    #[serde(default = "default_format_version")]
+    pub format_version: u32,
     pub version: u64,
     pub changes: Vec<CommittedChange>,
     pub state: serde_json::Value,
@@ -39,6 +47,7 @@ pub struct Document {
 impl Document {
     pub fn empty() -> Self {
         Document {
+            format_version: STORAGE_FORMAT_VERSION,
             version: 0,
             changes: Vec::new(),
             state: serde_json::Value::Null,
@@ -109,6 +118,9 @@ pub struct PushResult {
 pub enum StorageError {
     Io(std::io::Error),
     Corrupt(String),
+    UnsupportedFormatVersion {
+        found: u32,
+    },
     VersionMismatch {
         expected: u64,
         actual: u64,
@@ -124,6 +136,9 @@ impl fmt::Display for StorageError {
         match self {
             StorageError::Io(e) => write!(f, "I/O error: {e}"),
             StorageError::Corrupt(msg) => write!(f, "corrupt storage data: {msg}"),
+            StorageError::UnsupportedFormatVersion { found } => {
+                write!(f, "unsupported storage format version {found}")
+            }
             StorageError::VersionMismatch { expected, actual } => write!(
                 f,
                 "version mismatch: change based on v{expected} but storage is at v{actual}"
@@ -184,8 +199,35 @@ pub trait Storage {
     fn clear(&self) -> Result<(), StorageError>;
 }
 
+pub(crate) fn validate_format_value(value: &serde_json::Value) -> Result<(), StorageError> {
+    let found = match value.get("format_version") {
+        Some(version) => version
+            .as_u64()
+            .ok_or_else(|| StorageError::Corrupt("invalid storage format_version".to_string()))?,
+        None => u64::from(STORAGE_FORMAT_VERSION),
+    };
+    if found == u64::from(STORAGE_FORMAT_VERSION) {
+        return Ok(());
+    }
+    Err(StorageError::UnsupportedFormatVersion {
+        found: u32::try_from(found).unwrap_or(u32::MAX),
+    })
+}
+
+pub(crate) fn validate_format(document: &Document) -> Result<(), StorageError> {
+    if document.format_version != STORAGE_FORMAT_VERSION {
+        return Err(StorageError::UnsupportedFormatVersion {
+            found: document.format_version,
+        });
+    }
+    Ok(())
+}
+
 /// Shared commit logic used by every adapter.
 fn apply_commit(doc: &mut Option<Document>, change: &Change) -> Result<u64, StorageError> {
+    if let Some(document) = doc.as_ref() {
+        validate_format(document)?;
+    }
     let content_hash = hash_content(change);
     let current_version = doc.as_ref().map_or(0, |d| d.version);
 
@@ -411,6 +453,73 @@ mod tests {
             .import(serde_json::json!({ "nope": true }))
             .unwrap_err();
         assert!(matches!(err, StorageError::Corrupt(_)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_version_defaults_to_one_and_future_versions_are_rejected() {
+        let document = Document::empty();
+        let mut json = serde_json::to_value(&document).unwrap();
+        assert_eq!(json["format_version"], 1);
+        json.as_object_mut().unwrap().remove("format_version");
+        let memory = Memory::new();
+        memory.import(json.clone()).unwrap();
+        assert_eq!(memory.load().unwrap().unwrap().version, 0);
+
+        json["format_version"] = serde_json::json!(STORAGE_FORMAT_VERSION + 1);
+        let error = Memory::new().import(json).unwrap_err();
+        assert!(matches!(
+            error,
+            StorageError::UnsupportedFormatVersion { found: 2 }
+        ));
+    }
+
+    #[test]
+    fn json_identical_retry_returns_before_rewriting_the_file() {
+        let dir = std::env::temp_dir().join(format!("borrowchecker-noop-test-{}", Uuid::new_v4()));
+        let path = dir.join("state.json");
+        let storage = JsonFile::new(&path);
+        let change = change(Uuid::new_v4(), 0, 1, vec![]);
+        assert_eq!(storage.commit(&change).unwrap(), 1);
+
+        // write_doc uses this path for its temporary file. If the identical
+        // retry attempted a write, creating the temp file would fail here.
+        let temporary = path.with_extension("tmp");
+        std::fs::create_dir(&temporary).unwrap();
+        assert_eq!(storage.commit(&change).unwrap(), 1);
+        assert!(temporary.is_dir());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_version_is_checked_before_document_schema() {
+        let future = serde_json::json!({
+            "format_version": 99,
+            "garbage": { "unknown_future_field": true }
+        });
+        let error = Memory::new().import(future.clone()).unwrap_err();
+        assert!(matches!(
+            error,
+            StorageError::UnsupportedFormatVersion { found: 99 }
+        ));
+
+        let dir =
+            std::env::temp_dir().join(format!("borrowchecker-schema-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("state.json");
+        std::fs::write(&path, serde_json::to_vec(&future).unwrap()).unwrap();
+        let error = JsonFile::new(&path).load().unwrap_err();
+        assert!(matches!(
+            error,
+            StorageError::UnsupportedFormatVersion { found: 99 }
+        ));
+
+        std::fs::write(&path, b"{").unwrap();
+        assert!(matches!(
+            JsonFile::new(&path).load().unwrap_err(),
+            StorageError::Corrupt(_)
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

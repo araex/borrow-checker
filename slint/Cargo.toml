@@ -16,8 +16,31 @@ borrowchecker-storage = { path = "../storage" }
 chrono.workspace = true
 crux_core.workspace = true
 serde_json.workspace = true
-slint.workspace = true
 uuid.workspace = true
+
+# Desktop: winit + femtovg. Android: the android-activity backend with the
+# SOFTWARE renderer — the skia renderer's bindgen build is broken with the
+# current syn (and much slower to build); the PoC (poc/ui-spec-v2) proved this
+# configuration on the emulator.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+slint = { version = "=1.19.1", default-features = false, features = [
+    "std",
+    "compat-1-18",
+    "backend-winit",
+    "backend-winit-x11",
+    "backend-winit-wayland",
+    "renderer-femtovg",
+    "accessibility",
+] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+slint = { version = "=1.19.1", default-features = false, features = [
+    "std",
+    "compat-1-18",
+    "backend-android-activity-06",
+    "renderer-software",
+    "accessibility",
+] }
 
 [build-dependencies]
 slint-build.workspace = true

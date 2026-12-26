@@ -1,23 +1,22 @@
 //! BorrowChecker shared core (MVP).
 //!
 //! A [Crux](https://redbadger.github.io/crux/) app: the shell sends [`Event`]s
-//! in, the core folds them into the [`Model`] (the single source of truth —
-//! domain state, event history and session/navigation all live here, per
-//! Crux best practice) and returns [`Effect`]s for the shell to execute; the
-//! shell then reads the [`ViewModel`] to render.
+//! in, the core folds them into the [`Model`] and returns [`Effect`]s for the
+//! shell. The spec-shaped [`ViewModel`] contains only host-formatted display
+//! strings plus raw editor inputs.
 //!
-//! MVP scope (see docs/spec/working/mvp-progress.md): identity, ledgers,
-//! expenses (equal split), balances, manual settlements, entity management.
-//! No QR, no FX, no sync, no conflict UI. Every domain change is recorded as
-//! an [`EventEnvelope`] and persisted together with the state through the
-//! [`PersistOperation`]; storage itself lives behind the `borrowchecker-storage`
-//! trait and is executed by the shell.
+//! This interim milestone keeps the Crux core, JSON storage and domain event
+//! behavior. Sync and durable `expense.resolved` conflict resolution arrive
+//! with the sync/git milestone; disputes here are transient e2e fixtures.
 
 pub mod accounting;
 pub mod domain;
 mod validation;
+mod view;
 
-use std::collections::BTreeMap;
+pub use view::*;
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::Utc;
 use crux_core::{
@@ -30,8 +29,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use domain::{
-    DomainEvent, Entity, EventEnvelope, Expense, ExpenseDraft, Ledger, NewLedgerDraft, Screen,
-    SettleDraft, Settlement,
+    CustomShareDraft, Dispute, DisputeChoice, DomainEvent, Entity, EventEnvelope, Expense,
+    ExpenseDraft, Ledger, NewLedgerDraft, Screen, SettleDraft, Settlement, SplitKind, SplitMode,
 };
 
 /// Application state owned by the core.
@@ -39,7 +38,7 @@ use domain::{
 /// Invariant: `expenses`/`settlements` hold only the *current* ledger's
 /// records — everything else is loaded from storage on demand. Entities and
 /// ledger metadata are group-level and always in memory.
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Model {
     /// Storage version of the last committed state.
     #[serde(default)]
@@ -62,6 +61,15 @@ pub struct Model {
 }
 
 impl Model {
+    /// Storage is trusted, but hydration sanitizes identity duplicates so a
+    /// hand-crafted or older document cannot subtract one entity twice.
+    pub fn sanitize_expense_splits(expenses: &mut [Expense]) {
+        for expense in expenses {
+            let mut seen = BTreeSet::new();
+            expense.splits.retain(|split| seen.insert(split.entity_id));
+        }
+    }
+
     /// Keep only the current ledger's expenses/settlements (used when loading
     /// the full persisted state from storage).
     pub fn restrict_to_current_ledger(&mut self) {
@@ -72,11 +80,42 @@ impl Model {
             self.expenses.clear();
             self.settlements.clear();
         }
+        Self::sanitize_expense_splits(&mut self.expenses);
     }
 }
 
+/// Navigation held until the matching save is acknowledged.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeferredNavigation {
+    pub change_id: Uuid,
+    pub screen: Screen,
+    pub clear_editor: bool,
+    pub clear_settle: bool,
+    pub draft_revision: u64,
+    pub settle_revision: u64,
+}
+
+/// A dispute resolution held until the matching save is acknowledged. The
+/// dispute remains visible while the save is in flight and after a failure.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeferredResolve {
+    pub change_id: Uuid,
+    pub dispute: Dispute,
+    pub reviewed_version_ids: BTreeSet<Uuid>,
+    pub picked_version_id: Uuid,
+}
+
+enum DeferredAction {
+    Editor,
+    Settlement,
+    Resolve {
+        dispute: Dispute,
+        picked_version_id: Uuid,
+    },
+}
+
 /// Device-local session state (navigation, selection, form drafts).
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Session {
     /// History entries loaded on demand via `Event::LoadHistory`. Transient:
     /// never persisted — the event log lives in storage.
@@ -89,15 +128,72 @@ pub struct Session {
     pub draft: ExpenseDraft,
     pub settle: SettleDraft,
     pub new_ledger: NewLedgerDraft,
+    /// Open disputes (e2e fixture only — transient, never persisted; durable
+    /// `expense.resolved` arrives with sync).
+    #[serde(skip)]
+    pub disputes: Vec<Dispute>,
+    /// The dispute shown on Screen::Dispute (also transient).
+    #[serde(skip)]
+    pub reviewing_dispute: Option<Uuid>,
+    /// Dismissible error banner (e.g. a failed save).
+    #[serde(skip)]
+    pub error: Option<String>,
+    /// Startup load failure — the whole screen shows Retry.
+    #[serde(skip)]
+    pub load_error: Option<String>,
+    /// The failed save, kept so Retry re-sends the SAME change ID (never a
+    /// fresh one — check the change ID before retrying, docs/spec/events.md).
+    /// Boxing breaks the Model → Session → PersistOperation → Model cycle.
+    #[serde(skip)]
+    pub pending_retry: Option<Box<PersistOperation>>,
+    /// Destination of an in-flight atomic ledger switch. The current ledger
+    /// and its records do not change until the matching LedgerLoaded arrives.
+    #[serde(skip)]
+    pub pending_ledger: Option<Uuid>,
+    /// Change ID with a Persist effect currently in flight. Failure results
+    /// are accepted only for this ID; failed operations live in pending_retry.
+    #[serde(skip)]
+    pub active_save: Option<Uuid>,
+    /// Editor navigation/cleanup deferred until save acknowledgement.
+    #[serde(skip)]
+    pub pending_nav: Option<DeferredNavigation>,
+    /// Dispute removal deferred until save acknowledgement.
+    #[serde(skip)]
+    pub pending_resolve: Option<DeferredResolve>,
+    /// True only while a RetrySave effect is awaiting its result.
+    #[serde(skip)]
+    pub retry_in_flight: bool,
+    /// Generation of the latest ledger-load request (ABA protection).
+    #[serde(skip)]
+    pub ledger_generation: u64,
+    /// Revisions of the editable forms, used to reject stale acknowledgements.
+    #[serde(skip)]
+    pub draft_revision: u64,
+    #[serde(skip)]
+    pub settle_revision: u64,
 }
 
 /// Events the shell can send to the core.
+// Keep the agreed SaveFailed(PersistOperation) shell API by value. The large
+// variant is infrequent and boxing it would needlessly change that public API.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Event {
     // Navigation / session
     Navigate(Screen),
     SelectEntity(Uuid),
     ResetUser,
+    DismissError,
+    // Startup load (failure → Retry)
+    RetryLoad,
+    ModelLoaded(Box<Model>),
+    LoadFailed(String),
+    // Save failure + retry with the SAME change ID
+    SaveFailed(PersistOperation),
+    SaveSucceeded(Uuid),
+    RetrySave,
+    // Sync (local-only adapters: no remote in this milestone)
+    Sync,
     // Entities
     AddEntity {
         display_name: String,
@@ -134,10 +230,17 @@ pub enum Event {
     UpdateDraft(ExpenseDraft),
     SetDraftDescription(String),
     SetDraftAmount(String),
+    SetDraftCurrency(String),
+    SetDraftDatetime(String),
     SetDraftPayer(Option<Uuid>),
+    SetDraftSplitMode(SplitMode),
     ToggleDraftParticipant {
         id: Uuid,
         checked: bool,
+    },
+    SetCustomShare {
+        entity_id: Uuid,
+        input: String,
     },
     SubmitExpense,
     DeleteExpense(Uuid),
@@ -147,7 +250,12 @@ pub enum Event {
     // Per-ledger records (loaded from storage on demand)
     LedgerLoaded {
         ledger_id: Uuid,
+        generation: u64,
         data: LedgerData,
+    },
+    LedgerLoadFailed {
+        ledger_id: Uuid,
+        generation: u64,
     },
     // Settlement
     OpenSettle,
@@ -155,10 +263,24 @@ pub enum Event {
     SetSettleTo(Option<Uuid>),
     SetSettleAmount(String),
     RecordSettlement,
+    // Disputes (transient e2e fixture; durable resolution comes with sync)
+    InjectTestDispute,
+    OpenDisputeReview(Uuid),
+    PickDisputeVersion {
+        expense_id: Uuid,
+        version_id: Uuid,
+    },
+    ResolveKeepVersion {
+        expense_id: Uuid,
+        version_id: Uuid,
+    },
+    ResolveDeleteExpense {
+        expense_id: Uuid,
+    },
 }
 
 /// Operation asking the shell to persist state + new history entries together.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PersistOperation {
     pub change_id: Uuid,
     pub expected_version: u64,
@@ -182,6 +304,7 @@ pub struct LedgerData {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadLedgerOperation {
     pub ledger_id: Uuid,
+    pub generation: u64,
 }
 
 impl Operation for ReadLedgerOperation {
@@ -217,116 +340,6 @@ pub enum Effect {
 }
 
 // ---------------------------------------------------------------------------
-// View model
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EntityVm {
-    pub id: Uuid,
-    pub display_name: String,
-    pub removed: bool,
-    pub is_selected: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LedgerSummaryVm {
-    pub id: Uuid,
-    pub display_name: String,
-    pub is_current: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ShareVm {
-    pub entity_id: Uuid,
-    pub entity_name: String,
-    pub amount_text: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ExpenseVm {
-    pub id: Uuid,
-    pub description: String,
-    pub amount_text: String,
-    pub currency: String,
-    pub paid_by_name: String,
-    pub datetime_text: String,
-    pub shares: Vec<ShareVm>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BalanceVm {
-    pub entity_id: Uuid,
-    pub entity_name: String,
-    pub currency: String,
-    pub exact_text: String,
-    pub payable_text: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LedgerDetailVm {
-    pub id: Uuid,
-    pub display_name: String,
-    pub participants: Vec<EntityVm>,
-    pub expenses: Vec<ExpenseVm>,
-    pub balances: Vec<BalanceVm>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ParticipantOptionVm {
-    pub id: Uuid,
-    pub display_name: String,
-    pub checked: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ExpenseDraftVm {
-    pub editing: Option<Uuid>,
-    pub description: String,
-    pub amount_text: String,
-    pub paid_by: Option<Uuid>,
-    pub participants: Vec<ParticipantOptionVm>,
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NewLedgerVm {
-    pub name: String,
-    pub participants: Vec<ParticipantOptionVm>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HistoryEntryVm {
-    pub id: Uuid,
-    pub event_type: String,
-    pub at: String,
-    pub by: Uuid,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SettleVm {
-    pub from: Option<Uuid>,
-    pub to: Option<Uuid>,
-    pub amount_text: String,
-    pub options: Vec<EntityVm>,
-    pub error: Option<String>,
-}
-
-/// Everything the shell needs to render the UI.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ViewModel {
-    /// The effective screen (identity gate applied).
-    pub screen: Screen,
-    pub entities: Vec<EntityVm>,
-    pub selected_entity: Option<Uuid>,
-    pub ledgers: Vec<LedgerSummaryVm>,
-    pub current_ledger: Option<LedgerDetailVm>,
-    pub draft: ExpenseDraftVm,
-    pub new_ledger: NewLedgerVm,
-    pub settle: SettleVm,
-    pub history: Vec<HistoryEntryVm>,
-}
-
-// ---------------------------------------------------------------------------
 // The Crux app
 // ---------------------------------------------------------------------------
 
@@ -334,12 +347,92 @@ pub struct ViewModel {
 #[derive(Debug, Default)]
 pub struct BorrowChecker;
 
-/// Record a domain change: build the envelope, mutate, persist.
+const SAVE_ERROR: &str = "Couldn't save locally — the change wasn't saved. Try again.";
+const LOAD_ERROR: &str = "Something went wrong. Try again.";
+const LEDGER_SWITCH_BUSY: &str = "Wait for the ledger to finish loading before making changes.";
+const VERSIONS_CHANGED: &str = "The versions changed while saving — review again.";
+
+fn unresolved_save_id(model: &Model) -> Option<Uuid> {
+    model.session.active_save.or_else(|| {
+        model
+            .session
+            .pending_retry
+            .as_ref()
+            .map(|operation| operation.change_id)
+    })
+}
+
+fn bump_draft_revision(model: &mut Model) {
+    model.session.draft_revision = model.session.draft_revision.wrapping_add(1);
+}
+
+fn bump_settle_revision(model: &mut Model) {
+    model.session.settle_revision = model.session.settle_revision.wrapping_add(1);
+}
+
+fn dedup_draft(draft: &mut ExpenseDraft) {
+    let mut participants = BTreeSet::new();
+    draft.split_among.retain(|id| participants.insert(*id));
+    let mut shares = BTreeSet::new();
+    draft.custom.retain(|share| shares.insert(share.entity_id));
+}
+
+fn read_history_command() -> Command<Effect, Event> {
+    Command::request_from_shell(ReadHistoryOperation).then_send(Event::HistoryLoaded)
+}
+
+fn persist_command(operation: PersistOperation) -> Command<Effect, Event> {
+    Command::notify_shell(operation).into()
+}
+
+fn event_would_persist(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::SelectEntity(_)
+            | Event::ResetUser
+            | Event::AddEntity { .. }
+            | Event::RenameEntity { .. }
+            | Event::RemoveEntity { .. }
+            | Event::SwitchLedger(_)
+            | Event::LedgerLoaded { .. }
+            | Event::CreateLedger
+            | Event::RenameLedger { .. }
+            | Event::AddLedgerParticipant { .. }
+            | Event::RemoveLedgerParticipant { .. }
+            | Event::SubmitExpense
+            | Event::DeleteExpense(_)
+            | Event::RecordSettlement
+            | Event::ResolveKeepVersion { .. }
+            | Event::ResolveDeleteExpense { .. }
+    )
+}
+
+fn save_unresolved(model: &Model) -> bool {
+    model.session.active_save.is_some() || model.session.pending_retry.is_some()
+}
+
+fn save_error(model: &mut Model) -> Command<Effect, Event> {
+    model.session.error = Some(SAVE_ERROR.to_string());
+    render::render()
+}
+
+/// Record a domain change: build the envelope, mutate, persist, then refresh
+/// history so the Activity tab includes the committed change.
 fn domain_change(
     model: &mut Model,
     payload: DomainEvent,
     mutate: impl FnOnce(&mut Model),
 ) -> Command<Effect, Event> {
+    domain_change_with_id(model, payload, mutate, None).0
+}
+
+/// Variant used when navigation or dispute cleanup must wait for the ack.
+fn domain_change_with_id(
+    model: &mut Model,
+    payload: DomainEvent,
+    mutate: impl FnOnce(&mut Model),
+    deferred: Option<DeferredAction>,
+) -> (Command<Effect, Event>, Uuid) {
     // `previous` = the last known version (event ID) of the record being
     // changed; empty on creation. The full chain lives in storage.
     let record_id = payload.record_id();
@@ -368,15 +461,73 @@ fn domain_change(
     let change_id = Uuid::new_v4();
     let expected_version = model.version;
     model.version += 1;
-    render::render().then(
-        Command::notify_shell(PersistOperation {
-            change_id,
-            expected_version,
-            model: model.clone(),
-            events: vec![envelope],
-        })
-        .into(),
-    )
+    let mut operation = PersistOperation {
+        change_id,
+        expected_version,
+        model: model.clone(),
+        events: vec![envelope],
+    };
+    if let Some(deferred) = deferred {
+        match deferred {
+            DeferredAction::Editor => {
+                // The live model keeps the editor until the ack, but the
+                // storage snapshot already contains the acknowledged state so
+                // a restart cannot resurrect a successfully saved draft.
+                operation.model.session.screen = Screen::GroupDetail;
+                operation.model.session.editing_expense = None;
+                operation.model.session.reviewing_dispute = None;
+                operation.model.session.draft = ExpenseDraft::default();
+                model.session.pending_nav = Some(DeferredNavigation {
+                    change_id,
+                    screen: Screen::GroupDetail,
+                    clear_editor: true,
+                    clear_settle: false,
+                    draft_revision: model.session.draft_revision,
+                    settle_revision: model.session.settle_revision,
+                });
+            }
+            DeferredAction::Settlement => {
+                operation.model.session.screen = Screen::GroupDetail;
+                operation.model.session.settle = SettleDraft::default();
+                model.session.pending_nav = Some(DeferredNavigation {
+                    change_id,
+                    screen: Screen::GroupDetail,
+                    clear_editor: false,
+                    clear_settle: true,
+                    draft_revision: model.session.draft_revision,
+                    settle_revision: model.session.settle_revision,
+                });
+            }
+            DeferredAction::Resolve {
+                dispute,
+                picked_version_id,
+            } => {
+                let reviewed_version_ids = dispute
+                    .choices
+                    .iter()
+                    .map(|choice| choice.version_id)
+                    .collect();
+                operation.model.session.screen = Screen::GroupDetail;
+                operation.model.session.reviewing_dispute = None;
+                operation
+                    .model
+                    .session
+                    .disputes
+                    .retain(|open| open.expense_id != dispute.expense_id);
+                model.session.pending_resolve = Some(DeferredResolve {
+                    change_id,
+                    dispute,
+                    reviewed_version_ids,
+                    picked_version_id,
+                });
+            }
+        }
+    }
+    model.session.active_save = Some(change_id);
+    let command = render::render()
+        .then(persist_command(operation))
+        .then(read_history_command());
+    (command, change_id)
 }
 
 /// Persist a session-only change (no history entries).
@@ -384,28 +535,65 @@ fn persist_only(model: &mut Model) -> Command<Effect, Event> {
     let change_id = Uuid::new_v4();
     let expected_version = model.version;
     model.version += 1;
-    render::render().then(
-        Command::notify_shell(PersistOperation {
-            change_id,
-            expected_version,
-            model: model.clone(),
-            events: Vec::new(),
-        })
-        .into(),
-    )
+    let operation = PersistOperation {
+        change_id,
+        expected_version,
+        model: model.clone(),
+        events: Vec::new(),
+    };
+    model.session.active_save = Some(change_id);
+    render::render().then(persist_command(operation))
 }
 
 fn notify(message: String) -> Command<Effect, Event> {
     render::render().then(Command::notify_shell(NotifyOperation { message }).into())
 }
 
-fn entity_name(model: &Model, id: Uuid) -> String {
+fn editable_participants(model: &Model, ledger_id: Uuid) -> Vec<Uuid> {
     model
-        .entities
+        .ledgers
         .iter()
-        .find(|e| e.id == id)
-        .map(|e| e.display_name.clone())
-        .unwrap_or_else(|| "?".to_string())
+        .find(|ledger| ledger.id == ledger_id)
+        .map(|ledger| {
+            ledger
+                .participants
+                .iter()
+                .copied()
+                .filter(|id| {
+                    model
+                        .entities
+                        .iter()
+                        .any(|entity| entity.id == *id && !entity.removed)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn current_dispute(model: &Model, expense_id: Uuid) -> Option<Dispute> {
+    let ledger_id = model.session.current_ledger?;
+    model
+        .session
+        .disputes
+        .iter()
+        .find(|dispute| dispute.expense_id == expense_id && dispute.ledger_id == ledger_id)
+        .cloned()
+}
+
+fn ledger_has_dispute(model: &Model) -> bool {
+    model.session.current_ledger.is_some_and(|ledger_id| {
+        model
+            .session
+            .disputes
+            .iter()
+            .any(|dispute| dispute.ledger_id == ledger_id)
+    })
+}
+
+fn show_dispute(model: &mut Model, expense_id: Uuid) -> Command<Effect, Event> {
+    model.session.reviewing_dispute = Some(expense_id);
+    model.session.screen = Screen::Dispute;
+    render::render()
 }
 
 impl App for BorrowChecker {
@@ -419,28 +607,215 @@ impl App for BorrowChecker {
         event: Self::Event,
         model: &mut Self::Model,
     ) -> Command<Self::Effect, Self::Event> {
+        // A switch is atomic: only its matching LedgerLoaded/LedgerLoadFailed
+        // may finish it. Other commits would merge partial records using the
+        // wrong current ledger. A newer SwitchLedger may replace the pending
+        // destination; stale load responses are ignored by ID and generation.
+        if model.session.pending_ledger.is_some()
+            && event_would_persist(&event)
+            && !matches!(&event, Event::SwitchLedger(_) | Event::LedgerLoaded { .. })
+        {
+            model.session.error = Some(LEDGER_SWITCH_BUSY.to_string());
+            return render::render();
+        }
+        // Serialize saves until the in-flight/failed operation is acknowledged.
+        // Draft edits and navigation remain available, but no second command
+        // can mutate domain state or strand the first operation's version.
+        if save_unresolved(model) && event_would_persist(&event) {
+            return save_error(model);
+        }
         match event {
-            Event::LoadHistory => {
-                Command::request_from_shell(ReadHistoryOperation).then_send(Event::HistoryLoaded)
-            }
+            Event::LoadHistory => read_history_command(),
             Event::HistoryLoaded(entries) => {
                 model.session.history = entries;
                 render::render()
             }
+            Event::DismissError => {
+                model.session.error = None;
+                render::render()
+            }
+            Event::LoadFailed(message) => {
+                // Keep the last good model/view; only the typed load error and
+                // its Retry action replace the loading state.
+                model.session.load_error = Some(message);
+                render::render()
+            }
+            Event::RetryLoad => {
+                // The shell intercepts this event, re-reads storage, and sends
+                // ModelLoaded or LoadFailed. There is deliberately no domain
+                // command re-run here.
+                render::render()
+            }
+            Event::ModelLoaded(loaded) => {
+                *model = *loaded;
+                model.restrict_to_current_ledger();
+                model.session.load_error = None;
+                render::render().then(read_history_command())
+            }
+            Event::SaveFailed(operation) => {
+                let change_id = operation.change_id;
+                // Only a genuinely in-flight operation can fail into Retry.
+                // The first matching result resolves that attempt; later
+                // duplicates have no active ID and are completely inert.
+                if model.session.active_save != Some(change_id) {
+                    return render::render();
+                }
+                model.session.active_save = None;
+                model.session.retry_in_flight = false;
+                model.session.error = Some(SAVE_ERROR.to_string());
+                model.session.pending_retry = Some(Box::new(operation));
+                // Resolve mutations leave the dispute visible while pending.
+                // Restore it defensively if a shell supplied an older snapshot.
+                let restore = model
+                    .session
+                    .pending_resolve
+                    .as_ref()
+                    .filter(|pending| pending.change_id == change_id)
+                    .cloned();
+                if let Some(pending) = restore {
+                    if !model
+                        .session
+                        .disputes
+                        .iter()
+                        .any(|dispute| dispute.expense_id == pending.dispute.expense_id)
+                    {
+                        model.session.disputes.push(pending.dispute.clone());
+                    }
+                    model.session.reviewing_dispute = Some(pending.dispute.expense_id);
+                    model.session.screen = Screen::Dispute;
+                }
+                render::render()
+            }
+            Event::SaveSucceeded(change_id) => {
+                // Acknowledgements are valid only for the active operation;
+                // an old ack must not clear a newer save, draft, or dispute.
+                if unresolved_save_id(model) != Some(change_id) {
+                    return render::render();
+                }
+                let retry_matches = model
+                    .session
+                    .pending_retry
+                    .as_ref()
+                    .is_some_and(|operation| operation.change_id == change_id);
+                let nav_matches = model
+                    .session
+                    .pending_nav
+                    .as_ref()
+                    .is_some_and(|pending| pending.change_id == change_id);
+                let resolve_matches = model
+                    .session
+                    .pending_resolve
+                    .as_ref()
+                    .is_some_and(|pending| pending.change_id == change_id);
+                model.session.active_save = None;
+                model.session.pending_retry = None;
+                model.session.retry_in_flight = false;
+                if retry_matches {
+                    model.session.error = None;
+                }
+                if nav_matches {
+                    let pending = model.session.pending_nav.take().expect("matched above");
+                    let editor_changed = pending.clear_editor
+                        && pending.draft_revision != model.session.draft_revision;
+                    let settle_changed = pending.clear_settle
+                        && pending.settle_revision != model.session.settle_revision;
+                    if editor_changed {
+                        model.session.screen = Screen::Editor;
+                    } else if settle_changed {
+                        model.session.screen = Screen::Settle;
+                    } else {
+                        model.session.screen = pending.screen;
+                        if pending.clear_editor {
+                            model.session.editing_expense = None;
+                            model.session.reviewing_dispute = None;
+                            model.session.draft = ExpenseDraft::default();
+                            bump_draft_revision(model);
+                        }
+                        if pending.clear_settle {
+                            model.session.settle = SettleDraft::default();
+                            bump_settle_revision(model);
+                        }
+                    }
+                }
+                if resolve_matches {
+                    let pending = model.session.pending_resolve.take().expect("matched above");
+                    let unchanged = model
+                        .session
+                        .disputes
+                        .iter()
+                        .find(|dispute| {
+                            dispute.expense_id == pending.dispute.expense_id
+                                && dispute.ledger_id == pending.dispute.ledger_id
+                        })
+                        .is_some_and(|current| {
+                            let current_ids: BTreeSet<Uuid> = current
+                                .choices
+                                .iter()
+                                .map(|choice| choice.version_id)
+                                .collect();
+                            current_ids == pending.reviewed_version_ids
+                                && current.picked == Some(pending.picked_version_id)
+                        });
+                    if unchanged {
+                        model
+                            .session
+                            .disputes
+                            .retain(|dispute| dispute.expense_id != pending.dispute.expense_id);
+                        model.session.reviewing_dispute = None;
+                        model.session.screen = Screen::GroupDetail;
+                    } else {
+                        if let Some(current) = model.session.disputes.iter_mut().find(|dispute| {
+                            dispute.expense_id == pending.dispute.expense_id
+                                && dispute.ledger_id == pending.dispute.ledger_id
+                        }) {
+                            current.picked = None;
+                        }
+                        model.session.reviewing_dispute = Some(pending.dispute.expense_id);
+                        model.session.screen = Screen::Dispute;
+                        model.session.error = Some(VERSIONS_CHANGED.to_string());
+                    }
+                }
+                render::render()
+            }
+            Event::RetrySave => {
+                if model.session.retry_in_flight {
+                    return render::render();
+                }
+                if let Some(operation) = model.session.pending_retry.clone() {
+                    // Re-emit the identical operation: same change ID, content,
+                    // envelopes and expected version. Storage deduplicates an
+                    // ambiguous success and rejects changed content under it.
+                    model.session.retry_in_flight = true;
+                    model.session.active_save = Some(operation.change_id);
+                    render::render()
+                        .then(persist_command(*operation))
+                        .then(read_history_command())
+                } else {
+                    render::render()
+                }
+            }
+            Event::Sync => {
+                // Local adapters' pull/push are honest no-ops. Pending stays 0.
+                notify("Already up to date — no remote in this build.".to_string())
+            }
             Event::Navigate(screen) => {
                 model.session.screen = screen;
-                render::render()
+                if screen == Screen::Activity {
+                    render::render().then(read_history_command())
+                } else {
+                    render::render()
+                }
             }
             Event::SelectEntity(id) => {
                 if model.entities.iter().any(|e| e.id == id && !e.removed) {
                     model.session.selected_entity = Some(id);
                     // Always navigate into the app after picking an identity —
                     // otherwise after "Switch identity" the screen would stay
-                    // on Identity with no way forward.
+                    // on onboarding with no way forward.
                     model.session.screen = if model.session.current_ledger.is_some() {
-                        Screen::LedgerDetail
+                        Screen::GroupDetail
                     } else {
-                        Screen::Ledgers
+                        Screen::Groups
                     };
                     persist_only(model)
                 } else {
@@ -449,7 +824,7 @@ impl App for BorrowChecker {
             }
             Event::ResetUser => {
                 model.session.selected_entity = None;
-                model.session.screen = Screen::Identity;
+                model.session.screen = Screen::Onboarding;
                 persist_only(model)
             }
 
@@ -469,11 +844,11 @@ impl App for BorrowChecker {
                         domain_change(model, payload, move |m| {
                             m.entities.push(entity);
                             // Flow 2: after saving entity.added during onboarding,
-                            // select the new person. When adding a member from
-                            // settings (identity already chosen), keep the selection.
+                            // select the new person. When adding a member from Me,
+                            // keep the existing selection.
                             if m.session.selected_entity.is_none() {
                                 m.session.selected_entity = Some(new_id);
-                                m.session.screen = Screen::Ledgers;
+                                m.session.screen = Screen::Groups;
                             }
                         })
                     }
@@ -520,41 +895,68 @@ impl App for BorrowChecker {
 
             Event::SwitchLedger(id) => {
                 if model.ledgers.iter().any(|l| l.id == id) {
-                    model.session.current_ledger = Some(id);
-                    model.session.screen = Screen::LedgerDetail;
-                    // Records of the newly opened ledger are loaded from storage
-                    // on demand; the shell answers with LedgerLoaded, which swaps
-                    // the records in and only then persists (so a commit never
-                    // carries another ledger's records under the new current).
-                    Command::request_from_shell(ReadLedgerOperation { ledger_id: id }).then_send(
-                        move |data| Event::LedgerLoaded {
-                            ledger_id: id,
-                            data,
-                        },
-                    )
+                    // Do not touch current_ledger or its records until the read
+                    // succeeds. The generation also rejects ABA responses when
+                    // the same ledger is selected again before an old reply.
+                    model.session.ledger_generation =
+                        model.session.ledger_generation.wrapping_add(1);
+                    let generation = model.session.ledger_generation;
+                    model.session.pending_ledger = Some(id);
+                    Command::request_from_shell(ReadLedgerOperation {
+                        ledger_id: id,
+                        generation,
+                    })
+                    .then_send(move |data| Event::LedgerLoaded {
+                        ledger_id: id,
+                        generation,
+                        data,
+                    })
                 } else {
                     notify("Unknown ledger".to_string())
                 }
             }
-            Event::LedgerLoaded { ledger_id, data } => {
-                if model.session.current_ledger == Some(ledger_id) {
+            Event::LedgerLoaded {
+                ledger_id,
+                generation,
+                data,
+            } => {
+                if model.session.pending_ledger == Some(ledger_id)
+                    && model.session.ledger_generation == generation
+                {
+                    model.session.current_ledger = Some(ledger_id);
+                    model.session.pending_ledger = None;
                     model.expenses = data
                         .expenses
                         .into_iter()
                         .filter(|e| e.ledger_id == ledger_id)
                         .collect();
+                    Model::sanitize_expense_splits(&mut model.expenses);
                     model.settlements = data
                         .settlements
                         .into_iter()
                         .filter(|s| s.ledger_id == ledger_id)
                         .collect();
-                    // Now that memory holds the new current ledger's records,
-                    // persist the session change (the merge in the shell keeps
-                    // every other ledger's records from disk).
-                    persist_only(model)
+                    model.session.screen = Screen::GroupDetail;
+                    // Only now is the partial model safe to merge and persist.
+                    persist_only(model).then(read_history_command())
                 } else {
+                    // A newer switch superseded this response.
                     render::render()
                 }
+            }
+            Event::LedgerLoadFailed {
+                ledger_id,
+                generation,
+            } => {
+                if model.session.pending_ledger == Some(ledger_id)
+                    && model.session.ledger_generation == generation
+                {
+                    model.session.pending_ledger = None;
+                    model.session.error = Some(LOAD_ERROR.to_string());
+                }
+                // Stale failures are ignored; either way the old ledger and its
+                // records were never changed.
+                render::render()
             }
             Event::SetNewLedgerName(name) => {
                 model.session.new_ledger.name = name;
@@ -591,7 +993,7 @@ impl App for BorrowChecker {
                 domain_change(model, payload, move |m| {
                     m.ledgers.push(ledger);
                     m.session.current_ledger = Some(new_id);
-                    m.session.screen = Screen::LedgerDetail;
+                    m.session.screen = Screen::GroupDetail;
                     m.session.new_ledger = NewLedgerDraft::default();
                 })
             }
@@ -665,57 +1067,121 @@ impl App for BorrowChecker {
             }
 
             Event::OpenExpenseForm(editing) => {
-                model.session.editing_expense = editing;
-                model.session.draft = ExpenseDraft::default();
-                if let Some(ledger_id) = model.session.current_ledger {
-                    let participants: Vec<Uuid> = model
-                        .ledgers
-                        .iter()
-                        .find(|l| l.id == ledger_id)
-                        .map(|l| {
-                            l.participants
-                                .iter()
-                                .copied()
-                                .filter(|p| model.entities.iter().any(|e| e.id == *p && !e.removed))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    if let Some(id) = editing {
-                        if let Some(expense) = model.expenses.iter().find(|e| e.id == id).cloned() {
-                            model.session.draft = ExpenseDraft {
-                                description: expense.description,
-                                amount_text: expense.amount.to_string(),
-                                paid_by: Some(expense.paid_by),
-                                split_among: expense.splits.iter().map(|s| s.entity_id).collect(),
-                                error: None,
-                            };
-                        }
-                    } else {
-                        model.session.draft.paid_by = model
-                            .session
-                            .selected_entity
-                            .filter(|id| participants.contains(id))
-                            .or_else(|| participants.first().copied());
-                        model.session.draft.split_among = participants;
-                    }
+                let Some(ledger_id) = model.session.current_ledger else {
+                    return notify("No ledger selected".to_string());
+                };
+                if let Some(expense_id) = editing
+                    && current_dispute(model, expense_id).is_some()
+                {
+                    // Ordinary edits to a disputed expense are blocked.
+                    return show_dispute(model, expense_id);
                 }
-                model.session.screen = Screen::ExpenseForm;
+                let participants = editable_participants(model, ledger_id);
+                let mut draft = ExpenseDraft {
+                    currency: validation::ledger_currency(model, ledger_id),
+                    paid_by: model
+                        .session
+                        .selected_entity
+                        .filter(|id| participants.contains(id))
+                        .or_else(|| participants.first().copied()),
+                    split_among: participants.clone(),
+                    custom: participants
+                        .iter()
+                        .map(|id| CustomShareDraft {
+                            entity_id: *id,
+                            input: String::new(),
+                        })
+                        .collect(),
+                    ..ExpenseDraft::default()
+                };
+                if let Some(expense_id) = editing {
+                    let Some(expense) = model
+                        .expenses
+                        .iter()
+                        .find(|expense| expense.id == expense_id && expense.ledger_id == ledger_id)
+                        .cloned()
+                    else {
+                        return notify("Unknown expense".to_string());
+                    };
+                    draft.description = expense.description.clone();
+                    draft.amount_text = expense.amount.to_string();
+                    draft.currency = expense.currency.clone();
+                    draft.datetime_text = expense.datetime.to_rfc3339();
+                    draft.paid_by = Some(expense.paid_by);
+                    draft.split_mode = expense.split_mode;
+                    // Keep membership in both representations so changing the
+                    // mode never silently drops the people in the expense.
+                    draft.split_among =
+                        expense.splits.iter().map(|split| split.entity_id).collect();
+                    if expense.split_mode == SplitMode::Custom {
+                        draft.custom = participants
+                            .iter()
+                            .map(|id| {
+                                let input = expense
+                                    .splits
+                                    .iter()
+                                    .find(|split| split.entity_id == *id)
+                                    .map(|split| match &split.kind {
+                                        SplitKind::Fixed(amount) => amount.to_string(),
+                                        SplitKind::Ratio(ratio) => ratio.to_string(),
+                                    })
+                                    .unwrap_or_default();
+                                CustomShareDraft {
+                                    entity_id: *id,
+                                    input,
+                                }
+                            })
+                            .collect();
+                    }
+                } else {
+                    // A new expense starts in Equal mode with every active
+                    // participant picked; empty datetime means "now" on save.
+                    draft.split_mode = SplitMode::Equal;
+                    draft.datetime_text = String::new();
+                }
+                dedup_draft(&mut draft);
+                model.session.editing_expense = editing;
+                model.session.draft = draft;
+                model.session.screen = Screen::Editor;
+                bump_draft_revision(model);
                 render::render()
             }
-            Event::UpdateDraft(draft) => {
+            Event::UpdateDraft(mut draft) => {
+                dedup_draft(&mut draft);
                 model.session.draft = draft;
+                bump_draft_revision(model);
                 render::render()
             }
             Event::SetDraftDescription(text) => {
                 model.session.draft.description = text;
+                bump_draft_revision(model);
                 render::render()
             }
             Event::SetDraftAmount(text) => {
                 model.session.draft.amount_text = text;
+                bump_draft_revision(model);
+                render::render()
+            }
+            Event::SetDraftCurrency(currency) => {
+                model.session.draft.currency = currency;
+                bump_draft_revision(model);
+                render::render()
+            }
+            Event::SetDraftDatetime(datetime) => {
+                model.session.draft.datetime_text = datetime;
+                bump_draft_revision(model);
                 render::render()
             }
             Event::SetDraftPayer(id) => {
                 model.session.draft.paid_by = id;
+                bump_draft_revision(model);
+                render::render()
+            }
+            Event::SetDraftSplitMode(split_mode) => {
+                // Keep both split_among and custom inputs untouched so switching
+                // modes preserves the user's membership and raw share inputs.
+                model.session.draft.split_mode = split_mode;
+                bump_draft_revision(model);
                 render::render()
             }
             Event::ToggleDraftParticipant { id, checked } => {
@@ -726,21 +1192,64 @@ impl App for BorrowChecker {
                 } else {
                     model.session.draft.split_among.retain(|p| *p != id);
                 }
+                dedup_draft(&mut model.session.draft);
+                bump_draft_revision(model);
+                render::render()
+            }
+            Event::SetCustomShare { entity_id, input } => {
+                if let Some(share) = model
+                    .session
+                    .draft
+                    .custom
+                    .iter_mut()
+                    .find(|share| share.entity_id == entity_id)
+                {
+                    share.input = input;
+                } else {
+                    model
+                        .session
+                        .draft
+                        .custom
+                        .push(CustomShareDraft { entity_id, input });
+                }
+                dedup_draft(&mut model.session.draft);
+                bump_draft_revision(model);
                 render::render()
             }
             Event::SubmitExpense => {
                 let Some(ledger_id) = model.session.current_ledger else {
                     return notify("No ledger selected".to_string());
                 };
-                let expense_id = model.session.editing_expense.unwrap_or_else(Uuid::new_v4);
+                let editing = model.session.editing_expense;
+                if let Some(expense_id) = editing
+                    && current_dispute(model, expense_id).is_some()
+                {
+                    return show_dispute(model, expense_id);
+                }
+                let expense_id = editing.unwrap_or_else(Uuid::new_v4);
+                let preserve_datetime = editing.and_then(|id| {
+                    model
+                        .expenses
+                        .iter()
+                        .find(|expense| expense.id == id && expense.ledger_id == ledger_id)
+                        .map(|expense| expense.datetime)
+                });
                 let draft = model.session.draft.clone();
-                match validation::build_expense(model, ledger_id, expense_id, &draft) {
+                match validation::build_expense(
+                    model,
+                    ledger_id,
+                    expense_id,
+                    &draft,
+                    preserve_datetime,
+                ) {
                     Err(msg) => {
                         model.session.draft.error = Some(msg);
+                        model.session.screen = Screen::Editor;
+                        bump_draft_revision(model);
                         render::render()
                     }
                     Ok(expense) => {
-                        let payload = if model.session.editing_expense.is_some() {
+                        let payload = if editing.is_some() {
                             DomainEvent::ExpenseUpdated {
                                 expense_id,
                                 expense: expense.clone(),
@@ -750,49 +1259,61 @@ impl App for BorrowChecker {
                                 expense: expense.clone(),
                             }
                         };
-                        domain_change(model, payload, move |m| {
-                            if m.session.editing_expense.is_some() {
-                                if let Some(e) = m.expenses.iter_mut().find(|e| e.id == expense.id)
-                                {
-                                    *e = expense;
+                        // INTERIM: the changed expense is visible in memory behind
+                        // the editor before the ack. Navigation and draft cleanup
+                        // are deferred so a failed save never destroys the input.
+                        model.session.screen = Screen::Editor;
+                        domain_change_with_id(
+                            model,
+                            payload,
+                            move |m| {
+                                if editing.is_some() {
+                                    if let Some(existing) =
+                                        m.expenses.iter_mut().find(|e| e.id == expense.id)
+                                    {
+                                        *existing = expense;
+                                    }
+                                } else {
+                                    m.expenses.push(expense);
                                 }
-                            } else {
-                                m.expenses.push(expense);
-                            }
-                            m.session.screen = Screen::LedgerDetail;
-                            m.session.editing_expense = None;
-                            m.session.draft = ExpenseDraft::default();
-                        })
+                            },
+                            Some(DeferredAction::Editor),
+                        )
+                        .0
                     }
                 }
             }
             Event::DeleteExpense(id) => {
+                if current_dispute(model, id).is_some() {
+                    return show_dispute(model, id);
+                }
                 if !model.expenses.iter().any(|e| e.id == id) {
                     return notify("Unknown expense".to_string());
                 }
                 let payload = DomainEvent::ExpenseDeleted { expense_id: id };
-                domain_change(model, payload, move |m| {
-                    m.expenses.retain(|e| e.id != id);
-                    m.session.screen = Screen::LedgerDetail;
-                    m.session.editing_expense = None;
-                    m.session.draft = ExpenseDraft::default();
-                })
+                // As with SubmitExpense, only the domain mutation happens now;
+                // navigation and editor cleanup wait for SaveSucceeded.
+                domain_change_with_id(
+                    model,
+                    payload,
+                    move |m| {
+                        m.expenses.retain(|e| e.id != id);
+                    },
+                    Some(DeferredAction::Editor),
+                )
+                .0
             }
 
             Event::OpenSettle => {
-                let options: Vec<Uuid> = model
-                    .session
-                    .current_ledger
-                    .and_then(|lid| {
-                        model.ledgers.iter().find(|l| l.id == lid).map(|l| {
-                            l.participants
-                                .iter()
-                                .copied()
-                                .filter(|p| model.entities.iter().any(|e| e.id == *p && !e.removed))
-                                .collect()
-                        })
-                    })
-                    .unwrap_or_default();
+                if ledger_has_dispute(model) {
+                    model.session.error =
+                        Some("Resolve the open conflict before settling up.".to_string());
+                    return render::render();
+                }
+                let Some(ledger_id) = model.session.current_ledger else {
+                    return notify("No ledger selected".to_string());
+                };
+                let options = editable_participants(model, ledger_id);
                 let mut settle = SettleDraft::default();
                 settle.from = model
                     .session
@@ -801,36 +1322,49 @@ impl App for BorrowChecker {
                 settle.to = options.iter().copied().find(|id| Some(*id) != settle.from);
                 model.session.settle = settle;
                 model.session.screen = Screen::Settle;
+                bump_settle_revision(model);
                 render::render()
             }
             Event::SetSettleFrom(from) => {
                 model.session.settle.from = from;
+                bump_settle_revision(model);
                 render::render()
             }
             Event::SetSettleTo(to) => {
                 model.session.settle.to = to;
+                bump_settle_revision(model);
                 render::render()
             }
             Event::SetSettleAmount(amount_text) => {
                 model.session.settle.amount_text = amount_text;
+                bump_settle_revision(model);
                 render::render()
             }
             Event::RecordSettlement => {
                 let Some(ledger_id) = model.session.current_ledger else {
                     return notify("No ledger selected".to_string());
                 };
+                // A conflict may have appeared after the settle screen opened.
+                // Re-check at confirmation, before validation or mutation.
+                if ledger_has_dispute(model) {
+                    model.session.error =
+                        Some("Resolve the open conflict before settling up.".to_string());
+                    return render::render();
+                }
                 let Some(ledger) = model.ledgers.iter().find(|l| l.id == ledger_id).cloned() else {
                     return notify("Unknown ledger".to_string());
                 };
                 let settle = model.session.settle.clone();
                 let (Some(from), Some(to)) = (settle.from, settle.to) else {
                     model.session.settle.error = Some("Choose payer and receiver".to_string());
+                    bump_settle_revision(model);
                     return render::render();
                 };
                 match validation::validate_settlement(model, &ledger, from, to, &settle.amount_text)
                 {
                     Err(msg) => {
                         model.session.settle.error = Some(msg);
+                        bump_settle_revision(model);
                         render::render()
                     }
                     Ok((amount, currency)) => {
@@ -846,205 +1380,233 @@ impl App for BorrowChecker {
                         let payload = DomainEvent::SettlementRecorded {
                             settlement: settlement.clone(),
                         };
-                        domain_change(model, payload, move |m| {
-                            m.settlements.push(settlement);
-                            m.session.screen = Screen::LedgerDetail;
-                            m.session.settle = SettleDraft::default();
-                        })
+                        // Keep the settle form and its values until the save is
+                        // acknowledged, just like the expense editor.
+                        model.session.screen = Screen::Settle;
+                        domain_change_with_id(
+                            model,
+                            payload,
+                            move |m| {
+                                m.settlements.push(settlement);
+                            },
+                            Some(DeferredAction::Settlement),
+                        )
+                        .0
                     }
                 }
+            }
+
+            // E2E FIXTURE ONLY: this dispute is transient session state, is
+            // never persisted, and exists only because this build has no sync.
+            Event::InjectTestDispute => {
+                let Some(ledger_id) = model.session.current_ledger else {
+                    return notify("No ledger selected".to_string());
+                };
+                let expense = model
+                    .expenses
+                    .iter()
+                    .find(|expense| expense.ledger_id == ledger_id)
+                    .cloned()
+                    .or_else(|| {
+                        // E2E only: after a deferred delete mutation, rebuild a
+                        // replacement fixture from the last valid review version.
+                        model
+                            .session
+                            .disputes
+                            .iter()
+                            .find(|dispute| dispute.ledger_id == ledger_id)
+                            .and_then(|dispute| {
+                                dispute
+                                    .choices
+                                    .iter()
+                                    .find_map(|choice| choice.expense.clone())
+                            })
+                    });
+                let Some(expense) = expense else {
+                    return notify("No expense available for the conflict fixture.".to_string());
+                };
+                if let Err(message) = validation::validate_expense(model, &expense) {
+                    model.session.error = Some(message);
+                    return render::render();
+                }
+                let author = model.session.selected_entity.unwrap_or(expense.paid_by);
+                let another = model
+                    .ledgers
+                    .iter()
+                    .find(|ledger| ledger.id == ledger_id)
+                    .and_then(|ledger| ledger.participants.iter().copied().find(|id| *id != author))
+                    .unwrap_or(author);
+                let later = Utc::now() + chrono::Duration::seconds(60);
+                let mut conflicting = expense.clone();
+                // Change copy rather than amount: fixed custom splits would
+                // become invalid if the total changed without adjusting them.
+                conflicting.description = if expense.description.is_empty() {
+                    "Conflicting edit".to_string()
+                } else {
+                    format!("{} (conflicting edit)", expense.description)
+                };
+                conflicting.datetime = later;
+                if let Err(message) = validation::validate_expense(model, &conflicting) {
+                    model.session.error = Some(message);
+                    return render::render();
+                }
+                let dispute = Dispute {
+                    expense_id: expense.id,
+                    ledger_id,
+                    picked: None,
+                    choices: vec![
+                        DisputeChoice {
+                            version_id: Uuid::new_v4(),
+                            author,
+                            at: expense.datetime,
+                            expense: Some(expense.clone()),
+                        },
+                        DisputeChoice {
+                            version_id: Uuid::new_v4(),
+                            author: another,
+                            at: later,
+                            expense: Some(conflicting),
+                        },
+                        DisputeChoice {
+                            version_id: Uuid::new_v4(),
+                            author: another,
+                            at: later,
+                            expense: None,
+                        },
+                    ],
+                };
+                model
+                    .session
+                    .disputes
+                    .retain(|existing| existing.expense_id != expense.id);
+                model.session.disputes.push(dispute);
+                show_dispute(model, expense.id)
+            }
+            Event::OpenDisputeReview(expense_id) => {
+                if current_dispute(model, expense_id).is_some() {
+                    show_dispute(model, expense_id)
+                } else {
+                    notify("No conflict is open for this expense.".to_string())
+                }
+            }
+            Event::PickDisputeVersion {
+                expense_id,
+                version_id,
+            } => {
+                if let Some(dispute) = model.session.disputes.iter_mut().find(|dispute| {
+                    Some(dispute.ledger_id) == model.session.current_ledger
+                        && dispute.expense_id == expense_id
+                }) && dispute
+                    .choices
+                    .iter()
+                    .any(|choice| choice.version_id == version_id)
+                {
+                    dispute.picked = Some(version_id);
+                    return render::render();
+                }
+                notify("That conflict version is no longer available.".to_string())
+            }
+            Event::ResolveKeepVersion {
+                expense_id,
+                version_id,
+            } => {
+                let Some(dispute) = current_dispute(model, expense_id) else {
+                    return notify("No conflict is open for this expense.".to_string());
+                };
+                // Confirmation must match the current pick and a version that
+                // is still present; stale review confirmations are rejected.
+                if dispute.picked != Some(version_id)
+                    || !dispute
+                        .choices
+                        .iter()
+                        .any(|choice| choice.version_id == version_id)
+                {
+                    return notify("That conflict version is no longer available.".to_string());
+                }
+                let Some(choice) = dispute
+                    .choices
+                    .iter()
+                    .find(|choice| choice.version_id == version_id)
+                    .cloned()
+                else {
+                    return notify("That conflict version is no longer available.".to_string());
+                };
+                let Some(expense) = choice.expense else {
+                    return notify(
+                        "That version deletes the expense. Use Delete expense.".to_string(),
+                    );
+                };
+                if expense.id != expense_id || expense.ledger_id != dispute.ledger_id {
+                    model.session.error =
+                        Some("That conflict version is no longer valid.".to_string());
+                    return render::render();
+                }
+                if let Err(message) = validation::validate_expense(model, &expense) {
+                    model.session.error = Some(message);
+                    return render::render();
+                }
+                // INTERIM: durable expense.resolved with all reviewed IDs comes
+                // with sync. The ordinary update is saved now, but the dispute
+                // stays open until this exact change ID is acknowledged.
+                let payload = DomainEvent::ExpenseUpdated {
+                    expense_id,
+                    expense: expense.clone(),
+                };
+                model.session.screen = Screen::Dispute;
+                domain_change_with_id(
+                    model,
+                    payload,
+                    move |m| {
+                        if let Some(index) = m.expenses.iter().position(|e| e.id == expense.id) {
+                            m.expenses[index] = expense;
+                        } else {
+                            // A deletion may have won the in-memory race while
+                            // this resolution was saving; Keep restores it.
+                            m.expenses.push(expense);
+                        }
+                    },
+                    Some(DeferredAction::Resolve {
+                        dispute,
+                        picked_version_id: version_id,
+                    }),
+                )
+                .0
+            }
+            Event::ResolveDeleteExpense { expense_id } => {
+                let Some(dispute) = current_dispute(model, expense_id) else {
+                    return notify("No conflict is open for this expense.".to_string());
+                };
+                let Some(picked) = dispute.picked else {
+                    return notify("Pick a conflict version before resolving.".to_string());
+                };
+                if !dispute
+                    .choices
+                    .iter()
+                    .any(|choice| choice.version_id == picked)
+                {
+                    return notify("That conflict version is no longer available.".to_string());
+                }
+                // INTERIM: as above, deletion is deferred visually until ack.
+                let payload = DomainEvent::ExpenseDeleted { expense_id };
+                model.session.screen = Screen::Dispute;
+                domain_change_with_id(
+                    model,
+                    payload,
+                    move |m| {
+                        m.expenses.retain(|expense| expense.id != expense_id);
+                    },
+                    Some(DeferredAction::Resolve {
+                        dispute,
+                        picked_version_id: picked,
+                    }),
+                )
+                .0
             }
         }
     }
 
     fn view(&self, model: &Self::Model) -> Self::ViewModel {
-        // Identity gate: without a selected identity we always show Identity.
-        let screen = if model.session.selected_entity.is_none() {
-            Screen::Identity
-        } else {
-            model.session.screen
-        };
-
-        let entities: Vec<EntityVm> = model
-            .entities
-            .iter()
-            .map(|e| EntityVm {
-                id: e.id,
-                display_name: e.display_name.clone(),
-                removed: e.removed,
-                is_selected: model.session.selected_entity == Some(e.id),
-            })
-            .collect();
-
-        let ledgers: Vec<LedgerSummaryVm> = model
-            .ledgers
-            .iter()
-            .map(|l| LedgerSummaryVm {
-                id: l.id,
-                display_name: l.display_name.clone(),
-                is_current: model.session.current_ledger == Some(l.id),
-            })
-            .collect();
-
-        let current_ledger = model.session.current_ledger.and_then(|lid| {
-            let ledger = model.ledgers.iter().find(|l| l.id == lid)?;
-            let mut expenses: Vec<ExpenseVm> = model
-                .expenses
-                .iter()
-                .filter(|e| e.ledger_id == lid)
-                .map(|e| ExpenseVm {
-                    id: e.id,
-                    description: e.description.clone(),
-                    amount_text: e.amount.to_string(),
-                    currency: e.currency.clone(),
-                    paid_by_name: entity_name(model, e.paid_by),
-                    datetime_text: e.datetime.to_rfc3339(),
-                    shares: e
-                        .splits
-                        .iter()
-                        .map(|s| ShareVm {
-                            entity_id: s.entity_id,
-                            entity_name: entity_name(model, s.entity_id),
-                            amount_text: accounting::share_of(e, s.entity_id).to_string(),
-                        })
-                        .collect(),
-                })
-                .collect();
-            expenses.sort_by(|a, b| b.datetime_text.cmp(&a.datetime_text).then(a.id.cmp(&b.id)));
-
-            let exact = accounting::exact_balances(lid, &model.expenses, &model.settlements);
-            let mut balances: Vec<BalanceVm> = Vec::new();
-            let mut keys: Vec<(Uuid, String)> = exact.keys().cloned().collect();
-            keys.sort_by(|a, b| a.1.cmp(&b.1).then(a.0.cmp(&b.0)));
-            for (entity_id, currency) in keys {
-                let exact_balance = &exact[&(entity_id, currency.clone())];
-                let payable = accounting::payable_balances(&exact, &currency);
-                let cents = payable
-                    .iter()
-                    .find(|(id, _)| *id == entity_id)
-                    .map(|(_, c)| *c)
-                    .unwrap_or(0);
-                balances.push(BalanceVm {
-                    entity_id,
-                    entity_name: entity_name(model, entity_id),
-                    payable_text: accounting::format_cents(cents),
-                    currency: currency.clone(),
-                    exact_text: exact_balance.to_string(),
-                });
-            }
-
-            Some(LedgerDetailVm {
-                id: ledger.id,
-                display_name: ledger.display_name.clone(),
-                participants: ledger
-                    .participants
-                    .iter()
-                    .map(|p| {
-                        let e = model.entities.iter().find(|e| e.id == *p);
-                        EntityVm {
-                            id: *p,
-                            display_name: e.map(|e| e.display_name.clone()).unwrap_or_default(),
-                            removed: e.is_some_and(|e| e.removed),
-                            is_selected: model.session.selected_entity == Some(*p),
-                        }
-                    })
-                    .collect(),
-                expenses,
-                balances,
-            })
-        });
-
-        let draft = {
-            let ledger_participants: Vec<(Uuid, String)> = model
-                .session
-                .current_ledger
-                .and_then(|lid| model.ledgers.iter().find(|l| l.id == lid))
-                .map(|l| {
-                    l.participants
-                        .iter()
-                        .map(|p| (*p, entity_name(model, *p)))
-                        .collect()
-                })
-                .unwrap_or_default();
-            ExpenseDraftVm {
-                editing: model.session.editing_expense,
-                description: model.session.draft.description.clone(),
-                amount_text: model.session.draft.amount_text.clone(),
-                paid_by: model.session.draft.paid_by,
-                participants: ledger_participants
-                    .into_iter()
-                    .map(|(id, display_name)| ParticipantOptionVm {
-                        checked: model.session.draft.split_among.contains(&id),
-                        id,
-                        display_name,
-                    })
-                    .collect(),
-                error: model.session.draft.error.clone(),
-            }
-        };
-
-        let settle = {
-            let options: Vec<EntityVm> = model
-                .session
-                .current_ledger
-                .and_then(|lid| model.ledgers.iter().find(|l| l.id == lid))
-                .map(|l| {
-                    l.participants
-                        .iter()
-                        .filter(|p| model.entities.iter().any(|e| e.id == **p && !e.removed))
-                        .map(|p| EntityVm {
-                            id: *p,
-                            display_name: entity_name(model, *p),
-                            removed: false,
-                            is_selected: false,
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            SettleVm {
-                from: model.session.settle.from,
-                to: model.session.settle.to,
-                amount_text: model.session.settle.amount_text.clone(),
-                options,
-                error: model.session.settle.error.clone(),
-            }
-        };
-
-        let new_ledger = NewLedgerVm {
-            name: model.session.new_ledger.name.clone(),
-            participants: model
-                .entities
-                .iter()
-                .filter(|e| !e.removed)
-                .map(|e| ParticipantOptionVm {
-                    id: e.id,
-                    display_name: e.display_name.clone(),
-                    checked: model.session.new_ledger.participants.contains(&e.id),
-                })
-                .collect(),
-        };
-
-        ViewModel {
-            screen,
-            entities,
-            selected_entity: model.session.selected_entity,
-            ledgers,
-            current_ledger,
-            draft,
-            new_ledger,
-            settle,
-            history: model
-                .session
-                .history
-                .iter()
-                .map(|e| HistoryEntryVm {
-                    id: e.id,
-                    event_type: e.event_type.clone(),
-                    at: e.at.to_rfc3339(),
-                    by: e.by,
-                })
-                .collect(),
-        }
+        view::build(model)
     }
 }
 
@@ -1053,21 +1615,50 @@ mod tests {
     use super::*;
     use crux_core::Core;
 
-    fn core() -> Core<BorrowChecker> {
-        Core::new()
+    /// Test shell that acknowledges successful persists immediately, like the
+    /// real shell. Failure/ack tests use process_event_raw to control timing.
+    struct TestCore(Core<BorrowChecker>);
+
+    impl TestCore {
+        fn view(&self) -> ViewModel {
+            self.0.view()
+        }
+
+        fn process_event(&self, event: Event) -> Vec<Effect> {
+            let effects = self.0.process_event(event);
+            let change_ids: Vec<Uuid> = effects
+                .iter()
+                .filter_map(|effect| match effect {
+                    Effect::Persist(operation) => Some(operation.operation.change_id),
+                    _ => None,
+                })
+                .collect();
+            for change_id in change_ids {
+                self.0.process_event(Event::SaveSucceeded(change_id));
+            }
+            effects
+        }
+
+        fn process_event_raw(&self, event: Event) -> Vec<Effect> {
+            self.0.process_event(event)
+        }
     }
 
-    fn entity_id(core: &Core<BorrowChecker>, name: &str) -> Uuid {
+    fn core() -> TestCore {
+        TestCore(Core::new())
+    }
+
+    fn entity_id(core: &TestCore, name: &str) -> Uuid {
         core.view()
             .entities
             .iter()
-            .find(|e| e.display_name == name)
+            .find(|entity| entity.display_name == name)
             .unwrap()
             .id
     }
 
-    /// Set up Ana + Bo, a ledger with both, return the core.
-    fn setup_two_entities() -> Core<BorrowChecker> {
+    /// Set up Ana + Bo and a ledger with both, returning the core.
+    fn setup_two_entities() -> TestCore {
         let core = core();
         core.process_event(Event::AddEntity {
             display_name: "Ana".to_string(),
@@ -1090,37 +1681,87 @@ mod tests {
         core
     }
 
-    fn draft_from_vm(vm: &ExpenseDraftVm) -> ExpenseDraft {
+    fn setup_three_entities() -> TestCore {
+        let core = setup_two_entities();
+        core.process_event(Event::AddEntity {
+            display_name: "Cleo".to_string(),
+        });
+        let cleo = entity_id(&core, "Cleo");
+        let ledger_id = core.view().ledgers[0].id;
+        core.process_event(Event::AddLedgerParticipant {
+            ledger_id,
+            entity_id: cleo,
+        });
+        core
+    }
+
+    /// Rebuild raw draft input from the editor VM. This is test/setup plumbing,
+    /// not a frontend path: frontends send raw edit events and never parse
+    /// formatted preview text back into values.
+    fn draft_from_vm(vm: &EditorVm) -> ExpenseDraft {
         ExpenseDraft {
             description: vm.description.clone(),
             amount_text: vm.amount_text.clone(),
+            currency: vm.currency.clone(),
+            datetime_text: vm.datetime_text.clone(),
             paid_by: vm.paid_by,
+            split_mode: vm.split_mode,
             split_among: vm
-                .participants
+                .equal_participants
                 .iter()
-                .filter(|p| p.checked)
-                .map(|p| p.id)
+                .filter(|participant| participant.checked)
+                .map(|participant| participant.id)
                 .collect(),
-            error: None,
+            custom: vm
+                .custom_shares
+                .iter()
+                .map(|share| CustomShareDraft {
+                    entity_id: share.entity_id,
+                    input: share.input.clone(),
+                })
+                .collect(),
+            error: vm.error.clone(),
         }
     }
 
-    fn add_expense(core: &Core<BorrowChecker>, amount: &str) {
-        core.process_event(Event::OpenExpenseForm(None));
-        let mut draft = draft_from_vm(&core.view().draft);
-        draft.amount_text = amount.to_string();
-        core.process_event(Event::UpdateDraft(draft));
-        core.process_event(Event::SubmitExpense);
-    }
-
-    fn persist_effects(core: &Core<BorrowChecker>, event: Event) -> Vec<PersistOperation> {
+    fn persist_effects(core: &TestCore, event: Event) -> Vec<PersistOperation> {
         core.process_event(event)
             .into_iter()
-            .filter_map(|e| match e {
-                Effect::Persist(op) => Some(op.operation),
+            .filter_map(|effect| match effect {
+                Effect::Persist(operation) => Some(operation.operation),
                 _ => None,
             })
             .collect()
+    }
+
+    fn raw_persist_effects(core: &TestCore, event: Event) -> Vec<PersistOperation> {
+        core.process_event_raw(event)
+            .into_iter()
+            .filter_map(|effect| match effect {
+                Effect::Persist(operation) => Some(operation.operation),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn add_expense_description(
+        core: &TestCore,
+        description: &str,
+        amount: &str,
+    ) -> PersistOperation {
+        core.process_event(Event::OpenExpenseForm(None));
+        let mut draft = draft_from_vm(&core.view().editor);
+        draft.description = description.to_string();
+        draft.amount_text = amount.to_string();
+        core.process_event(Event::UpdateDraft(draft));
+        persist_effects(core, Event::SubmitExpense)
+            .into_iter()
+            .next()
+            .expect("valid expense persists")
+    }
+
+    fn add_expense(core: &TestCore, amount: &str) -> PersistOperation {
+        add_expense_description(core, "", amount)
     }
 
     #[test]
@@ -1130,16 +1771,16 @@ mod tests {
         let bo = entity_id(&core, "Bo");
         core.process_event(Event::SelectEntity(ana));
         core.process_event(Event::OpenExpenseForm(None));
-        // Default payer is the selected identity (Ana); switch to Bo.
-        assert_eq!(core.view().draft.paid_by, Some(ana));
+        assert_eq!(core.view().editor.paid_by, Some(ana));
         core.process_event(Event::SetDraftPayer(Some(bo)));
-        let mut draft = draft_from_vm(&core.view().draft);
+        let mut draft = draft_from_vm(&core.view().editor);
         draft.amount_text = "12".to_string();
         core.process_event(Event::UpdateDraft(draft));
         core.process_event(Event::SubmitExpense);
-        let ledger = core.view().current_ledger.unwrap();
-        assert_eq!(ledger.expenses.len(), 1);
-        assert_eq!(ledger.expenses[0].paid_by_name, "Bo");
+        let vm = core.view();
+        let group = vm.group.unwrap();
+        assert_eq!(group.expenses.len(), 1);
+        assert_eq!(group.expenses[0].meta, "Bo paid · split equally");
     }
 
     #[test]
@@ -1147,10 +1788,8 @@ mod tests {
         let core = setup_two_entities();
         let ana = entity_id(&core, "Ana");
         core.process_event(Event::SelectEntity(ana));
-        // Open and cancel a form first (participants = Ana, Bo).
         core.process_event(Event::OpenExpenseForm(None));
-        core.process_event(Event::Navigate(Screen::LedgerDetail));
-        // Add Cleo as member and as ledger participant.
+        core.process_event(Event::Navigate(Screen::GroupDetail));
         core.process_event(Event::AddEntity {
             display_name: "Cleo".into(),
         });
@@ -1160,52 +1799,74 @@ mod tests {
             ledger_id,
             entity_id: cleo,
         });
-        // Reopen the form: Cleo must be selectable as payer and in the split list.
         core.process_event(Event::OpenExpenseForm(None));
         let vm = core.view();
         let names: Vec<String> = vm
-            .draft
-            .participants
+            .editor
+            .equal_participants
             .iter()
-            .map(|p| p.display_name.clone())
+            .map(|participant| participant.display_name.clone())
             .collect();
+        assert!(names.iter().any(|name| name == "Cleo"));
         assert!(
-            names.iter().any(|n| n == "Cleo"),
-            "split list missing Cleo: {names:?}"
+            vm.editor
+                .payer_options
+                .iter()
+                .any(|participant| participant.id == cleo)
         );
         core.process_event(Event::SetDraftPayer(Some(cleo)));
-        assert_eq!(core.view().draft.paid_by, Some(cleo));
+        assert_eq!(core.view().editor.paid_by, Some(cleo));
     }
 
     #[test]
-    fn shared_case_ana_pays_12_for_two_split_equally() {
-        // The shared test case from docs/architecture.md: Ana pays 12 for
-        // herself and Bo, split equally → Ana +6, Bo −6.
+    fn shared_case_has_spec_shaped_rows_header_and_balances() {
         let core = setup_two_entities();
         let ana = entity_id(&core, "Ana");
-        core.process_event(Event::SelectEntity(ana)); // adding Bo auto-selected Bo
-        add_expense(&core, "12");
+        let bo = entity_id(&core, "Bo");
+        core.process_event(Event::SelectEntity(ana));
+        let created = add_expense_description(&core, "Lunch", "12");
+        let expense = &created.model.expenses[0];
 
         let vm = core.view();
-        assert_eq!(vm.screen, Screen::LedgerDetail);
-        let ledger = vm.current_ledger.as_ref().unwrap();
-        assert_eq!(ledger.expenses.len(), 1);
-        let balances: Vec<(&str, &str)> = ledger
+        assert_eq!(vm.screen, Screen::GroupDetail);
+        assert_eq!(vm.nav, Some(domain::NavTab::Groups));
+        assert_eq!(vm.pending, 0);
+        let group = vm.group.as_ref().unwrap();
+        assert_eq!(group.header.kind, HeaderKind::Owed);
+        assert_eq!(group.header.text, "You are owed 6.00 EUR");
+        assert_eq!(group.expenses.len(), 1);
+        let row = &group.expenses[0];
+        assert_eq!(row.date_text, expense.datetime.format("%b %-d").to_string());
+        assert_eq!(row.description, "Lunch");
+        assert_eq!(row.meta, "Ana paid · split equally");
+        assert_eq!(row.total_text, "12.00 EUR");
+        let share = row.your_share.as_ref().unwrap();
+        assert_eq!(share.kind, YourShareKind::Lent);
+        assert_eq!(share.text, "you lent 6.00 EUR");
+        let balances: Vec<(&str, &str)> = group
             .balances
             .iter()
-            .map(|b| (b.entity_name.as_str(), b.payable_text.as_str()))
+            .map(|balance| (balance.name.as_str(), balance.amount_text.as_str()))
             .collect();
-        assert!(balances.contains(&("Ana", "6.00")));
-        assert!(balances.contains(&("Bo", "-6.00")));
+        assert!(balances.contains(&("Ana", "+6.00 EUR")));
+        assert!(balances.contains(&("Bo", "-6.00 EUR")));
+        assert_eq!(group.participants[0].color_index, avatar_color_index("Ana"));
+        assert_eq!(avatar_color_index("Ana"), 5);
+        assert_eq!(avatar_color_index("Bo"), 6);
 
-        // The event log is persisted via the storage backend; the core keeps
-        // the last_event index (one entry per record: 2 entities + ledger + expense).
+        core.process_event(Event::SelectEntity(bo));
+        let vm = core.view();
+        let group = vm.group.as_ref().unwrap();
+        assert_eq!(group.header.text, "You owe 6.00 EUR");
+        let share = group.expenses[0].your_share.as_ref().unwrap();
+        assert_eq!(share.kind, YourShareKind::Owe);
+        assert_eq!(share.text, "you owe 6.00 EUR");
+
+        // One last-event index entry per record: 2 entities + ledger + expense.
         let persists = persist_effects(&core, Event::SelectEntity(ana));
         let model = &persists.last().unwrap().model;
         assert_eq!(model.last_event.len(), 4);
-        // The expense's creation event is the head of its chain.
-        let expense_id = core.view().current_ledger.as_ref().unwrap().expenses[0].id;
-        assert!(model.last_event.contains_key(&expense_id));
+        assert!(model.last_event.contains_key(&expense.id));
     }
 
     #[test]
@@ -1217,7 +1878,6 @@ mod tests {
         add_expense(&core, "12");
         let first_ledger = core.view().ledgers[0].id;
 
-        // Create a second ledger (becomes current, no expenses yet).
         core.process_event(Event::SetNewLedgerName("Other".into()));
         core.process_event(Event::ToggleNewLedgerParticipant {
             id: ana,
@@ -1228,15 +1888,16 @@ mod tests {
             checked: true,
         });
         core.process_event(Event::CreateLedger);
-        let second_ledger = core.view().ledgers[1].id;
-        assert!(core.view().current_ledger.unwrap().expenses.is_empty());
+        assert!(core.view().group.unwrap().expenses.is_empty());
 
-        // Switching back must request the first ledger's records on demand.
         let effects = core.process_event(Event::SwitchLedger(first_ledger));
-        assert!(effects.iter().any(|e| matches!(e, Effect::ReadLedger(_))));
-        assert_eq!(core.view().screen, Screen::LedgerDetail);
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::ReadLedger(_)))
+        );
+        assert_eq!(core.view().screen, Screen::GroupDetail);
 
-        // The shell answers with the stored records; the model swaps them in.
         let expense = Expense {
             id: Uuid::new_v4(),
             ledger_id: first_ledger,
@@ -1244,124 +1905,456 @@ mod tests {
             paid_by: ana,
             amount: bigdecimal::BigDecimal::from(12),
             currency: "EUR".into(),
-            datetime: chrono::Utc::now(),
-            splits: vec![crate::domain::Split {
+            datetime: Utc::now(),
+            splits: vec![domain::Split {
                 entity_id: ana,
-                kind: crate::domain::SplitKind::Ratio(
-                    crate::domain::Ratio::equal_share(1).unwrap(),
-                ),
+                kind: SplitKind::Ratio(domain::Ratio::equal_share(1).unwrap()),
             }],
+            split_mode: SplitMode::Equal,
         };
-        let data = LedgerData {
-            expenses: vec![expense],
-            settlements: vec![],
-        };
-        core.process_event(Event::LedgerLoaded {
+        let effects = core.process_event(Event::LedgerLoaded {
             ledger_id: first_ledger,
-            data,
-        });
-        let vm = core.view();
-        assert_eq!(vm.current_ledger.as_ref().unwrap().expenses.len(), 1);
-        let _ = second_ledger;
-    }
-
-    #[test]
-    fn load_history_requests_storage_and_exposes_entries_in_view() {
-        let core = setup_two_entities();
-        let effects = core.process_event(Event::LoadHistory);
-        assert!(effects.iter().any(|e| matches!(e, Effect::ReadHistory(_))));
-        // The shell would answer with storage contents; simulate that:
-        let entry = EventEnvelope {
-            id: Uuid::new_v4(),
-            event_type: "expense.created".to_string(),
-            payload: DomainEvent::ExpenseDeleted {
-                expense_id: Uuid::new_v4(),
+            generation: 1,
+            data: LedgerData {
+                expenses: vec![expense],
+                settlements: vec![],
             },
-            at: chrono::Utc::now(),
-            by: Uuid::new_v4(),
-            previous: vec![],
-            corrects: None,
-        };
-        core.process_event(Event::HistoryLoaded(vec![entry]));
-        let vm = core.view();
-        assert_eq!(vm.history.len(), 1);
-        assert_eq!(vm.history[0].event_type, "expense.created");
+        });
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Persist(_)))
+        );
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::ReadHistory(_)))
+        );
+        assert_eq!(core.view().group.unwrap().expenses.len(), 1);
     }
 
     #[test]
-    fn add_entity_rejects_duplicate_names_and_selects_the_new_one() {
+    fn load_history_requests_storage_and_exposes_activity() {
+        let core = setup_two_entities();
+        let created = add_expense_description(&core, "Lunch", "12");
+        let effects = core.process_event(Event::LoadHistory);
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::ReadHistory(_)))
+        );
+        core.process_event(Event::HistoryLoaded(created.events.clone()));
+        let vm = core.view();
+        assert_eq!(vm.activity.len(), 1);
+        assert_eq!(vm.activity[0].verb, "added");
+        assert_eq!(vm.activity[0].summary, "Lunch · 12.00 EUR");
+        assert_eq!(vm.group.unwrap().activity.len(), 1);
+    }
+
+    #[test]
+    fn activity_deletion_uses_record_ledger_map_and_last_expense_payload() {
+        let core = setup_two_entities();
+        let created = add_expense_description(&core, "Lunch", "12");
+        let expense_id = created.model.expenses[0].id;
+        let deleted = persist_effects(&core, Event::DeleteExpense(expense_id)).remove(0);
+        core.process_event(Event::HistoryLoaded(vec![
+            created.events[0].clone(),
+            deleted.events[0].clone(),
+        ]));
+
+        let vm = core.view();
+        let activity = &vm.group.unwrap().activity;
+        assert_eq!(activity.len(), 2);
+        assert_eq!(activity[0].verb, "deleted");
+        assert_eq!(activity[0].version, deleted.events[0].id);
+        assert_eq!(activity[0].summary, "Lunch · 12.00 EUR");
+        assert_eq!(activity[0].text, "Ana · deleted · Lunch · 12.00 EUR");
+        assert_eq!(activity[1].verb, "added");
+        assert_eq!(activity[1].version, created.events[0].id);
+        assert!(!activity[0].pending);
+    }
+
+    #[test]
+    fn add_entity_rejects_duplicate_names_and_selects_the_first_one() {
         let core = core();
         core.process_event(Event::AddEntity {
             display_name: "Ana".to_string(),
         });
         assert_eq!(core.view().selected_entity, Some(entity_id(&core, "Ana")));
-
-        // Duplicate name → notify, no state change, no persist.
         let effects = core.process_event(Event::AddEntity {
             display_name: "Ana".to_string(),
         });
-        assert!(effects.iter().any(|e| matches!(e, Effect::Notify(_))));
-        assert!(!effects.iter().any(|e| matches!(e, Effect::Persist(_))));
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Notify(_)))
+        );
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Persist(_)))
+        );
         assert_eq!(core.view().entities.len(), 1);
     }
 
     #[test]
     fn expense_validation_rejects_bad_amount_and_non_participant_payer() {
         let core = setup_two_entities();
-        let outsider = {
-            core.process_event(Event::AddEntity {
-                display_name: "Cleo".to_string(),
-            });
-            entity_id(&core, "Cleo")
-        };
-        // Adding Cleo auto-selected her; switch back to a ledger participant.
+        core.process_event(Event::AddEntity {
+            display_name: "Cleo".to_string(),
+        });
+        let outsider = entity_id(&core, "Cleo");
         let ana = entity_id(&core, "Ana");
         core.process_event(Event::SelectEntity(ana));
-        core.process_event(Event::Navigate(Screen::LedgerDetail));
-
-        // Amount not a number → inline error, nothing persisted.
         core.process_event(Event::OpenExpenseForm(None));
-        let mut draft = draft_from_vm(&core.view().draft);
-        draft.amount_text = "abc".to_string();
-        core.process_event(Event::UpdateDraft(draft));
+        core.process_event(Event::SetDraftAmount("abc".to_string()));
         let effects = core.process_event(Event::SubmitExpense);
-        assert!(!effects.iter().any(|e| matches!(e, Effect::Persist(_))));
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Persist(_)))
+        );
+        assert_eq!(core.view().screen, Screen::Editor);
         assert_eq!(
-            core.view().draft.error.as_deref(),
-            Some("'abc' is not a valid amount")
+            core.view().editor.error.as_deref(),
+            Some("The amount must be a positive number in EUR.")
         );
 
-        // Payer not in the ledger → rejected.
-        let mut draft = draft_from_vm(&core.view().draft);
-        draft.amount_text = "5".to_string();
-        draft.paid_by = Some(outsider);
-        core.process_event(Event::UpdateDraft(draft));
+        core.process_event(Event::SetDraftAmount("5".to_string()));
+        core.process_event(Event::SetDraftPayer(Some(outsider)));
         core.process_event(Event::SubmitExpense);
         assert_eq!(
-            core.view().draft.error.as_deref(),
+            core.view().editor.error.as_deref(),
             Some("The payer must be a participant of the ledger")
         );
-        assert!(core.view().current_ledger.unwrap().expenses.is_empty());
+        assert!(core.view().group.unwrap().expenses.is_empty());
     }
 
     #[test]
-    fn delete_expense_removes_it_from_balances_but_keeps_history() {
+    fn custom_split_validation_uses_exact_spec_copy() {
         let core = setup_two_entities();
-        add_expense(&core, "12");
-        let expense_id = core.view().current_ledger.as_ref().unwrap().expenses[0].id;
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        core.process_event(Event::OpenExpenseForm(None));
+        core.process_event(Event::SetDraftSplitMode(SplitMode::Custom));
+        core.process_event(Event::SetDraftAmount("100".to_string()));
+        core.process_event(Event::SetCustomShare {
+            entity_id: ana,
+            input: "20".into(),
+        });
+        core.process_event(Event::SetCustomShare {
+            entity_id: bo,
+            input: "1/2".into(),
+        });
+        core.process_event(Event::SubmitExpense);
+        assert_eq!(
+            core.view().editor.error.as_deref(),
+            Some("The ratios add up to 1/2, but must total 1. Adjust them.")
+        );
+        assert!(
+            core.view().editor.can_save,
+            "only an empty split disables Save"
+        );
 
+        core.process_event(Event::SetCustomShare {
+            entity_id: bo,
+            input: "70".into(),
+        });
+        core.process_event(Event::SubmitExpense);
+        assert_eq!(
+            core.view().editor.error.as_deref(),
+            Some(
+                "Fixed shares add up to 90.00 EUR, but the total is 100.00 EUR. Make them match exactly."
+            )
+        );
+
+        core.process_event(Event::SetCustomShare {
+            entity_id: ana,
+            input: "100".into(),
+        });
+        core.process_event(Event::SetCustomShare {
+            entity_id: bo,
+            input: "1/1".into(),
+        });
+        core.process_event(Event::SubmitExpense);
+        assert_eq!(
+            core.view().editor.error.as_deref(),
+            Some("The fixed shares already cover the total. Remove some or leave a remainder.")
+        );
+        assert!(core.view().group.unwrap().expenses.is_empty());
+    }
+
+    #[test]
+    fn equal_and_custom_split_mode_survive_persistence() {
+        let core = setup_two_entities();
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        let equal = add_expense(&core, "12");
+        assert_eq!(equal.model.expenses[0].split_mode, SplitMode::Equal);
+        let json = serde_json::to_string(&equal.model).unwrap();
+        let restored: Model = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.expenses[0].split_mode, SplitMode::Equal);
+
+        let expense_id = equal.model.expenses[0].id;
+        core.process_event(Event::OpenExpenseForm(Some(expense_id)));
+        core.process_event(Event::SetDraftSplitMode(SplitMode::Custom));
+        core.process_event(Event::SetCustomShare {
+            entity_id: ana,
+            input: "6".into(),
+        });
+        core.process_event(Event::SetCustomShare {
+            entity_id: bo,
+            input: "6".into(),
+        });
+        let custom = persist_effects(&core, Event::SubmitExpense).remove(0);
+        assert_eq!(custom.model.expenses[0].split_mode, SplitMode::Custom);
+        assert!(
+            custom.model.expenses[0]
+                .splits
+                .iter()
+                .all(|split| matches!(split.kind, SplitKind::Fixed(_)))
+        );
+        let json = serde_json::to_string(&custom.model).unwrap();
+        let restored: Model = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.expenses[0].split_mode, SplitMode::Custom);
+    }
+
+    #[test]
+    fn edit_preserves_datetime_when_time_is_unchanged_or_cleared() {
+        let core = setup_two_entities();
+        let created = add_expense_description(&core, "Lunch", "12");
+        let original = created.model.expenses[0].clone();
+        core.process_event(Event::OpenExpenseForm(Some(original.id)));
+        assert_eq!(
+            core.view().editor.datetime_text,
+            original.datetime.to_rfc3339()
+        );
+        core.process_event(Event::SetDraftDatetime(String::new()));
+        core.process_event(Event::SetDraftDescription("Updated".into()));
+        let updated = persist_effects(&core, Event::SubmitExpense).remove(0);
+        assert_eq!(updated.model.expenses[0].datetime, original.datetime);
+        assert_eq!(updated.model.expenses[0].description, "Updated");
+    }
+
+    #[test]
+    fn save_failure_retry_reemits_identical_operation_and_success_clears() {
+        let core = setup_two_entities();
+        let ana = entity_id(&core, "Ana");
+        let original = raw_persist_effects(&core, Event::SelectEntity(ana)).remove(0);
+        core.process_event(Event::SaveFailed(original.clone()));
+        assert_eq!(
+            core.view().error.as_deref(),
+            Some("Couldn't save locally — the change wasn't saved. Try again.")
+        );
+
+        core.process_event(Event::SaveSucceeded(Uuid::new_v4()));
+        assert!(
+            core.view().error.is_some(),
+            "a different ID must not clear Retry"
+        );
+        let retry = raw_persist_effects(&core, Event::RetrySave);
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0], original, "same ID and identical content");
+
+        core.process_event(Event::SaveSucceeded(original.change_id));
+        assert_eq!(core.view().error, None);
+        assert!(persist_effects(&core, Event::RetrySave).is_empty());
+
+        core.process_event(Event::SaveFailed(original.clone()));
+        assert_eq!(
+            core.view().error,
+            None,
+            "late failure after success is ignored"
+        );
+        assert!(raw_persist_effects(&core, Event::RetrySave).is_empty());
+    }
+
+    #[test]
+    fn disputed_ledger_hides_balances_and_blocks_settle() {
+        let core = setup_two_entities();
+        let created = add_expense(&core, "12");
+        core.process_event(Event::InjectTestDispute);
+        let vm = core.view();
+        let group = vm.group.as_ref().unwrap();
+        assert!(group.disputed);
+        assert_eq!(group.header.kind, HeaderKind::Hidden);
+        assert_eq!(
+            group.header.text,
+            "Balances are hidden while a conflict is open"
+        );
+        assert!(group.balances.is_empty());
+        assert!(vm.settle.blocked);
+
+        core.process_event(Event::Navigate(Screen::GroupDetail));
+        let effects = core.process_event(Event::OpenSettle);
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Persist(_)))
+        );
+        assert_eq!(core.view().screen, Screen::GroupDetail);
+        assert_eq!(
+            core.view().error.as_deref(),
+            Some("Resolve the open conflict before settling up.")
+        );
+        assert_eq!(created.model.expenses.len(), 1);
+    }
+
+    #[test]
+    fn edit_and_delete_of_disputed_expense_redirect_to_review() {
+        let core = setup_two_entities();
+        let created = add_expense(&core, "12");
+        let expense_id = created.model.expenses[0].id;
+        core.process_event(Event::InjectTestDispute);
+        core.process_event(Event::Navigate(Screen::GroupDetail));
+        core.process_event(Event::OpenExpenseForm(Some(expense_id)));
+        assert_eq!(core.view().screen, Screen::Dispute);
+        assert_eq!(core.view().dispute_review.unwrap().expense_id, expense_id);
+        let effects = core.process_event(Event::DeleteExpense(expense_id));
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Persist(_)))
+        );
+        assert_eq!(core.view().screen, Screen::Dispute);
+        assert_eq!(core.view().group.unwrap().expenses.len(), 1);
+    }
+
+    #[test]
+    fn inject_pick_and_resolve_keep_version_lifecycle() {
+        let core = setup_two_entities();
+        let created = add_expense_description(&core, "Lunch", "12");
+        let expense_id = created.model.expenses[0].id;
+        core.process_event(Event::InjectTestDispute);
+        let review = core.view().dispute_review.unwrap();
+        assert_eq!(review.expense_id, expense_id);
+        assert_eq!(review.choices.len(), 3);
+        assert_eq!(review.choices[0].amount_text.as_deref(), Some("12.00 EUR"));
+        assert_eq!(review.choices[1].amount_text.as_deref(), Some("12.00 EUR"));
+        assert_eq!(review.choices[2].amount_text, None);
+        assert_eq!(review.choices[2].summary, "Deleted");
+        let version_id = review.choices[1].version_id;
+
+        let effects = core.process_event(Event::ResolveKeepVersion {
+            expense_id,
+            version_id: Uuid::new_v4(),
+        });
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Notify(_)))
+        );
+        assert_eq!(core.view().disputes.len(), 1);
+
+        core.process_event(Event::PickDisputeVersion {
+            expense_id,
+            version_id,
+        });
+        assert_eq!(core.view().dispute_review.unwrap().picked, Some(version_id));
+        let resolved = persist_effects(
+            &core,
+            Event::ResolveKeepVersion {
+                expense_id,
+                version_id,
+            },
+        )
+        .remove(0);
+        assert_eq!(resolved.events[0].event_type, "expense.updated");
+        assert_eq!(
+            resolved.model.expenses[0].amount,
+            bigdecimal::BigDecimal::from(12)
+        );
+        assert_eq!(
+            resolved.model.expenses[0].description,
+            "Lunch (conflicting edit)"
+        );
+        assert!(resolved.model.session.disputes.is_empty());
+        let vm = core.view();
+        assert_eq!(vm.screen, Screen::GroupDetail);
+        assert!(vm.disputes.is_empty());
+        let group = vm.group.unwrap();
+        assert!(!group.disputed);
+        assert!(!group.balances.is_empty());
+        assert_eq!(group.expenses[0].total_text, "12.00 EUR");
+    }
+
+    #[test]
+    fn inject_and_resolve_delete_lifecycle() {
+        let core = setup_two_entities();
+        let created = add_expense(&core, "12");
+        let expense_id = created.model.expenses[0].id;
+        core.process_event(Event::InjectTestDispute);
+        let version_id = core.view().dispute_review.unwrap().choices[2].version_id;
+        core.process_event(Event::PickDisputeVersion {
+            expense_id,
+            version_id,
+        });
+        let resolved = persist_effects(&core, Event::ResolveDeleteExpense { expense_id }).remove(0);
+        assert_eq!(resolved.events[0].event_type, "expense.deleted");
+        assert!(resolved.model.expenses.is_empty());
+        assert!(resolved.model.session.disputes.is_empty());
+        let vm = core.view();
+        assert_eq!(vm.screen, Screen::GroupDetail);
+        assert!(vm.disputes.is_empty());
+        assert!(vm.group.unwrap().expenses.is_empty());
+    }
+
+    #[test]
+    fn editor_previews_and_empty_split_hint_are_host_formatted() {
+        let core = setup_two_entities();
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        core.process_event(Event::OpenExpenseForm(None));
+        core.process_event(Event::SetDraftAmount("12".into()));
+        let vm = core.view();
+        assert_eq!(vm.editor.each_text, "6.00 EUR each");
+        assert_eq!(vm.editor.assigned_text, "12.00 EUR of 12.00 EUR ✓");
+        assert_eq!(vm.editor.bar.len(), 2);
+        assert!(vm.editor.can_save);
+
+        for id in [ana, bo] {
+            core.process_event(Event::ToggleDraftParticipant { id, checked: false });
+        }
+        let vm = core.view();
+        assert!(!vm.editor.can_save);
+        assert_eq!(vm.editor.save_hint, "Select at least one participant.");
+        for id in [ana, bo] {
+            core.process_event(Event::ToggleDraftParticipant { id, checked: true });
+        }
+        core.process_event(Event::SetDraftSplitMode(SplitMode::Custom));
+        assert!(!core.view().editor.can_save);
+        core.process_event(Event::SetCustomShare {
+            entity_id: ana,
+            input: "6".into(),
+        });
+        core.process_event(Event::SetCustomShare {
+            entity_id: bo,
+            input: "6".into(),
+        });
+        let vm = core.view();
+        assert!(vm.editor.can_save);
+        assert_eq!(vm.editor.assigned_text, "12.00 EUR of 12.00 EUR ✓");
+        assert_eq!(vm.editor.remainder_text, "0.00 EUR remaining");
+    }
+
+    #[test]
+    fn delete_expense_removes_it_from_balances_but_keeps_history_event() {
+        let core = setup_two_entities();
+        let created = add_expense(&core, "12");
+        let expense_id = created.model.expenses[0].id;
         let persists = persist_effects(&core, Event::DeleteExpense(expense_id));
         assert_eq!(persists.len(), 1);
         assert_eq!(persists[0].events.len(), 1);
         assert_eq!(persists[0].events[0].event_type, "expense.deleted");
-        // The update envelope links to the creation envelope.
         assert_eq!(persists[0].events[0].previous.len(), 1);
-
-        let ledger = core.view().current_ledger.unwrap();
-        assert!(ledger.expenses.is_empty());
-        assert!(ledger.balances.iter().all(|b| b.payable_text == "0.00"));
-        // The log lives in storage; the core keeps one index entry per record
-        // (2 entities + ledger + expense).
+        let group = core.view().group.unwrap();
+        assert!(group.expenses.is_empty());
+        assert!(
+            group
+                .balances
+                .iter()
+                .all(|balance| balance.amount_text == "0.00 EUR")
+        );
         assert_eq!(persists[0].model.last_event.len(), 4);
     }
 
@@ -1371,17 +2364,21 @@ mod tests {
         add_expense(&core, "12");
         let bo = entity_id(&core, "Bo");
         let ana = entity_id(&core, "Ana");
-
-        // Ana paid 12, so Bo owes Ana 6: Bo pays Ana.
         core.process_event(Event::OpenSettle);
         core.process_event(Event::SetSettleFrom(Some(bo)));
         core.process_event(Event::SetSettleTo(Some(ana)));
         core.process_event(Event::SetSettleAmount("6".to_string()));
         let persists = persist_effects(&core, Event::RecordSettlement);
         assert_eq!(persists[0].events[0].event_type, "settlement.recorded");
-
-        let ledger = core.view().current_ledger.unwrap();
-        assert!(ledger.balances.iter().all(|b| b.payable_text == "0.00"));
+        assert_eq!(persists[0].model.settlements[0].currency, "EUR");
+        assert!(
+            core.view()
+                .group
+                .unwrap()
+                .balances
+                .iter()
+                .all(|balance| balance.amount_text == "0.00 EUR")
+        );
     }
 
     #[test]
@@ -1393,7 +2390,11 @@ mod tests {
         core.process_event(Event::SetSettleTo(Some(ana)));
         core.process_event(Event::SetSettleAmount("1".to_string()));
         let effects = core.process_event(Event::RecordSettlement);
-        assert!(!effects.iter().any(|e| matches!(e, Effect::Persist(_))));
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Persist(_)))
+        );
         assert_eq!(
             core.view().settle.error.as_deref(),
             Some("Payer and receiver must differ")
@@ -1405,63 +2406,62 @@ mod tests {
         let core = setup_two_entities();
         let ana = entity_id(&core, "Ana");
         let bo = entity_id(&core, "Bo");
-        core.process_event(Event::SelectEntity(ana)); // make Ana the current identity
+        core.process_event(Event::SelectEntity(ana));
         add_expense(&core, "12");
-
-        // Self-removal rejected.
         let effects = core.process_event(Event::RemoveEntity { entity_id: ana });
-        assert!(effects.iter().any(|e| matches!(e, Effect::Notify(_))));
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Notify(_)))
+        );
         assert!(
             !core
                 .view()
                 .entities
                 .iter()
-                .find(|e| e.id == ana)
+                .find(|entity| entity.id == ana)
                 .unwrap()
                 .removed
         );
-
-        // Removing Bo tombstones him: still listed, still named in the expense.
         core.process_event(Event::RemoveEntity { entity_id: bo });
         let bo_vm = core
             .view()
             .entities
             .iter()
-            .find(|e| e.id == bo)
+            .find(|entity| entity.id == bo)
             .unwrap()
             .clone();
         assert!(bo_vm.removed);
-        let ledger = core.view().current_ledger.unwrap();
-        assert_eq!(ledger.expenses[0].shares.len(), 2);
+        assert_eq!(bo_vm.display_name, "Bo");
+        let group = core.view().group.unwrap();
         assert!(
-            ledger.expenses[0]
-                .shares
+            group
+                .participants
                 .iter()
-                .any(|s| s.entity_name == "Bo")
+                .any(|participant| participant.id == bo && participant.removed)
         );
+        assert_eq!(group.expenses[0].meta, "Ana paid · split equally");
     }
 
     #[test]
-    fn identity_gate_forces_identity_screen_until_selection() {
+    fn identity_gate_forces_onboarding_until_selection() {
         let core = core();
-        assert_eq!(core.view().screen, Screen::Identity);
-        core.process_event(Event::Navigate(Screen::Settings));
-        assert_eq!(
-            core.view().screen,
-            Screen::Identity,
-            "gate overrides navigation"
-        );
+        assert_eq!(core.view().screen, Screen::Onboarding);
+        assert_eq!(core.view().nav, None);
+        core.process_event(Event::Navigate(Screen::Me));
+        assert_eq!(core.view().screen, Screen::Onboarding);
         core.process_event(Event::AddEntity {
             display_name: "Ana".to_string(),
         });
-        assert_eq!(core.view().screen, Screen::Ledgers);
+        assert_eq!(core.view().screen, Screen::Groups);
     }
 
     #[test]
-    fn model_serializes_for_storage_roundtrip() {
+    fn model_serializes_for_storage_roundtrip_without_transient_session_data() {
         let core = setup_two_entities();
         add_expense(&core, "12");
         let ana = entity_id(&core, "Ana");
+        core.process_event(Event::InjectTestDispute);
         let persists = persist_effects(&core, Event::SelectEntity(ana));
         let model = &persists.last().unwrap().model;
         let json = serde_json::to_string(model).unwrap();
@@ -1470,33 +2470,74 @@ mod tests {
         assert_eq!(back.entities.len(), 2);
         assert_eq!(back.expenses.len(), 1);
         assert_eq!(back.last_event.len(), model.last_event.len());
-        // The persisted model carries no event log.
+        assert_eq!(back.expenses[0].split_mode, SplitMode::Equal);
+        assert!(back.session.disputes.is_empty());
+        assert!(back.session.reviewing_dispute.is_none());
+        assert!(back.session.error.is_none());
+        assert!(back.session.load_error.is_none());
+        assert!(back.session.pending_retry.is_none());
+        assert!(back.session.pending_ledger.is_none());
+        assert!(back.session.active_save.is_none());
+        assert!(back.session.pending_nav.is_none());
+        assert!(back.session.pending_resolve.is_none());
+        assert!(!back.session.retry_in_flight);
+        assert_eq!(back.session.ledger_generation, 0);
+        assert_eq!(back.session.draft_revision, 0);
+        assert_eq!(back.session.settle_revision, 0);
         assert!(json.contains("last_event"));
-        assert!(!json.contains("\"history\":"));
+        for transient in [
+            "\"history\"",
+            "\"disputes\"",
+            "\"reviewing_dispute\"",
+            "\"load_error\"",
+            "\"pending_retry\"",
+            "\"pending_ledger\"",
+            "\"active_save\"",
+            "\"pending_nav\"",
+            "\"pending_resolve\"",
+            "\"retry_in_flight\"",
+            "\"ledger_generation\"",
+            "\"draft_revision\"",
+            "\"settle_revision\"",
+        ] {
+            assert!(
+                !json.contains(transient),
+                "persisted transient field {transient}"
+            );
+        }
     }
-}
-
-#[cfg(test)]
-mod repro_tests {
-    use super::*;
-    use crux_core::Core;
 
     #[test]
-    fn adding_a_member_from_settings_keeps_the_current_identity() {
-        let core = Core::<BorrowChecker>::new();
+    fn old_storage_screen_and_draft_fields_remain_readable() {
+        let core = setup_two_entities();
+        let created = add_expense(&core, "12");
+        let mut json = serde_json::to_value(&created.model).unwrap();
+        json["session"]["screen"] = serde_json::json!("LedgerDetail");
+        let draft = json["session"]["draft"].as_object_mut().unwrap();
+        for field in ["currency", "datetime_text", "split_mode", "custom"] {
+            draft.remove(field);
+        }
+        json["expenses"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("split_mode");
+
+        let restored: Model = serde_json::from_value(json).unwrap();
+        assert_eq!(restored.session.screen, Screen::GroupDetail);
+        assert_eq!(restored.session.draft.currency, "EUR");
+        assert_eq!(restored.session.draft.split_mode, SplitMode::Equal);
+        assert!(restored.session.draft.datetime_text.is_empty());
+        assert!(restored.session.draft.custom.is_empty());
+        assert_eq!(restored.expenses[0].split_mode, SplitMode::Equal);
+    }
+
+    #[test]
+    fn adding_a_member_after_onboarding_keeps_the_current_identity() {
+        let core = core();
         core.process_event(Event::AddEntity {
             display_name: "Ana".into(),
         });
-        let ana = core
-            .view()
-            .entities
-            .iter()
-            .find(|e| e.display_name == "Ana")
-            .unwrap()
-            .id;
-        // Ana is auto-selected during onboarding.
-        assert_eq!(core.view().selected_entity, Some(ana));
-        // Adding another member afterwards must NOT switch identity.
+        let ana = entity_id(&core, "Ana");
         core.process_event(Event::AddEntity {
             display_name: "Cleo".into(),
         });
@@ -1504,19 +2545,12 @@ mod repro_tests {
     }
 
     #[test]
-    fn selecting_identity_with_existing_ledger_leaves_identity_screen() {
-        let core = Core::<BorrowChecker>::new();
+    fn selecting_identity_with_existing_ledger_leaves_onboarding() {
+        let core = core();
         core.process_event(Event::AddEntity {
             display_name: "Ana".into(),
         });
-        let ana = core
-            .view()
-            .entities
-            .iter()
-            .find(|e| e.display_name == "Ana")
-            .unwrap()
-            .id;
-        // Create a ledger, then switch identity (back to the identity screen)...
+        let ana = entity_id(&core, "Ana");
         core.process_event(Event::SetNewLedgerName("Trip".into()));
         core.process_event(Event::ToggleNewLedgerParticipant {
             id: ana,
@@ -1524,77 +2558,1235 @@ mod repro_tests {
         });
         core.process_event(Event::CreateLedger);
         core.process_event(Event::ResetUser);
-        assert_eq!(core.view().screen, Screen::Identity);
-        // ...and picking the identity again must land in the app, not on Identity.
+        assert_eq!(core.view().screen, Screen::Onboarding);
         core.process_event(Event::SelectEntity(ana));
-        assert_eq!(core.view().screen, Screen::LedgerDetail);
+        assert_eq!(core.view().screen, Screen::GroupDetail);
     }
 
     #[test]
     fn new_ledger_participant_appears_as_payer_option() {
-        let core = Core::<BorrowChecker>::new();
-        core.process_event(Event::AddEntity {
-            display_name: "Ana".into(),
-        });
-        core.process_event(Event::AddEntity {
-            display_name: "Bo".into(),
-        });
-        let ana = core
-            .view()
-            .entities
-            .iter()
-            .find(|e| e.display_name == "Ana")
-            .unwrap()
-            .id;
-        let bo = core
-            .view()
-            .entities
-            .iter()
-            .find(|e| e.display_name == "Bo")
-            .unwrap()
-            .id;
-        core.process_event(Event::SetNewLedgerName("Trip".into()));
-        core.process_event(Event::ToggleNewLedgerParticipant {
-            id: ana,
-            checked: true,
-        });
-        core.process_event(Event::ToggleNewLedgerParticipant {
-            id: bo,
-            checked: true,
-        });
-        core.process_event(Event::CreateLedger);
+        let core = setup_two_entities();
+        let ana = entity_id(&core, "Ana");
         let ledger_id = core.view().ledgers[0].id;
-
-        // Add a new member and add them to the ledger (what settings does).
         core.process_event(Event::AddEntity {
             display_name: "Cleo".into(),
         });
-        let cleo = core
-            .view()
-            .entities
-            .iter()
-            .find(|e| e.display_name == "Cleo")
-            .unwrap()
-            .id;
+        let cleo = entity_id(&core, "Cleo");
         core.process_event(Event::SelectEntity(ana));
         core.process_event(Event::AddLedgerParticipant {
             ledger_id,
             entity_id: cleo,
         });
 
-        // Open a new expense form: payer options should include Cleo.
         core.process_event(Event::OpenExpenseForm(None));
         let vm = core.view();
         let names: Vec<String> = vm
-            .draft
-            .participants
+            .editor
+            .payer_options
             .iter()
-            .map(|p| p.display_name.clone())
+            .map(|participant| participant.display_name.clone())
             .collect();
-        eprintln!("payer options: {names:?}");
         assert!(
-            names.iter().any(|n| n == "Cleo"),
+            names.iter().any(|name| name == "Cleo"),
             "new participant missing from payer options: {names:?}"
         );
+    }
+
+    #[test]
+    fn load_failure_keeps_last_good_model_and_model_loaded_clears_it() {
+        let core = setup_two_entities();
+        core.process_event(Event::LoadFailed("Something went wrong. Try again.".into()));
+        assert_eq!(core.view().entities.len(), 2);
+        assert_eq!(
+            core.view().load_error.as_deref(),
+            Some("Something went wrong. Try again.")
+        );
+        let loaded = Model {
+            entities: vec![Entity {
+                id: Uuid::new_v4(),
+                display_name: "New".into(),
+                removed: false,
+            }],
+            ..Model::default()
+        };
+        let effects = core.process_event(Event::ModelLoaded(Box::new(loaded)));
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::ReadHistory(_)))
+        );
+        assert_eq!(core.view().load_error, None);
+        assert_eq!(core.view().entities.len(), 1);
+    }
+
+    #[test]
+    fn sync_is_a_local_noop_with_zero_pending() {
+        let core = setup_two_entities();
+        let effects = core.process_event(Event::Sync);
+        assert!(effects.iter().any(|effect| match effect {
+            Effect::Notify(operation) => {
+                operation.operation.message == "Already up to date — no remote in this build."
+            }
+            _ => false,
+        }));
+        assert_eq!(core.view().pending, 0);
+    }
+
+    #[test]
+    fn pending_switch_rejects_domain_commit_and_ignores_stale_loads() {
+        let core = setup_two_entities();
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        let first = core.view().ledgers[0].id;
+        add_expense(&core, "12");
+        core.process_event(Event::SetNewLedgerName("Second".into()));
+        for id in [ana, bo] {
+            core.process_event(Event::ToggleNewLedgerParticipant { id, checked: true });
+        }
+        core.process_event(Event::CreateLedger);
+        let second = core.view().ledgers[1].id;
+
+        let effects = core.process_event_raw(Event::SwitchLedger(first));
+        assert!(
+            effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::ReadLedger(_)))
+        );
+        assert_eq!(
+            core.view()
+                .ledgers
+                .iter()
+                .find(|ledger| ledger.is_current)
+                .unwrap()
+                .id,
+            second
+        );
+        let effects = core.process_event_raw(Event::AddEntity {
+            display_name: "Cleo".into(),
+        });
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Persist(_)))
+        );
+        assert_eq!(core.view().entities.len(), 2);
+        assert_eq!(
+            core.view().error.as_deref(),
+            Some("Wait for the ledger to finish loading before making changes.")
+        );
+
+        core.process_event(Event::LedgerLoadFailed {
+            ledger_id: first,
+            generation: 1,
+        });
+        assert_eq!(
+            core.view()
+                .ledgers
+                .iter()
+                .find(|ledger| ledger.is_current)
+                .unwrap()
+                .id,
+            second
+        );
+        assert_eq!(
+            core.view().error.as_deref(),
+            Some("Something went wrong. Try again.")
+        );
+
+        // A newer switch supersedes the first; its late success is ignored.
+        core.process_event_raw(Event::SwitchLedger(first));
+        core.process_event_raw(Event::SwitchLedger(second));
+        core.process_event(Event::LedgerLoaded {
+            ledger_id: first,
+            generation: 2,
+            data: LedgerData {
+                expenses: vec![],
+                settlements: vec![],
+            },
+        });
+        assert_eq!(
+            core.view()
+                .ledgers
+                .iter()
+                .find(|ledger| ledger.is_current)
+                .unwrap()
+                .id,
+            second
+        );
+    }
+
+    #[test]
+    fn failed_save_serializes_commands_until_matching_retry_ack() {
+        let core = setup_two_entities();
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        let operation_a = raw_persist_effects(&core, Event::SelectEntity(ana)).remove(0);
+
+        // Even an in-flight save blocks a second mutation before the result.
+        let effects = core.process_event_raw(Event::AddEntity {
+            display_name: "Cleo".into(),
+        });
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Persist(_)))
+        );
+        assert_eq!(core.view().entities.len(), 2);
+
+        core.process_event(Event::SaveFailed(operation_a.clone()));
+        let effects = core.process_event_raw(Event::RenameEntity {
+            entity_id: bo,
+            new_display_name: "Robert".into(),
+        });
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Persist(_)))
+        );
+        assert_eq!(core.view().error.as_deref(), Some(SAVE_ERROR));
+
+        let retry = raw_persist_effects(&core, Event::RetrySave);
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0].change_id, operation_a.change_id);
+        assert_eq!(retry[0], operation_a);
+        core.process_event(Event::SaveSucceeded(operation_a.change_id));
+        assert_eq!(core.view().error, None);
+
+        let operation_b = persist_effects(
+            &core,
+            Event::AddEntity {
+                display_name: "Cleo".into(),
+            },
+        );
+        assert_eq!(operation_b.len(), 1);
+        assert_eq!(core.view().entities.len(), 3);
+    }
+
+    #[test]
+    fn submit_waits_for_ack_before_navigation_and_draft_cleanup() {
+        let core = setup_two_entities();
+        core.process_event(Event::OpenExpenseForm(None));
+        core.process_event(Event::SetDraftDescription("Lunch".into()));
+        core.process_event(Event::SetDraftAmount("12".into()));
+        let operation = raw_persist_effects(&core, Event::SubmitExpense).remove(0);
+        assert_eq!(core.view().screen, Screen::Editor);
+        assert_eq!(core.view().editor.amount_text, "12");
+
+        core.process_event(Event::SaveFailed(operation.clone()));
+        assert_eq!(core.view().screen, Screen::Editor);
+        assert_eq!(core.view().editor.description, "Lunch");
+        assert_eq!(core.view().editor.amount_text, "12");
+        assert_eq!(core.view().error.as_deref(), Some(SAVE_ERROR));
+
+        core.process_event(Event::SaveSucceeded(operation.change_id));
+        assert_eq!(core.view().screen, Screen::GroupDetail);
+        assert_eq!(core.view().editor.amount_text, "");
+        assert_eq!(core.view().editor.description, "");
+        assert_eq!(core.view().editor.editing, None);
+        assert_eq!(core.view().error, None);
+    }
+
+    #[test]
+    fn delete_waits_for_ack_before_navigation_and_draft_cleanup() {
+        let core = setup_two_entities();
+        let created = add_expense(&core, "12");
+        let expense_id = created.model.expenses[0].id;
+        core.process_event(Event::OpenExpenseForm(Some(expense_id)));
+        let operation = raw_persist_effects(&core, Event::DeleteExpense(expense_id)).remove(0);
+        assert_eq!(core.view().screen, Screen::Editor);
+        assert_eq!(core.view().editor.amount_text, "12");
+        assert!(core.view().group.unwrap().expenses.is_empty());
+
+        core.process_event(Event::SaveFailed(operation.clone()));
+        assert_eq!(core.view().screen, Screen::Editor);
+        assert_eq!(core.view().editor.amount_text, "12");
+        core.process_event(Event::SaveSucceeded(operation.change_id));
+        assert_eq!(core.view().screen, Screen::GroupDetail);
+        assert_eq!(core.view().editor.amount_text, "");
+        assert_eq!(core.view().editor.editing, None);
+    }
+
+    #[test]
+    fn resolve_keep_failure_keeps_dispute_until_retry_ack() {
+        let core = setup_two_entities();
+        let created = add_expense(&core, "12");
+        let expense_id = created.model.expenses[0].id;
+        core.process_event(Event::InjectTestDispute);
+        let version_id = core.view().dispute_review.unwrap().choices[1].version_id;
+        core.process_event(Event::PickDisputeVersion {
+            expense_id,
+            version_id,
+        });
+        let operation = raw_persist_effects(
+            &core,
+            Event::ResolveKeepVersion {
+                expense_id,
+                version_id,
+            },
+        )
+        .remove(0);
+        assert_eq!(core.view().screen, Screen::Dispute);
+        assert_eq!(core.view().disputes.len(), 1);
+
+        core.process_event(Event::SaveFailed(operation.clone()));
+        assert_eq!(core.view().screen, Screen::Dispute);
+        assert_eq!(core.view().disputes.len(), 1);
+        assert_eq!(core.view().error.as_deref(), Some(SAVE_ERROR));
+        let retry = raw_persist_effects(&core, Event::RetrySave);
+        assert_eq!(retry[0].change_id, operation.change_id);
+        core.process_event(Event::SaveSucceeded(operation.change_id));
+        assert_eq!(core.view().screen, Screen::GroupDetail);
+        assert!(core.view().disputes.is_empty());
+        assert_eq!(core.view().error, None);
+    }
+
+    #[test]
+    fn resolve_delete_failure_keeps_dispute_until_retry_ack() {
+        let core = setup_two_entities();
+        let created = add_expense(&core, "12");
+        let expense_id = created.model.expenses[0].id;
+        core.process_event(Event::InjectTestDispute);
+        let version_id = core.view().dispute_review.unwrap().choices[2].version_id;
+        core.process_event(Event::PickDisputeVersion {
+            expense_id,
+            version_id,
+        });
+        let operation =
+            raw_persist_effects(&core, Event::ResolveDeleteExpense { expense_id }).remove(0);
+        core.process_event(Event::SaveFailed(operation.clone()));
+        assert_eq!(core.view().screen, Screen::Dispute);
+        assert_eq!(core.view().disputes.len(), 1);
+        assert!(core.view().group.unwrap().expenses.is_empty());
+
+        let retry = raw_persist_effects(&core, Event::RetrySave);
+        assert_eq!(retry[0].change_id, operation.change_id);
+        core.process_event(Event::SaveSucceeded(operation.change_id));
+        assert_eq!(core.view().screen, Screen::GroupDetail);
+        assert!(core.view().disputes.is_empty());
+    }
+
+    #[test]
+    fn settlement_rechecks_dispute_at_confirmation() {
+        let core = setup_two_entities();
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        add_expense(&core, "12");
+        core.process_event(Event::OpenSettle);
+        core.process_event(Event::SetSettleFrom(Some(bo)));
+        core.process_event(Event::SetSettleTo(Some(ana)));
+        core.process_event(Event::SetSettleAmount("6".into()));
+        core.process_event(Event::InjectTestDispute);
+
+        let effects = core.process_event_raw(Event::RecordSettlement);
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Persist(_)))
+        );
+        assert_eq!(
+            core.view().error.as_deref(),
+            Some("Resolve the open conflict before settling up.")
+        );
+        assert!(core.view().settle.blocked);
+    }
+
+    #[test]
+    fn stale_resolve_confirmations_are_rejected() {
+        let core = setup_two_entities();
+        let created = add_expense(&core, "12");
+        let expense_id = created.model.expenses[0].id;
+        core.process_event(Event::InjectTestDispute);
+        let stale_version = core.view().dispute_review.unwrap().choices[1].version_id;
+        core.process_event(Event::PickDisputeVersion {
+            expense_id,
+            version_id: stale_version,
+        });
+        // Re-injection replaces every version and clears the old pick.
+        core.process_event(Event::InjectTestDispute);
+
+        let effects = core.process_event_raw(Event::ResolveKeepVersion {
+            expense_id,
+            version_id: stale_version,
+        });
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Persist(_)))
+        );
+        assert_eq!(core.view().disputes.len(), 1);
+        let effects = core.process_event_raw(Event::ResolveDeleteExpense { expense_id });
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Persist(_)))
+        );
+        assert_eq!(core.view().disputes.len(), 1);
+        assert_eq!(core.view().screen, Screen::Dispute);
+    }
+
+    #[test]
+    fn fixture_keeps_fixed_custom_splits_valid() {
+        let core = setup_two_entities();
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        core.process_event(Event::OpenExpenseForm(None));
+        core.process_event(Event::SetDraftSplitMode(SplitMode::Custom));
+        core.process_event(Event::SetDraftAmount("12".into()));
+        for id in [ana, bo] {
+            core.process_event(Event::SetCustomShare {
+                entity_id: id,
+                input: "6".into(),
+            });
+        }
+        let created = persist_effects(&core, Event::SubmitExpense).remove(0);
+        let expense_id = created.model.expenses[0].id;
+        core.process_event(Event::InjectTestDispute);
+        let review = core.view().dispute_review.unwrap();
+        assert_eq!(review.choices[1].amount_text.as_deref(), Some("12.00 EUR"));
+        let version_id = review.choices[1].version_id;
+        core.process_event(Event::PickDisputeVersion {
+            expense_id,
+            version_id,
+        });
+        persist_effects(
+            &core,
+            Event::ResolveKeepVersion {
+                expense_id,
+                version_id,
+            },
+        );
+        let group = core.view().group.unwrap();
+        assert!(!group.disputed);
+        assert!(!group.balances.is_empty());
+        assert_eq!(group.expenses[0].total_text, "12.00 EUR");
+    }
+
+    #[test]
+    fn invalid_conflict_snapshot_is_rejected_without_losing_dispute() {
+        let core = setup_two_entities();
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        core.process_event(Event::OpenExpenseForm(None));
+        core.process_event(Event::SetDraftSplitMode(SplitMode::Custom));
+        core.process_event(Event::SetDraftAmount("12".into()));
+        for id in [ana, bo] {
+            core.process_event(Event::SetCustomShare {
+                entity_id: id,
+                input: "6".into(),
+            });
+        }
+        let created = persist_effects(&core, Event::SubmitExpense).remove(0);
+        let mut invalid = created.model.expenses[0].clone();
+        invalid.amount = bigdecimal::BigDecimal::from(13);
+        let expense_id = invalid.id;
+        let ledger_id = invalid.ledger_id;
+        let version_id = Uuid::new_v4();
+        let mut model = created.model.clone();
+        model.session.screen = Screen::Dispute;
+        model.session.reviewing_dispute = Some(expense_id);
+        model.session.disputes = vec![Dispute {
+            expense_id,
+            ledger_id,
+            picked: Some(version_id),
+            choices: vec![DisputeChoice {
+                version_id,
+                author: ana,
+                at: Utc::now(),
+                expense: Some(invalid),
+            }],
+        }];
+        let core = TestCore(Core::new_with(BorrowChecker, model));
+
+        let effects = core.process_event_raw(Event::ResolveKeepVersion {
+            expense_id,
+            version_id,
+        });
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Persist(_)))
+        );
+        assert_eq!(core.view().screen, Screen::Dispute);
+        assert_eq!(core.view().disputes.len(), 1);
+        assert_eq!(
+            core.view().error.as_deref(),
+            Some(
+                "Fixed shares add up to 12.00 EUR, but the total is 13.00 EUR. Make them match exactly."
+            )
+        );
+    }
+
+    #[test]
+    fn huge_amount_is_rejected_and_maximum_amount_renders() {
+        let core = setup_two_entities();
+        core.process_event(Event::OpenExpenseForm(None));
+        core.process_event(Event::SetDraftAmount("1000000000000.01".into()));
+        let effects = core.process_event_raw(Event::SubmitExpense);
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Persist(_)))
+        );
+        assert_eq!(
+            core.view().editor.error.as_deref(),
+            Some("The amount is too large.")
+        );
+        assert_eq!(core.view().screen, Screen::Editor);
+
+        core.process_event(Event::SetDraftAmount("1000000000000.00".into()));
+        persist_effects(&core, Event::SubmitExpense);
+        let group = core.view().group.unwrap();
+        assert_eq!(group.expenses[0].total_text, "1000000000000.00 EUR");
+        assert_eq!(group.header.text, "You are owed 500000000000.00 EUR");
+    }
+
+    #[test]
+    fn ratio_share_view_uses_exact_rounding_and_approximate_flag() {
+        let core = setup_three_entities();
+        let bo = entity_id(&core, "Bo");
+        core.process_event(Event::OpenExpenseForm(None));
+        core.process_event(Event::SetDraftAmount("0.045".into()));
+        assert_eq!(core.view().editor.each_text, "~0.02 EUR each");
+        persist_effects(&core, Event::SubmitExpense);
+        core.process_event(Event::SelectEntity(bo));
+
+        let group = core.view().group.unwrap();
+        let share = group.expenses[0].your_share.as_ref().unwrap();
+        assert_eq!(share.kind, YourShareKind::Owe);
+        assert_eq!(share.text, "you owe 0.02 EUR");
+        assert!(share.approximate);
+        assert!(!share.text.contains('~'));
+    }
+
+    #[test]
+    fn excluded_viewer_owes_zero_and_header_waits_for_all_to_settle() {
+        let core = setup_three_entities();
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        let cleo = entity_id(&core, "Cleo");
+        core.process_event(Event::OpenExpenseForm(None));
+        core.process_event(Event::ToggleDraftParticipant {
+            id: cleo,
+            checked: false,
+        });
+        core.process_event(Event::SetDraftAmount("12".into()));
+        persist_effects(&core, Event::SubmitExpense);
+        core.process_event(Event::SelectEntity(cleo));
+
+        let vm = core.view();
+        let group = vm.group.as_ref().unwrap();
+        let share = group.expenses[0].your_share.as_ref().unwrap();
+        assert_eq!(share.kind, YourShareKind::Owe);
+        assert_eq!(share.text, "you owe 0.00 EUR");
+        assert!(!share.approximate);
+        assert_eq!(group.header.kind, HeaderKind::Neutral);
+        assert_eq!(group.header.text, "Your balance is settled");
+
+        core.process_event(Event::OpenSettle);
+        core.process_event(Event::SetSettleFrom(Some(bo)));
+        core.process_event(Event::SetSettleTo(Some(ana)));
+        core.process_event(Event::SetSettleAmount("6".into()));
+        persist_effects(&core, Event::RecordSettlement);
+        let group = core.view().group.unwrap();
+        assert_eq!(group.header.kind, HeaderKind::AllSettled);
+        assert_eq!(group.header.text, "All settled");
+    }
+
+    #[test]
+    fn payer_outside_split_lends_the_full_total() {
+        let core = setup_two_entities();
+        let ana = entity_id(&core, "Ana");
+        core.process_event(Event::OpenExpenseForm(None));
+        core.process_event(Event::ToggleDraftParticipant {
+            id: ana,
+            checked: false,
+        });
+        core.process_event(Event::SetDraftAmount("12".into()));
+        persist_effects(&core, Event::SubmitExpense);
+
+        let group = core.view().group.unwrap();
+        let share = group.expenses[0].your_share.as_ref().unwrap();
+        assert_eq!(share.kind, YourShareKind::Lent);
+        assert_eq!(share.text, "you lent 12.00 EUR");
+        assert!(!share.approximate);
+    }
+
+    #[test]
+    fn activity_version_and_actor_are_independent_of_payer() {
+        let core = setup_two_entities();
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        core.process_event(Event::SelectEntity(bo));
+        core.process_event(Event::OpenExpenseForm(None));
+        core.process_event(Event::SetDraftPayer(Some(ana)));
+        core.process_event(Event::SetDraftDescription("Lunch".into()));
+        core.process_event(Event::SetDraftAmount("12".into()));
+        let created = persist_effects(&core, Event::SubmitExpense).remove(0);
+        core.process_event(Event::HistoryLoaded(created.events.clone()));
+
+        let vm = core.view();
+        assert_eq!(vm.activity[0].actor, "Bo");
+        assert_eq!(vm.activity[0].version, created.events[0].id);
+        assert_eq!(vm.activity[0].text, "Bo · added · Lunch · 12.00 EUR");
+        assert_eq!(
+            vm.group.unwrap().expenses[0].meta,
+            "Ana paid · split equally"
+        );
+    }
+
+    #[test]
+    fn activity_non_expense_verbs_and_versions_are_explicit() {
+        let core = setup_two_entities();
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        let ledger_id = core.view().ledgers[0].id;
+        let at = Utc::now();
+        let created_id = Uuid::new_v4();
+        let member_id = Uuid::new_v4();
+        let settled_id = Uuid::new_v4();
+        let entries = vec![
+            EventEnvelope {
+                id: created_id,
+                event_type: "ledger.created".into(),
+                payload: DomainEvent::LedgerCreated {
+                    ledger: Ledger {
+                        id: ledger_id,
+                        display_name: "Trip".into(),
+                        participants: vec![ana, bo],
+                    },
+                },
+                at,
+                by: ana,
+                previous: vec![],
+                corrects: None,
+            },
+            EventEnvelope {
+                id: member_id,
+                event_type: "ledger.participant_added".into(),
+                payload: DomainEvent::LedgerParticipantAdded {
+                    ledger_id,
+                    entity_id: bo,
+                },
+                at,
+                by: ana,
+                previous: vec![],
+                corrects: None,
+            },
+            EventEnvelope {
+                id: settled_id,
+                event_type: "settlement.recorded".into(),
+                payload: DomainEvent::SettlementRecorded {
+                    settlement: Settlement {
+                        id: Uuid::new_v4(),
+                        ledger_id,
+                        from: bo,
+                        to: ana,
+                        amount: bigdecimal::BigDecimal::from(6),
+                        currency: "EUR".into(),
+                        datetime: at,
+                    },
+                },
+                at,
+                by: bo,
+                previous: vec![],
+                corrects: None,
+            },
+        ];
+        core.process_event(Event::HistoryLoaded(entries));
+        let activity = core.view().activity;
+        assert_eq!(activity[0].verb, "settled");
+        assert_eq!(activity[0].version, settled_id);
+        assert_eq!(activity[1].verb, "member added");
+        assert_eq!(activity[1].version, member_id);
+        assert_eq!(activity[2].verb, "created");
+        assert_eq!(activity[2].version, created_id);
+    }
+
+    #[test]
+    fn disputes_are_isolated_to_their_ledger() {
+        let core = setup_two_entities();
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        let created = add_expense(&core, "12");
+        let ledger_a = created.model.expenses[0].ledger_id;
+        core.process_event(Event::InjectTestDispute);
+
+        core.process_event(Event::SetNewLedgerName("Other".into()));
+        for id in [ana, bo] {
+            core.process_event(Event::ToggleNewLedgerParticipant { id, checked: true });
+        }
+        core.process_event(Event::CreateLedger);
+        let vm = core.view();
+        assert!(vm.disputes.is_empty());
+        assert!(!vm.group.as_ref().unwrap().disputed);
+        core.process_event(Event::OpenSettle);
+        assert_eq!(core.view().screen, Screen::Settle);
+
+        core.process_event(Event::SwitchLedger(ledger_a));
+        core.process_event(Event::LedgerLoaded {
+            ledger_id: ledger_a,
+            generation: 1,
+            data: LedgerData {
+                expenses: created.model.expenses.clone(),
+                settlements: vec![],
+            },
+        });
+        let vm = core.view();
+        assert_eq!(vm.disputes.len(), 1);
+        assert!(vm.group.as_ref().unwrap().disputed);
+        assert!(vm.group.unwrap().balances.is_empty());
+    }
+
+    #[test]
+    fn stale_save_failure_cannot_replace_active_retry_and_retry_is_single_flight() {
+        let core = setup_two_entities();
+        let ana = entity_id(&core, "Ana");
+        let operation_a = raw_persist_effects(&core, Event::SelectEntity(ana)).remove(0);
+        core.process_event(Event::SaveSucceeded(operation_a.change_id));
+        let operation_b = raw_persist_effects(
+            &core,
+            Event::AddEntity {
+                display_name: "Cleo".into(),
+            },
+        )
+        .remove(0);
+        core.process_event(Event::SaveFailed(operation_b.clone()));
+
+        // A late failure for the already-acknowledged A must not replace B.
+        core.process_event(Event::SaveFailed(operation_a.clone()));
+        let first = core.process_event_raw(Event::RetrySave);
+        let second = core.process_event_raw(Event::RetrySave);
+        let retries: Vec<PersistOperation> = first
+            .into_iter()
+            .chain(second)
+            .filter_map(|effect| match effect {
+                Effect::Persist(operation) => Some(operation.operation),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(retries.len(), 1);
+        assert_eq!(retries[0].change_id, operation_b.change_id);
+        assert_eq!(retries[0], operation_b);
+    }
+
+    #[test]
+    fn ledger_load_generation_rejects_aba_responses() {
+        let core = setup_two_entities();
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        let ledger_a = core.view().ledgers[0].id;
+        for name in ["B", "C"] {
+            core.process_event(Event::SetNewLedgerName(name.into()));
+            for id in [ana, bo] {
+                core.process_event(Event::ToggleNewLedgerParticipant { id, checked: true });
+            }
+            core.process_event(Event::CreateLedger);
+        }
+        let ledger_b = core.view().ledgers[1].id;
+        let ledger_c = core.view().ledgers[2].id;
+
+        // Return to A first, so the later C load changes the current ledger.
+        core.process_event(Event::SwitchLedger(ledger_a));
+        core.process_event(Event::LedgerLoaded {
+            ledger_id: ledger_a,
+            generation: 1,
+            data: LedgerData {
+                expenses: vec![],
+                settlements: vec![],
+            },
+        });
+        let effects_b = core.process_event_raw(Event::SwitchLedger(ledger_b));
+        let generation_b = effects_b
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::ReadLedger(operation) => Some(operation.operation.generation),
+                _ => None,
+            })
+            .unwrap();
+        let effects_c = core.process_event_raw(Event::SwitchLedger(ledger_c));
+        let generation_c = effects_c
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::ReadLedger(operation) => Some(operation.operation.generation),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(generation_b, 2);
+        assert_eq!(generation_c, 3);
+
+        core.process_event(Event::LedgerLoaded {
+            ledger_id: ledger_c,
+            generation: generation_c,
+            data: LedgerData {
+                expenses: vec![],
+                settlements: vec![],
+            },
+        });
+        assert_eq!(
+            core.view()
+                .ledgers
+                .iter()
+                .find(|ledger| ledger.is_current)
+                .unwrap()
+                .id,
+            ledger_c
+        );
+        // Late B success and failure are both inert after C commits.
+        core.process_event(Event::LedgerLoaded {
+            ledger_id: ledger_b,
+            generation: generation_b,
+            data: LedgerData {
+                expenses: vec![],
+                settlements: vec![],
+            },
+        });
+        core.process_event(Event::LedgerLoadFailed {
+            ledger_id: ledger_b,
+            generation: generation_b,
+        });
+        assert_eq!(
+            core.view()
+                .ledgers
+                .iter()
+                .find(|ledger| ledger.is_current)
+                .unwrap()
+                .id,
+            ledger_c
+        );
+        assert_eq!(core.view().error, None);
+    }
+
+    #[test]
+    fn old_ack_preserves_a_newer_draft_revision() {
+        let core = setup_two_entities();
+        core.process_event(Event::OpenExpenseForm(None));
+        core.process_event(Event::SetDraftDescription("Original".into()));
+        core.process_event(Event::SetDraftAmount("12".into()));
+        let operation = raw_persist_effects(&core, Event::SubmitExpense).remove(0);
+        core.process_event(Event::SaveFailed(operation.clone()));
+        core.process_event(Event::SetDraftDescription("Newer draft".into()));
+
+        core.process_event(Event::SaveSucceeded(operation.change_id));
+        let vm = core.view();
+        assert_eq!(vm.error, None);
+        assert_eq!(vm.screen, Screen::Editor);
+        assert_eq!(vm.editor.description, "Newer draft");
+        assert_eq!(vm.editor.amount_text, "12");
+    }
+
+    #[test]
+    fn settlement_waits_for_ack_and_preserves_values_on_failure() {
+        let core = setup_two_entities();
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        add_expense(&core, "12");
+        core.process_event(Event::OpenSettle);
+        core.process_event(Event::SetSettleFrom(Some(bo)));
+        core.process_event(Event::SetSettleTo(Some(ana)));
+        core.process_event(Event::SetSettleAmount("6".into()));
+        let operation = raw_persist_effects(&core, Event::RecordSettlement).remove(0);
+        assert_eq!(core.view().screen, Screen::Settle);
+        assert_eq!(core.view().settle.amount_text, "6");
+
+        core.process_event(Event::SaveFailed(operation.clone()));
+        let vm = core.view();
+        assert_eq!(vm.screen, Screen::Settle);
+        assert_eq!(vm.settle.amount_text, "6");
+        assert_eq!(vm.settle.from, Some(bo));
+        assert_eq!(vm.settle.to, Some(ana));
+        assert_eq!(vm.error.as_deref(), Some(SAVE_ERROR));
+
+        core.process_event(Event::SaveSucceeded(operation.change_id));
+        let vm = core.view();
+        assert_eq!(vm.screen, Screen::GroupDetail);
+        assert_eq!(vm.settle.amount_text, "");
+        assert_eq!(vm.error, None);
+    }
+
+    #[test]
+    fn old_settlement_ack_preserves_newer_form_values() {
+        let core = setup_two_entities();
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        add_expense(&core, "12");
+        core.process_event(Event::OpenSettle);
+        core.process_event(Event::SetSettleFrom(Some(bo)));
+        core.process_event(Event::SetSettleTo(Some(ana)));
+        core.process_event(Event::SetSettleAmount("6".into()));
+        let operation = raw_persist_effects(&core, Event::RecordSettlement).remove(0);
+        core.process_event(Event::SaveFailed(operation.clone()));
+        core.process_event(Event::SetSettleAmount("5".into()));
+
+        core.process_event(Event::SaveSucceeded(operation.change_id));
+        let vm = core.view();
+        assert_eq!(vm.error, None);
+        assert_eq!(vm.screen, Screen::Settle);
+        assert_eq!(vm.settle.amount_text, "5");
+    }
+
+    #[test]
+    fn stale_keep_ack_keeps_replacement_dispute_open() {
+        let core = setup_two_entities();
+        let created = add_expense(&core, "12");
+        let expense_id = created.model.expenses[0].id;
+        core.process_event(Event::InjectTestDispute);
+        let version_id = core.view().dispute_review.unwrap().choices[1].version_id;
+        core.process_event(Event::PickDisputeVersion {
+            expense_id,
+            version_id,
+        });
+        let operation = raw_persist_effects(
+            &core,
+            Event::ResolveKeepVersion {
+                expense_id,
+                version_id,
+            },
+        )
+        .remove(0);
+        core.process_event(Event::InjectTestDispute);
+
+        core.process_event(Event::SaveSucceeded(operation.change_id));
+        let vm = core.view();
+        assert_eq!(vm.screen, Screen::Dispute);
+        assert_eq!(vm.disputes.len(), 1);
+        assert_eq!(vm.dispute_review.unwrap().picked, None);
+        assert_eq!(vm.error.as_deref(), Some(VERSIONS_CHANGED));
+    }
+
+    #[test]
+    fn stale_delete_ack_keeps_replacement_dispute_open() {
+        let core = setup_two_entities();
+        let created = add_expense(&core, "12");
+        let expense_id = created.model.expenses[0].id;
+        core.process_event(Event::InjectTestDispute);
+        let version_id = core.view().dispute_review.unwrap().choices[2].version_id;
+        core.process_event(Event::PickDisputeVersion {
+            expense_id,
+            version_id,
+        });
+        let operation =
+            raw_persist_effects(&core, Event::ResolveDeleteExpense { expense_id }).remove(0);
+        core.process_event(Event::InjectTestDispute);
+
+        core.process_event(Event::SaveSucceeded(operation.change_id));
+        let vm = core.view();
+        assert_eq!(vm.screen, Screen::Dispute);
+        assert_eq!(vm.disputes.len(), 1);
+        assert_eq!(vm.dispute_review.unwrap().picked, None);
+        assert_eq!(vm.error.as_deref(), Some(VERSIONS_CHANGED));
+    }
+
+    #[test]
+    fn duplicate_custom_share_is_rejected_by_submit() {
+        let core = setup_two_entities();
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        core.process_event(Event::OpenExpenseForm(None));
+        core.process_event(Event::SetDraftSplitMode(SplitMode::Custom));
+        core.process_event(Event::SetDraftAmount("12".into()));
+        for id in [ana, bo] {
+            core.process_event(Event::SetCustomShare {
+                entity_id: id,
+                input: "6".into(),
+            });
+        }
+        let mut draft = draft_from_vm(&core.view().editor);
+        draft.custom.push(CustomShareDraft {
+            entity_id: ana,
+            input: "6".into(),
+        });
+        draft.split_among.push(ana);
+        let mut model = persist_effects(&core, Event::SelectEntity(ana))
+            .remove(0)
+            .model;
+        model.session.draft = draft;
+        model.session.screen = Screen::Editor;
+        model.session.editing_expense = None;
+        core.process_event(Event::ModelLoaded(Box::new(model)));
+
+        let effects = core.process_event_raw(Event::SubmitExpense);
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Persist(_)))
+        );
+        assert_eq!(
+            core.view().editor.error.as_deref(),
+            Some("Duplicate participant in the split.")
+        );
+        assert!(core.view().group.unwrap().expenses.is_empty());
+    }
+
+    #[test]
+    fn update_draft_dedups_participants_before_accounting() {
+        for mode in [SplitMode::Equal, SplitMode::Custom] {
+            let core = setup_two_entities();
+            let ana = entity_id(&core, "Ana");
+            let bo = entity_id(&core, "Bo");
+            core.process_event(Event::OpenExpenseForm(None));
+            core.process_event(Event::SetDraftAmount("12".into()));
+            if mode == SplitMode::Custom {
+                for id in [ana, bo] {
+                    core.process_event(Event::SetCustomShare {
+                        entity_id: id,
+                        input: "6".into(),
+                    });
+                }
+            }
+            let mut draft = draft_from_vm(&core.view().editor);
+            draft.split_among.push(ana);
+            draft.custom.push(CustomShareDraft {
+                entity_id: ana,
+                input: "6".into(),
+            });
+            core.process_event(Event::UpdateDraft(draft));
+            core.process_event(Event::SetDraftSplitMode(mode));
+            let operation = persist_effects(&core, Event::SubmitExpense).remove(0);
+            let expense = &operation.model.expenses[0];
+            assert_eq!(expense.splits.len(), 2);
+            let unique: BTreeSet<Uuid> =
+                expense.splits.iter().map(|split| split.entity_id).collect();
+            assert_eq!(unique.len(), 2);
+            let balances = accounting::exact_balances(
+                expense.ledger_id,
+                &operation.model.expenses,
+                &operation.model.settlements,
+            );
+            let sum = balances.values().fold(
+                accounting::Exact::from_integer(num_bigint::BigInt::from(0)),
+                |sum, value| sum + value,
+            );
+            assert_eq!(
+                sum,
+                accounting::Exact::from_integer(num_bigint::BigInt::from(0))
+            );
+        }
+    }
+
+    #[test]
+    fn sub_cent_settlement_is_rejected() {
+        let core = setup_two_entities();
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        add_expense(&core, "12");
+        core.process_event(Event::OpenSettle);
+        core.process_event(Event::SetSettleFrom(Some(bo)));
+        core.process_event(Event::SetSettleTo(Some(ana)));
+        core.process_event(Event::SetSettleAmount("0.001".into()));
+
+        let effects = core.process_event_raw(Event::RecordSettlement);
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Persist(_)))
+        );
+        let vm = core.view();
+        assert_eq!(vm.screen, Screen::Settle);
+        assert_eq!(vm.settle.amount_text, "0.001");
+        assert_eq!(
+            vm.settle.error.as_deref(),
+            Some("The amount must be a whole number of EUR cents.")
+        );
+    }
+
+    #[test]
+    fn sub_cent_fixed_share_is_rejected() {
+        let core = setup_two_entities();
+        let ana = entity_id(&core, "Ana");
+        core.process_event(Event::OpenExpenseForm(None));
+        core.process_event(Event::SetDraftSplitMode(SplitMode::Custom));
+        core.process_event(Event::SetDraftAmount("12".into()));
+        core.process_event(Event::SetCustomShare {
+            entity_id: ana,
+            input: "0.001".into(),
+        });
+
+        let effects = core.process_event_raw(Event::SubmitExpense);
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Persist(_)))
+        );
+        assert_eq!(
+            core.view().editor.error.as_deref(),
+            Some("The amount must be a whole number of EUR cents.")
+        );
+        assert_eq!(core.view().screen, Screen::Editor);
+    }
+
+    #[test]
+    fn save_failure_without_active_operation_is_ignored() {
+        let core = setup_two_entities();
+        let unknown = PersistOperation {
+            change_id: Uuid::new_v4(),
+            expected_version: 0,
+            model: Model::default(),
+            events: vec![],
+        };
+        core.process_event(Event::SaveFailed(unknown));
+        assert_eq!(core.view().error, None);
+
+        // With no retry installed, ordinary mutations still work.
+        let succeeded = persist_effects(
+            &core,
+            Event::AddEntity {
+                display_name: "Cleo".into(),
+            },
+        );
+        assert_eq!(succeeded.len(), 1);
+        assert_eq!(core.view().entities.len(), 3);
+
+        // A late failure after that success is equally inert.
+        core.process_event(Event::SaveFailed(succeeded[0].clone()));
+        assert_eq!(core.view().error, None);
+        assert!(raw_persist_effects(&core, Event::RetrySave).is_empty());
+    }
+
+    #[test]
+    fn duplicate_failure_does_not_create_concurrent_retries() {
+        let core = setup_two_entities();
+        let ana = entity_id(&core, "Ana");
+        let operation = raw_persist_effects(&core, Event::SelectEntity(ana)).remove(0);
+        core.process_event(Event::SaveFailed(operation.clone()));
+
+        let first = raw_persist_effects(&core, Event::RetrySave);
+        assert_eq!(first.len(), 1);
+        // The first matching result resolves this attempt.
+        core.process_event(Event::SaveFailed(operation.clone()));
+        core.process_event(Event::DismissError);
+        // A duplicate now has no active ID and cannot reinstall Retry state.
+        core.process_event(Event::SaveFailed(operation.clone()));
+        assert_eq!(core.view().error, None);
+
+        // Only after that resolution can another single attempt start.
+        let second = raw_persist_effects(&core, Event::RetrySave);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].change_id, operation.change_id);
+        core.process_event(Event::SaveSucceeded(operation.change_id));
+    }
+
+    #[test]
+    fn ledger_load_hydration_dedups_stored_splits() {
+        let core = setup_two_entities();
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        let ledger_id = core.view().ledgers[0].id;
+        let effects = core.process_event_raw(Event::SwitchLedger(ledger_id));
+        let generation = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::ReadLedger(operation) => Some(operation.operation.generation),
+                _ => None,
+            })
+            .unwrap();
+        let half = domain::Ratio::equal_share(2).unwrap();
+        let expense = Expense {
+            id: Uuid::new_v4(),
+            ledger_id,
+            description: "duplicate".into(),
+            paid_by: ana,
+            amount: bigdecimal::BigDecimal::from(12),
+            currency: "EUR".into(),
+            datetime: Utc::now(),
+            splits: vec![
+                domain::Split {
+                    entity_id: ana,
+                    kind: SplitKind::Ratio(half.clone()),
+                },
+                domain::Split {
+                    entity_id: ana,
+                    kind: SplitKind::Ratio(half.clone()),
+                },
+                domain::Split {
+                    entity_id: bo,
+                    kind: SplitKind::Ratio(half),
+                },
+            ],
+            split_mode: SplitMode::Equal,
+        };
+        let effects = core.process_event(Event::LedgerLoaded {
+            ledger_id,
+            generation,
+            data: LedgerData {
+                expenses: vec![expense],
+                settlements: vec![],
+            },
+        });
+        let operation = effects
+            .into_iter()
+            .find_map(|effect| match effect {
+                Effect::Persist(operation) => Some(operation.operation),
+                _ => None,
+            })
+            .unwrap();
+        let hydrated = &operation.model.expenses[0];
+        assert_eq!(hydrated.splits.len(), 2);
+        assert_eq!(
+            accounting::share_of(hydrated, ana),
+            accounting::Exact::from_integer(6.into())
+        );
+        let balances = accounting::exact_balances(
+            ledger_id,
+            &operation.model.expenses,
+            &operation.model.settlements,
+        );
+        let sum = balances.values().fold(
+            accounting::Exact::from_integer(num_bigint::BigInt::from(0)),
+            |sum, value| sum + value,
+        );
+        assert_eq!(
+            sum,
+            accounting::Exact::from_integer(num_bigint::BigInt::from(0))
+        );
+
+        // The startup restrict/load path applies the same keep-first rule.
+        let mut restarted = operation.model.clone();
+        restarted.expenses[0].splits.push(domain::Split {
+            entity_id: ana,
+            kind: SplitKind::Ratio(domain::Ratio::equal_share(2).unwrap()),
+        });
+        restarted.restrict_to_current_ledger();
+        assert_eq!(restarted.expenses[0].splits.len(), 2);
+    }
+
+    #[test]
+    fn keep_after_stale_delete_ack_restores_missing_expense() {
+        let core = setup_two_entities();
+        let created = add_expense(&core, "12");
+        let expense_id = created.model.expenses[0].id;
+        core.process_event(Event::InjectTestDispute);
+        let delete_version = core.view().dispute_review.unwrap().choices[2].version_id;
+        core.process_event(Event::PickDisputeVersion {
+            expense_id,
+            version_id: delete_version,
+        });
+        let delete_operation =
+            raw_persist_effects(&core, Event::ResolveDeleteExpense { expense_id }).remove(0);
+        core.process_event(Event::SaveFailed(delete_operation.clone()));
+        assert!(core.view().group.unwrap().expenses.is_empty());
+
+        core.process_event(Event::InjectTestDispute);
+        core.process_event(Event::SaveSucceeded(delete_operation.change_id));
+        assert_eq!(core.view().disputes.len(), 1);
+        assert!(core.view().group.unwrap().expenses.is_empty());
+
+        let keep_version = core.view().dispute_review.unwrap().choices[0].version_id;
+        core.process_event(Event::PickDisputeVersion {
+            expense_id,
+            version_id: keep_version,
+        });
+        let keep_operation = persist_effects(
+            &core,
+            Event::ResolveKeepVersion {
+                expense_id,
+                version_id: keep_version,
+            },
+        )
+        .remove(0);
+        assert_eq!(keep_operation.model.expenses.len(), 1);
+        assert_eq!(keep_operation.model.expenses[0].id, expense_id);
+        let vm = core.view();
+        assert_eq!(vm.group.unwrap().expenses.len(), 1);
+        assert!(vm.disputes.is_empty());
     }
 }

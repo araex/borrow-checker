@@ -1,16 +1,41 @@
 //! Validation rules per `docs/spec/features.md`: every shared change is
 //! checked before saving; on failure the error is returned and nothing is
-//! saved.
+//! saved. Error strings are the UI copy from `docs/spec/ui-copy.md` — plain
+//! language, say what failed and what to do next.
 
+use std::collections::BTreeSet;
 use std::str::FromStr;
 
 use bigdecimal::BigDecimal;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
+use num_bigint::BigInt;
 use uuid::Uuid;
 
 use crate::Model;
-use crate::domain::ExpenseDraft;
-use crate::domain::{Entity, Expense, Ledger, Ratio, Split, SplitKind};
+use crate::accounting::MAX_DECIMAL_SCALE;
+use crate::domain::{
+    CustomShareDraft, Entity, Expense, ExpenseDraft, Ledger, Ratio, Split, SplitKind, SplitMode,
+};
+
+/// Currencies selectable in this milestone (no FX yet).
+pub const SUPPORTED_CURRENCIES: &[&str] = &["EUR"];
+/// Largest accepted expense/settlement amount in currency units.
+pub const MAX_AMOUNT: &str = "1000000000000.00";
+fn amount_too_large(amount: &BigDecimal) -> bool {
+    let (_, scale) = amount.as_bigint_and_scale();
+    !(-MAX_DECIMAL_SCALE..=MAX_DECIMAL_SCALE).contains(&scale)
+        || amount > &BigDecimal::from_str(MAX_AMOUNT).expect("valid maximum amount")
+}
+
+fn is_whole_payment_unit(amount: &BigDecimal) -> bool {
+    let cents = crate::accounting::exact_decimal(amount) * BigInt::from(100);
+    cents.denom() == &BigInt::from(1)
+}
+
+fn payment_unit_error(currency: &str) -> String {
+    // Interim copy choice for the whole-cent rule in docs/spec/accounting.md.
+    format!("The amount must be a whole number of {currency} cents.")
+}
 
 /// Entity display names are non-empty and unique within the group
 /// (tombstones included, so history stays unambiguous).
@@ -57,14 +82,148 @@ pub fn validate_participants(model: &Model, participants: &[Uuid]) -> Result<(),
     Ok(())
 }
 
-/// Build and validate an expense from the form draft. The MVP UI splits
-/// equally among the chosen participants; the core keeps `splits` as a list
-/// so fixed/ratio kinds slot in later without a schema change.
+/// Parse one custom-share input: blank = excluded, "1/2" = ratio, "20" = fixed
+/// amount in the expense currency.
+pub(crate) fn parse_share_input(input: &str, currency: &str) -> Result<Option<SplitKind>, String> {
+    let t = input.trim();
+    if t.is_empty() {
+        return Ok(None);
+    }
+    if let Some((num, den)) = t.split_once('/') {
+        let num = BigInt::from_str(num.trim())
+            .map_err(|_| format!("'{t}' is not a valid ratio — use e.g. 1/2"))?;
+        let den = BigInt::from_str(den.trim())
+            .map_err(|_| format!("'{t}' is not a valid ratio — use e.g. 1/2"))?;
+        return Ok(Some(SplitKind::Ratio(Ratio::new(num, den)?)));
+    }
+    let amount = BigDecimal::from_str(t)
+        .map_err(|_| format!("'{t}' is not a valid amount or ratio — use 20 or 1/2"))?;
+    if amount <= 0 {
+        return Err(format!("'{t}' must be positive"));
+    }
+    if amount_too_large(&amount) {
+        return Err("The amount is too large.".to_string());
+    }
+    if !is_whole_payment_unit(&amount) {
+        return Err(payment_unit_error(currency));
+    }
+    Ok(Some(SplitKind::Fixed(amount)))
+}
+
+/// Build the splits for a draft, validating the exact totals per
+/// docs/spec/accounting.md#allocating-shares and the ui-copy error messages.
+fn build_splits(
+    draft: &ExpenseDraft,
+    ledger: &Ledger,
+    total: &BigDecimal,
+) -> Result<(Vec<Split>, SplitMode), String> {
+    // Payer and split membership are independent: the payer may be outside
+    // the split (ui-screen-data invariant).
+    let members: Vec<Uuid> = ledger.participants.clone();
+    match draft.split_mode {
+        SplitMode::Equal => {
+            let picked: Vec<Uuid> = draft
+                .split_among
+                .iter()
+                .copied()
+                .filter(|p| members.contains(p))
+                .collect();
+            if picked.is_empty() {
+                // Save is disabled in the UI; this is the fallback error.
+                return Err("Select at least one participant.".to_string());
+            }
+            let n = picked.len();
+            let ratio = Ratio::equal_share(n)?;
+            Ok((
+                picked
+                    .into_iter()
+                    .map(|entity_id| Split {
+                        entity_id,
+                        kind: SplitKind::Ratio(ratio.clone()),
+                    })
+                    .collect(),
+                SplitMode::Equal,
+            ))
+        }
+        SplitMode::Custom => {
+            let mut splits: Vec<Split> = Vec::new();
+            for share in &draft.custom {
+                if !members.contains(&share.entity_id) {
+                    continue;
+                }
+                if let Some(kind) = parse_share_input(&share.input, &draft.currency)? {
+                    splits.push(Split {
+                        entity_id: share.entity_id,
+                        kind,
+                    });
+                }
+            }
+            if splits.is_empty() {
+                return Err("Select at least one participant.".to_string());
+            }
+            // Exact checks on the exact values — never on rounded previews.
+            let fixed_sum: BigDecimal = splits
+                .iter()
+                .filter_map(|s| match &s.kind {
+                    SplitKind::Fixed(f) => Some(f.clone()),
+                    _ => None,
+                })
+                .fold(BigDecimal::from(0), |a, b| a + b);
+            let has_ratio = splits.iter().any(|s| matches!(s.kind, SplitKind::Ratio(_)));
+            if has_ratio {
+                if fixed_sum >= *total {
+                    return Err(
+                        "The fixed shares already cover the total. Remove some or leave a remainder."
+                            .to_string(),
+                    );
+                }
+                let ratio_sum: Ratio = splits
+                    .iter()
+                    .filter_map(|s| match &s.kind {
+                        SplitKind::Ratio(r) => Some(r.clone()),
+                        _ => None,
+                    })
+                    .try_fold(
+                        // Zero start bypasses `Ratio::new` (positive-only);
+                        // every partial sum after a real ratio is positive.
+                        Ratio {
+                            numerator: BigInt::from(0),
+                            denominator: BigInt::from(1),
+                        },
+                        |acc, r| {
+                            Ratio::new(
+                                acc.numerator * r.denominator.clone()
+                                    + r.numerator * acc.denominator.clone(),
+                                acc.denominator * r.denominator,
+                            )
+                        },
+                    )?;
+                let one = Ratio::new(BigInt::from(1), BigInt::from(1)).unwrap();
+                if ratio_sum != one {
+                    return Err(format!(
+                        "The ratios add up to {}, but must total 1. Adjust them.",
+                        ratio_sum
+                    ));
+                }
+            } else if fixed_sum != *total {
+                return Err(format!(
+                    "Fixed shares add up to {}, but the total is {}. Make them match exactly.",
+                    crate::accounting::format_display(&fixed_sum, &draft.currency).0,
+                    crate::accounting::format_display(total, &draft.currency).0,
+                ));
+            }
+            Ok((splits, SplitMode::Custom))
+        }
+    }
+}
+
+/// Build and validate an expense from the editor draft.
 pub fn build_expense(
     model: &Model,
     ledger_id: Uuid,
     expense_id: Uuid,
     draft: &ExpenseDraft,
+    preserve_datetime: Option<DateTime<Utc>>,
 ) -> Result<Expense, String> {
     let ledger = model
         .ledgers
@@ -85,57 +244,78 @@ pub fn build_expense(
         return Err("The payer was removed from the group".to_string());
     }
 
-    if draft.split_among.is_empty() {
-        return Err("Choose at least one person to split among".to_string());
+    // Only the active mode's membership is validated. The inactive mode's
+    // inputs are kept so switching modes never discards the user's work.
+    let split_participants: Vec<Uuid> = match draft.split_mode {
+        SplitMode::Equal => draft.split_among.clone(),
+        SplitMode::Custom => draft.custom.iter().map(|c| c.entity_id).collect(),
+    };
+    let mut unique_participants = BTreeSet::new();
+    if split_participants
+        .iter()
+        .any(|id| !unique_participants.insert(*id))
+    {
+        return Err("Duplicate participant in the split.".to_string());
     }
-    for p in &draft.split_among {
-        if !ledger.participants.contains(p) {
+    for p in split_participants {
+        if !ledger.participants.contains(&p) {
             return Err("Split participants must belong to the ledger".to_string());
         }
         if model
             .entities
             .iter()
-            .find(|e| e.id == *p)
+            .find(|e| e.id == p)
             .is_some_and(|e| e.removed)
         {
             return Err("Removed members cannot be in new splits".to_string());
         }
     }
 
-    let amount = BigDecimal::from_str(draft.amount_text.trim())
-        .map_err(|_| format!("'{}' is not a valid amount", draft.amount_text.trim()))?;
-    if amount <= 0 {
-        return Err("The amount must be greater than zero".to_string());
+    let currency = draft.currency.trim().to_string();
+    if !SUPPORTED_CURRENCIES.contains(&currency.as_str()) {
+        return Err(format!("Unsupported currency '{currency}'"));
     }
 
-    // Equal split: each chosen participant gets ratio 1/n of the amount.
-    let n = draft.split_among.len();
-    let ratio = Ratio::equal_share(n)?;
-    let splits: Vec<Split> = draft
-        .split_among
-        .iter()
-        .map(|entity_id| Split {
-            entity_id: *entity_id,
-            kind: SplitKind::Ratio(ratio.clone()),
-        })
-        .collect();
+    let amount_text = draft.amount_text.trim();
+    let amount = BigDecimal::from_str(amount_text)
+        .map_err(|_| format!("The amount must be a positive number in {currency}."))?;
+    if amount <= 0 {
+        return Err(format!(
+            "The amount must be a positive number in {currency}."
+        ));
+    }
+    if amount_too_large(&amount) {
+        return Err("The amount is too large.".to_string());
+    }
+
+    let (splits, split_mode) = build_splits(draft, ledger, &amount)?;
+
+    // Time: the draft's RFC 3339 when valid, else now; an edit without a
+    // changed time keeps the original timestamp.
+    let datetime = if draft.datetime_text.trim().is_empty() {
+        preserve_datetime.unwrap_or_else(Utc::now)
+    } else {
+        DateTime::parse_from_rfc3339(draft.datetime_text.trim())
+            .map_err(|_| "The time must look like 2026-12-25 12:53".to_string())?
+            .with_timezone(&Utc)
+    };
 
     Ok(Expense {
         id: expense_id,
         ledger_id,
-        description: draft.description.clone(),
+        description: draft.description.trim().to_string(),
         paid_by,
         amount,
-        // MVP: EUR is the only selectable currency.
-        currency: "EUR".to_string(),
-        datetime: Utc::now(),
+        currency,
+        datetime,
         splits,
+        split_mode,
     })
 }
 
 /// Validate a settlement: payer and receiver are distinct, non-removed
 /// participants of the ledger, and the amount is a positive decimal in the
-/// ledger's currency (same-currency only in the MVP — no FX).
+/// ledger's currency (same-currency only in this milestone — no FX).
 pub fn validate_settlement(
     model: &Model,
     ledger: &Ledger,
@@ -159,16 +339,94 @@ pub fn validate_settlement(
             return Err("Removed members cannot settle new payments".to_string());
         }
     }
+    let currency = ledger_currency(model, ledger.id);
     let amount = BigDecimal::from_str(amount_text.trim())
-        .map_err(|_| format!("'{amount_text}' is not a valid amount"))?;
+        .map_err(|_| format!("The amount must be a positive number in {currency}."))?;
     if amount <= 0 {
-        return Err("The amount must be greater than zero".to_string());
+        return Err(format!(
+            "The amount must be a positive number in {currency}."
+        ));
     }
-    let currency = model
+    if amount_too_large(&amount) {
+        return Err("The amount is too large.".to_string());
+    }
+    if !is_whole_payment_unit(&amount) {
+        return Err(payment_unit_error(&currency));
+    }
+    Ok((amount, currency))
+}
+
+/// Validate an existing snapshot with the same rules as editor input. This is
+/// used before applying a conflict version or injecting the e2e fixture.
+pub fn validate_expense(model: &Model, expense: &Expense) -> Result<(), String> {
+    let ledger = model
+        .ledgers
+        .iter()
+        .find(|ledger| ledger.id == expense.ledger_id)
+        .ok_or_else(|| "Unknown ledger".to_string())?;
+    let mut split_ids = BTreeSet::new();
+    if expense
+        .splits
+        .iter()
+        .any(|split| !split_ids.insert(split.entity_id))
+    {
+        return Err("Duplicate participant in the split.".to_string());
+    }
+    let mut custom: Vec<CustomShareDraft> = ledger
+        .participants
+        .iter()
+        .map(|entity_id| CustomShareDraft {
+            entity_id: *entity_id,
+            input: String::new(),
+        })
+        .collect();
+    for split in &expense.splits {
+        let input = match &split.kind {
+            SplitKind::Fixed(amount) => amount.to_string(),
+            SplitKind::Ratio(ratio) => ratio.to_string(),
+        };
+        if let Some(share) = custom
+            .iter_mut()
+            .find(|share| share.entity_id == split.entity_id)
+        {
+            share.input = input;
+        } else {
+            custom.push(CustomShareDraft {
+                entity_id: split.entity_id,
+                input,
+            });
+        }
+    }
+    let draft = ExpenseDraft {
+        description: expense.description.clone(),
+        amount_text: expense.amount.to_string(),
+        currency: expense.currency.clone(),
+        datetime_text: expense.datetime.to_rfc3339(),
+        paid_by: Some(expense.paid_by),
+        split_mode: expense.split_mode,
+        split_among: expense.splits.iter().map(|split| split.entity_id).collect(),
+        custom,
+        error: None,
+    };
+    let rebuilt = build_expense(
+        model,
+        expense.ledger_id,
+        expense.id,
+        &draft,
+        Some(expense.datetime),
+    )?;
+    if rebuilt.splits != expense.splits {
+        return Err("That conflict version is no longer valid.".to_string());
+    }
+    Ok(())
+}
+
+/// The ledger's currency: the first expense's currency, else EUR.
+pub fn ledger_currency(model: &Model, ledger_id: Uuid) -> String {
+    model
         .expenses
         .iter()
-        .find(|e| e.ledger_id == ledger.id)
+        .find(|e| e.ledger_id == ledger_id)
         .map(|e| e.currency.clone())
-        .unwrap_or_else(|| "EUR".to_string());
-    Ok((amount, currency))
+        .unwrap_or_else(|| "EUR".to_string())
 }

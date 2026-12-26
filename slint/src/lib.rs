@@ -26,17 +26,28 @@ type SharedCore = Rc<RefCell<Core<BorrowChecker>>>;
 
 fn screen_int(screen: Screen) -> i32 {
     match screen {
-        Screen::Identity => 0,
-        Screen::Ledgers => 1,
-        Screen::LedgerDetail => 2,
-        Screen::ExpenseForm => 3,
+        Screen::Onboarding => 0,
+        Screen::Groups => 1,
+        Screen::GroupDetail => 2,
+        Screen::Editor => 3,
         Screen::Settle => 4,
-        Screen::Settings => 5,
+        Screen::Me | Screen::Friends => 5,
+        // Interim compatibility mapping for the old Slint pages. Dedicated
+        // dispute/activity/friends pages arrive with the Slint rewrite.
+        Screen::Dispute | Screen::Activity => 2,
     }
 }
 
 fn parse_id(text: &str) -> Option<Uuid> {
     Uuid::parse_str(text).ok()
+}
+
+fn retry_save_event() -> Event {
+    Event::RetrySave
+}
+
+fn retry_load_event() -> Event {
+    Event::RetryLoad
 }
 
 /// String → slint SharedString.
@@ -61,13 +72,25 @@ fn mrc<T: 'static + Clone>(v: Vec<T>) -> slint::ModelRc<T> {
 pub fn run() {
     let ui = AppWindow::new().expect("failed to create the Slint window");
     let storage = persist::storage();
-    let model = persist::load(&storage).unwrap_or_default();
+    let (model, startup_error) = match persist::load_strict(&storage) {
+        Ok(model) => (model.unwrap_or_default(), None),
+        Err(error) => {
+            eprintln!("failed to load state: {error}");
+            (
+                Default::default(),
+                Some(persist::load_error_message(&error).to_string()),
+            )
+        }
+    };
     let core: SharedCore = Rc::new(RefCell::new(Core::new_with(BorrowChecker, model)));
 
     // Form fields are only pushed into the UI when the form context changes
     // (screen switch or different expense being edited), so re-renders don't
     // clobber text the user is typing.
-    let last_form_context = Rc::new(RefCell::new((screen_int(Screen::Identity), String::new())));
+    let last_form_context = Rc::new(RefCell::new((
+        screen_int(Screen::Onboarding),
+        String::new(),
+    )));
 
     fn dispatch(
         ui: &AppWindow,
@@ -76,20 +99,42 @@ pub fn run() {
         event: Event,
         last_form_context: &RefCell<(i32, String)>,
     ) {
+        if matches!(&event, Event::RetryLoad) {
+            let event = match persist::load_strict(storage) {
+                Ok(model) => Event::ModelLoaded(Box::new(model.unwrap_or_default())),
+                Err(error) => {
+                    eprintln!("failed to reload state: {error}");
+                    Event::LoadFailed(persist::load_error_message(&error).to_string())
+                }
+            };
+            dispatch(ui, core, storage, event, last_form_context);
+            return;
+        }
         let effects = core.borrow().process_event(event);
         for effect in effects {
             match effect {
                 Effect::Render(_) => {}
                 Effect::Persist(request) => {
                     let op = request.operation;
-                    if let Err(err) = persist::commit(
+                    let result = persist::commit(
                         storage,
                         op.change_id,
                         op.expected_version,
                         &op.model,
                         &op.events,
-                    ) {
-                        eprintln!("failed to persist state: {err}");
+                    );
+                    match result {
+                        Ok(_) => dispatch(
+                            ui,
+                            core,
+                            storage,
+                            Event::SaveSucceeded(op.change_id),
+                            last_form_context,
+                        ),
+                        Err(error) => {
+                            eprintln!("failed to persist state: {error}");
+                            dispatch(ui, core, storage, Event::SaveFailed(op), last_form_context);
+                        }
                     }
                 }
                 Effect::ReadLedger(request) => {
@@ -101,11 +146,24 @@ pub fn run() {
                             storage,
                             Event::LedgerLoaded {
                                 ledger_id: op.ledger_id,
+                                generation: op.generation,
                                 data,
                             },
                             last_form_context,
                         ),
-                        None => eprintln!("failed to load ledger {}", op.ledger_id),
+                        None => {
+                            eprintln!("failed to load ledger {}", op.ledger_id);
+                            dispatch(
+                                ui,
+                                core,
+                                storage,
+                                Event::LedgerLoadFailed {
+                                    ledger_id: op.ledger_id,
+                                    generation: op.generation,
+                                },
+                                last_form_context,
+                            );
+                        }
                     }
                 }
                 Effect::ReadHistory(_) => match persist::read_history(storage) {
@@ -116,7 +174,16 @@ pub fn run() {
                         Event::HistoryLoaded(entries),
                         last_form_context,
                     ),
-                    Err(err) => eprintln!("failed to read history: {err}"),
+                    Err(error) => {
+                        eprintln!("failed to read history: {error}");
+                        dispatch(
+                            ui,
+                            core,
+                            storage,
+                            Event::LoadFailed(persist::load_error_message(&error).to_string()),
+                            last_form_context,
+                        );
+                    }
                 },
                 Effect::Notify(request) => {
                     ui.set_toast(ss(request.operation.message));
@@ -129,6 +196,11 @@ pub fn run() {
 
     fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<(i32, String)>) {
         ui.set_screen(screen_int(vm.screen));
+        // The old Slint app has only a toast banner. Dedicated dismiss/Retry
+        // controls are part of the later UI rewrite; keep failures visible here.
+        if let Some(message) = vm.error.as_ref().or(vm.load_error.as_ref()) {
+            ui.set_toast(ss(message.clone()));
+        }
         ui.set_entities(
             vm.entities
                 .iter()
@@ -161,7 +233,7 @@ pub fn run() {
                 .collect::<Vec<_>>()
                 .into_mrc(),
         );
-        if let Some(l) = &vm.current_ledger {
+        if let Some(l) = &vm.group {
             ui.set_ledger(LedgerDetailData {
                 id: l.id.to_string().into(),
                 display_name: l.display_name.clone().into(),
@@ -171,16 +243,19 @@ pub fn run() {
                     .map(|e| ExpenseEntry {
                         id: e.id.to_string().into(),
                         description: e.description.clone().into(),
-                        amount_text: e.amount_text.clone().into(),
-                        currency: e.currency.clone().into(),
-                        paid_by_name: e.paid_by_name.clone().into(),
-                        datetime_text: e.datetime_text.clone().into(),
+                        // The old Slint structs predate host-formatted rows.
+                        // Keep their unused currency/share fields empty rather
+                        // than parsing formatted text back into components.
+                        amount_text: e.total_text.clone().into(),
+                        currency: ss(""),
+                        paid_by_name: e.meta.clone().into(),
+                        datetime_text: e.date_text.clone().into(),
                         shares: e
-                            .shares
+                            .your_share
                             .iter()
-                            .map(|s| ShareEntry {
-                                entity_name: s.entity_name.clone().into(),
-                                amount_text: s.amount_text.clone().into(),
+                            .map(|share| ShareEntry {
+                                entity_name: ss(""),
+                                amount_text: share.text.clone().into(),
                             })
                             .collect::<Vec<_>>()
                             .into_mrc(),
@@ -191,11 +266,11 @@ pub fn run() {
                     .balances
                     .iter()
                     .map(|b| BalanceEntry {
-                        entity_name: b.entity_name.clone().into(),
-                        currency: b.currency.clone().into(),
-                        exact_text: b.exact_text.clone().into(),
-                        payable_text: b.payable_text.clone().into(),
-                        is_negative: b.payable_text.starts_with('-'),
+                        entity_name: b.name.clone().into(),
+                        currency: ss(""),
+                        exact_text: ss(""),
+                        payable_text: b.amount_text.clone().into(),
+                        is_negative: b.direction == borrowchecker_core::BalanceDirection::Negative,
                     })
                     .collect::<Vec<_>>()
                     .into_mrc(),
@@ -222,35 +297,37 @@ pub fn run() {
             ui.set_ledger_participants(mrc(Vec::new()));
         }
 
-        // Expense form fields: push only when the form context changes.
-        let editing_key = vm.draft.editing.map(|u| u.to_string()).unwrap_or_default();
+        // Free-text fields are only pushed when the form context changes, so
+        // re-renders don't clobber text the user is typing. Errors are always
+        // refreshed: validation fails without changing the form context.
+        let editing_key = vm.editor.editing.map(|u| u.to_string()).unwrap_or_default();
         let context = (screen_int(vm.screen), editing_key);
         if *last_form_context.borrow() != context {
             *last_form_context.borrow_mut() = context;
-            ui.set_draft_editing(vm.draft.editing.is_some());
-            ui.set_draft_description(ss(vm.draft.description.clone()));
-            ui.set_draft_amount(ss(vm.draft.amount_text.clone()));
-            ui.set_draft_error(ss(vm.draft.error.clone().unwrap_or_default()));
+            ui.set_draft_editing(vm.editor.editing.is_some());
+            ui.set_draft_description(ss(vm.editor.description.clone()));
+            ui.set_draft_amount(ss(vm.editor.amount_text.clone()));
         }
+        ui.set_draft_error(ss(vm.editor.error.clone().unwrap_or_default()));
         // Payer options are not free-text fields, so always keep them fresh.
         ui.set_draft_payer_names(
-            vm.draft
-                .participants
+            vm.editor
+                .payer_options
                 .iter()
                 .map(|p| ss(p.display_name.clone()))
                 .collect::<Vec<_>>()
                 .into_mrc(),
         );
         ui.set_draft_payer_index(
-            vm.draft
+            vm.editor
                 .paid_by
-                .and_then(|id| vm.draft.participants.iter().position(|p| p.id == id))
+                .and_then(|id| vm.editor.payer_options.iter().position(|p| p.id == id))
                 .map(|i| i as i32)
                 .unwrap_or(-1),
         );
         ui.set_draft_participants(
-            vm.draft
-                .participants
+            vm.editor
+                .equal_participants
                 .iter()
                 .map(|p| ParticipantEntry {
                     id: p.id.to_string().into(),
@@ -295,7 +372,7 @@ pub fn run() {
 
         // Non-removed group members that are not yet participants of the current ledger.
         let participant_ids: Vec<Uuid> = vm
-            .current_ledger
+            .group
             .as_ref()
             .map(|l| l.participants.iter().map(|p| p.id).collect())
             .unwrap_or_default();
@@ -307,6 +384,19 @@ pub fn run() {
                 .collect::<Vec<_>>()
                 .into_mrc(),
         );
+    }
+
+    if let Some(message) = startup_error {
+        dispatch(
+            &ui,
+            &core,
+            &storage,
+            Event::LoadFailed(message),
+            &last_form_context,
+        );
+    } else {
+        // Populate Activity after a successful startup load.
+        dispatch(&ui, &core, &storage, Event::LoadHistory, &last_form_context);
     }
 
     // ------------------------------------------------------------------
@@ -321,10 +411,10 @@ pub fn run() {
         ui.on_navigate(move |screen| {
             if let Some(ui) = ui_handle.upgrade() {
                 let screen = match screen {
-                    1 => Screen::Ledgers,
-                    2 => Screen::LedgerDetail,
-                    5 => Screen::Settings,
-                    _ => Screen::Identity,
+                    1 => Screen::Groups,
+                    2 => Screen::GroupDetail,
+                    5 => Screen::Me,
+                    _ => Screen::Onboarding,
                 };
                 dispatch(
                     &ui,
@@ -532,8 +622,8 @@ pub fn run() {
                 let id = core
                     .borrow()
                     .view()
-                    .draft
-                    .participants
+                    .editor
+                    .payer_options
                     .get(idx as usize)
                     .map(|p| p.id);
                 dispatch(
@@ -590,7 +680,7 @@ pub fn run() {
                 // The expense being edited is tracked in the core; the form's
                 // delete button maps to deleting that expense.
                 let vm = core.borrow().view();
-                if let Some(id) = vm.draft.editing {
+                if let Some(id) = vm.editor.editing {
                     dispatch(
                         &ui,
                         &core,
@@ -613,7 +703,7 @@ pub fn run() {
                     &ui,
                     &core,
                     &storage,
-                    Event::Navigate(Screen::LedgerDetail),
+                    Event::Navigate(Screen::GroupDetail),
                     &last_form_context,
                 );
             }
@@ -712,7 +802,7 @@ pub fn run() {
                     &ui,
                     &core,
                     &storage,
-                    Event::Navigate(Screen::LedgerDetail),
+                    Event::Navigate(Screen::GroupDetail),
                     &last_form_context,
                 );
             }
@@ -784,7 +874,7 @@ pub fn run() {
             if let Some(ui) = ui_handle.upgrade() {
                 let vm = core.borrow().view();
                 let participant_ids: Vec<Uuid> = vm
-                    .current_ledger
+                    .group
                     .as_ref()
                     .map(|l| l.participants.iter().map(|p| p.id).collect())
                     .unwrap_or_default();
@@ -795,7 +885,7 @@ pub fn run() {
                     .nth(idx as usize)
                     .map(|e| e.id);
                 if let Some(entity_id) = entity_id {
-                    let ledger_id = core.borrow().view().current_ledger.map(|l| l.id);
+                    let ledger_id = core.borrow().view().group.map(|l| l.id);
                     if let Some(ledger_id) = ledger_id {
                         dispatch(
                             &ui,
@@ -819,7 +909,7 @@ pub fn run() {
         let last_form_context = last_form_context.clone();
         ui.on_remove_participant(move |entity_id| {
             if let (Some(ui), Some(entity_id)) = (ui_handle.upgrade(), parse_id(&entity_id)) {
-                let ledger_id = core.borrow().view().current_ledger.map(|l| l.id);
+                let ledger_id = core.borrow().view().group.map(|l| l.id);
                 if let Some(ledger_id) = ledger_id {
                     dispatch(
                         &ui,
@@ -848,9 +938,42 @@ pub fn run() {
     }
     {
         let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
         ui.on_dismiss_toast(move || {
             if let Some(ui) = ui_handle.upgrade() {
                 ui.set_toast(ss(""));
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::DismissError,
+                    &last_form_context,
+                );
+            }
+        });
+    }
+
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_retry_save(move || {
+            if let Some(ui) = ui_handle.upgrade() {
+                dispatch(&ui, &core, &storage, retry_save_event(), &last_form_context);
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_retry_load(move || {
+            if let Some(ui) = ui_handle.upgrade() {
+                dispatch(&ui, &core, &storage, retry_load_event(), &last_form_context);
             }
         });
     }
@@ -869,4 +992,15 @@ pub fn run() {
 fn android_main(app: slint::android::AndroidApp) {
     slint::android::init(app).expect("failed to initialize the Slint Android backend");
     run();
+}
+
+#[cfg(test)]
+mod retry_callback_tests {
+    use super::*;
+
+    #[test]
+    fn retry_callbacks_map_to_core_events() {
+        assert!(matches!(retry_save_event(), Event::RetrySave));
+        assert!(matches!(retry_load_event(), Event::RetryLoad));
+    }
 }
