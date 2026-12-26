@@ -22,10 +22,21 @@ pub fn storage() -> JsonFile {
     JsonFile::new(base.join("borrowchecker").join("state.json"))
 }
 
-/// Load the full persisted model from disk.
+/// Load the full persisted model from disk (lenient: any problem → `None`).
 fn load_full(storage: &JsonFile) -> Option<Model> {
     let VersionedState { state, .. } = storage.load().ok()??;
     serde_json::from_value(state).ok()
+}
+
+/// Like `load_full`, but reports corruption instead of silently treating the
+/// document as absent — a commit must never overwrite a damaged document.
+fn load_full_strict(storage: &JsonFile) -> Result<Option<Model>, StorageError> {
+    match storage.load()? {
+        Some(VersionedState { state, .. }) => serde_json::from_value(state)
+            .map(Some)
+            .map_err(|e| StorageError::Corrupt(e.to_string())),
+        None => Ok(None),
+    }
 }
 
 /// Load the persisted model, keeping only the current ledger's records in
@@ -53,6 +64,43 @@ pub fn read_ledger(storage: &JsonFile, ledger_id: uuid::Uuid) -> Option<LedgerDa
     })
 }
 
+/// Merge the partial in-memory model into the full disk document.
+///
+/// In memory only the *current* ledger's expenses/settlements are held
+/// (`Model::restrict_to_current_ledger`); everything else lives on disk.
+/// A wholesale replace would drop the other ledgers' records, so commits
+/// merge: records of ledgers other than the current one come from disk, the
+/// current ledger's records come from the in-memory model. All group-level
+/// state (entities, ledgers, event index, session, version) is always complete
+/// in memory and is taken from the new model.
+fn merge_with_disk(disk: Model, partial: Model) -> Model {
+    let current = partial.session.current_ledger;
+    let mut merged = partial;
+    merged.expenses = disk
+        .expenses
+        .into_iter()
+        .filter(|e| Some(e.ledger_id) != current)
+        .chain(
+            merged
+                .expenses
+                .into_iter()
+                .filter(|e| Some(e.ledger_id) == current),
+        )
+        .collect();
+    merged.settlements = disk
+        .settlements
+        .into_iter()
+        .filter(|s| Some(s.ledger_id) != current)
+        .chain(
+            merged
+                .settlements
+                .into_iter()
+                .filter(|s| Some(s.ledger_id) == current),
+        )
+        .collect();
+    merged
+}
+
 /// Commit state + new history entries through the storage backend.
 pub fn commit(
     storage: &JsonFile,
@@ -61,6 +109,13 @@ pub fn commit(
     model: &Model,
     events: &[EventEnvelope],
 ) -> Result<u64, StorageError> {
+    // Merge with the full document on disk first: the in-memory model only
+    // holds the current ledger's records (see `merge_with_disk`). A corrupt
+    // disk document must fail the commit, never be overwritten.
+    let model = match load_full_strict(storage)? {
+        Some(disk) => merge_with_disk(disk, model.clone()),
+        None => model.clone(),
+    };
     let entries: Result<Vec<HistoryEntry>, StorageError> = events
         .iter()
         .map(|e| {
@@ -78,7 +133,8 @@ pub fn commit(
     let change = Change {
         change_id,
         expected_version,
-        state: serde_json::to_value(model).map_err(|err| StorageError::Corrupt(err.to_string()))?,
+        state: serde_json::to_value(&model)
+            .map_err(|err| StorageError::Corrupt(err.to_string()))?,
         events: entries?,
     };
     storage.commit(&change)
@@ -110,8 +166,154 @@ pub fn read_history(storage: &JsonFile) -> Result<Vec<EventEnvelope>, StorageErr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use borrowchecker_core::{BorrowChecker, Event};
+    use borrowchecker_core::domain::ExpenseDraft;
+    use borrowchecker_core::{BorrowChecker, Effect, Event};
     use crux_core::Core;
+
+    /// Drive a core exactly like the shell does: persist effects are
+    /// committed, read requests are answered from storage and fed back.
+    fn drive(core: &mut Core<BorrowChecker>, storage: &JsonFile, event: Event) {
+        for effect in core.process_event(event) {
+            match effect {
+                Effect::Persist(op) => {
+                    let op = op.operation;
+                    commit(
+                        storage,
+                        op.change_id,
+                        op.expected_version,
+                        &op.model,
+                        &op.events,
+                    )
+                    .unwrap();
+                }
+                Effect::ReadLedger(op) => {
+                    let ledger_id = op.operation.ledger_id;
+                    let data = read_ledger(storage, ledger_id).unwrap();
+                    drive(core, storage, Event::LedgerLoaded { ledger_id, data });
+                }
+                Effect::ReadHistory(_) => {
+                    let entries = read_history(storage).unwrap();
+                    drive(core, storage, Event::HistoryLoaded(entries));
+                }
+                Effect::Render(_) | Effect::Notify(_) => {}
+            }
+        }
+    }
+
+    fn disk_model(storage: &JsonFile) -> Model {
+        let vs = storage.load().unwrap().expect("document exists");
+        serde_json::from_value(vs.state).unwrap()
+    }
+
+    #[test]
+    fn switching_ledgers_never_drops_other_ledgers_records() {
+        let dir =
+            std::env::temp_dir().join(format!("borrowchecker-switch-test-{}", Uuid::new_v4()));
+        let storage = JsonFile::new(dir.join("state.json"));
+        let mut core = Core::<BorrowChecker>::new();
+
+        drive(
+            &mut core,
+            &storage,
+            Event::AddEntity {
+                display_name: "Ana".into(),
+            },
+        );
+        let ana = core.view().entities[0].id;
+
+        // Ledger A with one expense.
+        drive(&mut core, &storage, Event::SetNewLedgerName("A".into()));
+        drive(
+            &mut core,
+            &storage,
+            Event::ToggleNewLedgerParticipant {
+                id: ana,
+                checked: true,
+            },
+        );
+        drive(&mut core, &storage, Event::CreateLedger);
+        let ledger_a = core.view().ledgers[0].id;
+        drive(&mut core, &storage, Event::OpenExpenseForm(None));
+        drive(
+            &mut core,
+            &storage,
+            Event::UpdateDraft(ExpenseDraft {
+                description: "in A".into(),
+                amount_text: "10".into(),
+                paid_by: Some(ana),
+                split_among: vec![ana],
+                error: None,
+            }),
+        );
+        drive(&mut core, &storage, Event::SubmitExpense);
+
+        // Ledger B with one expense (B becomes current).
+        drive(&mut core, &storage, Event::SetNewLedgerName("B".into()));
+        drive(
+            &mut core,
+            &storage,
+            Event::ToggleNewLedgerParticipant {
+                id: ana,
+                checked: true,
+            },
+        );
+        drive(&mut core, &storage, Event::CreateLedger);
+        let ledger_b = core.view().ledgers[1].id;
+        drive(&mut core, &storage, Event::OpenExpenseForm(None));
+        drive(
+            &mut core,
+            &storage,
+            Event::UpdateDraft(ExpenseDraft {
+                description: "in B".into(),
+                amount_text: "20".into(),
+                paid_by: Some(ana),
+                split_among: vec![ana],
+                error: None,
+            }),
+        );
+        drive(&mut core, &storage, Event::SubmitExpense);
+
+        assert_eq!(disk_model(&storage).expenses.len(), 2);
+
+        // Restart: memory is restricted to the current ledger (B)...
+        let mut core = Core::new_with(BorrowChecker, load(&storage).unwrap());
+        // ...switch to A and back to B, committing at each step as the shell does.
+        drive(&mut core, &storage, Event::SwitchLedger(ledger_a));
+        drive(&mut core, &storage, Event::SwitchLedger(ledger_b));
+        assert_eq!(
+            disk_model(&storage).expenses.len(),
+            2,
+            "switching ledgers must not drop the other ledger's records"
+        );
+
+        // Edit A's expense after the switches, then delete B's: the disk
+        // document must keep exactly A's updated expense.
+        drive(&mut core, &storage, Event::SwitchLedger(ledger_a));
+        let exp_a = core.view().current_ledger.as_ref().unwrap().expenses[0].id;
+        drive(&mut core, &storage, Event::OpenExpenseForm(Some(exp_a)));
+        drive(
+            &mut core,
+            &storage,
+            Event::UpdateDraft(ExpenseDraft {
+                description: "in A edited".into(),
+                amount_text: "11".into(),
+                paid_by: Some(ana),
+                split_among: vec![ana],
+                error: None,
+            }),
+        );
+        drive(&mut core, &storage, Event::SubmitExpense);
+        drive(&mut core, &storage, Event::SwitchLedger(ledger_b));
+        let exp_b = core.view().current_ledger.as_ref().unwrap().expenses[0].id;
+        drive(&mut core, &storage, Event::DeleteExpense(exp_b));
+
+        let full = disk_model(&storage);
+        assert_eq!(full.expenses.len(), 1);
+        assert_eq!(full.expenses[0].ledger_id, ledger_a);
+        assert_eq!(full.expenses[0].description, "in A edited");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn model_survives_a_storage_roundtrip() {

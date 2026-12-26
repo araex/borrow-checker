@@ -523,13 +523,14 @@ impl App for BorrowChecker {
                     model.session.current_ledger = Some(id);
                     model.session.screen = Screen::LedgerDetail;
                     // Records of the newly opened ledger are loaded from storage
-                    // on demand; the shell answers with LedgerLoaded.
-                    persist_only(model).then(
-                        Command::request_from_shell(ReadLedgerOperation { ledger_id: id })
-                            .then_send(move |data| Event::LedgerLoaded {
-                                ledger_id: id,
-                                data,
-                            }),
+                    // on demand; the shell answers with LedgerLoaded, which swaps
+                    // the records in and only then persists (so a commit never
+                    // carries another ledger's records under the new current).
+                    Command::request_from_shell(ReadLedgerOperation { ledger_id: id }).then_send(
+                        move |data| Event::LedgerLoaded {
+                            ledger_id: id,
+                            data,
+                        },
                     )
                 } else {
                     notify("Unknown ledger".to_string())
@@ -547,8 +548,13 @@ impl App for BorrowChecker {
                         .into_iter()
                         .filter(|s| s.ledger_id == ledger_id)
                         .collect();
+                    // Now that memory holds the new current ledger's records,
+                    // persist the session change (the merge in the shell keeps
+                    // every other ledger's records from disk).
+                    persist_only(model)
+                } else {
+                    render::render()
                 }
-                render::render()
             }
             Event::SetNewLedgerName(name) => {
                 model.session.new_ledger.name = name;
