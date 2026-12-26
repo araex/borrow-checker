@@ -233,7 +233,7 @@ Add these strings and §9 states to `ui-copy.md`. Use sentence case, complete tr
 | Membership | `Members` · `Members ({n})` · `Past members` · `Removed` · `{name} (you)` · `Add member` · `New member` · `Edit name` · `Search people` · `Name` · `Remove from group` |
 | Common actions | `Back` · `Cancel` · `Close` · `Retry` · `Dismiss error` · `Review split` |
 | Count / overflow | `1 member` / `{n} members` · `+{n}` · `1 more member` / `{n} more members` |
-| Creation / picker | `Choose who shares expenses in this group.` · `New people are saved when you create the group.` · `Add someone to {group}.` |
+| Creation / picker | `Choose who shares expenses in this group.` · `Only selected new people are saved when you create the group.` · `Add someone to {group}.` |
 | New person consequence | `This adds a new person to {group}. You can add them to other groups later.` / `This adds {name} to {group}. You can add them to other groups later.` |
 | Removal scope | `This removes {name} from {group} only.` |
 | Required fields | `Enter a group name.` · `Select at least one member.` · `Enter a name.` |
