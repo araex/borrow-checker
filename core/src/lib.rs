@@ -3591,11 +3591,10 @@ impl App for BorrowChecker {
                 // The optimistic mutation would make the new proposal see
                 // already-recorded settlements and compute wrong balances.
                 if save_unresolved(model) {
-                    model.session.error = Some(
+                    return notify(
                         "Wait for the current save to finish before generating a new plan."
                             .to_string(),
                     );
-                    return render::render();
                 }
                 let Some(ledger) = model.ledgers.iter().find(|l| l.id == ledger_id).cloned() else {
                     return notify(
@@ -3629,10 +3628,10 @@ impl App for BorrowChecker {
                     if !has_nonzero {
                         continue;
                     }
-                    // Remaining time for this currency from the request budget.
-                    let remaining =
-                        request_deadline.saturating_duration_since(std::time::Instant::now());
-                    if remaining.is_zero() {
+                    // Pass the absolute request deadline through all search
+                    // phases. When exhausted, propose_plan falls back
+                    // immediately to the plain greedy baseline.
+                    if std::time::Instant::now() >= request_deadline {
                         errors.push((
                             currency.clone(),
                             format!(
@@ -3641,8 +3640,7 @@ impl App for BorrowChecker {
                         ));
                         continue;
                     }
-                    let currency_budget = remaining.min(settlement::DEFAULT_EXACT_BUDGET);
-                    match settlement::propose_plan(&payable, currency, currency_budget) {
+                    match settlement::propose_plan(&payable, currency, request_deadline) {
                         Ok(plan) => {
                             // Validate every transfer before showing the plan.
                             // An unrecordable plan is reported as a currency
@@ -6294,12 +6292,10 @@ mod tests {
         assert_eq!(persists.len(), 1);
 
         // Try to repropose while the save is unresolved.
-        core.process_event(Event::ProposeSettlementPlan);
-        assert_eq!(
-            core.view().error.as_deref(),
-            Some("Wait for the current save to finish before generating a new plan.")
-        );
-        // Original plan should still be visible.
+        let effects = core.process_event_raw(Event::ProposeSettlementPlan);
+        // Should get a Notify effect, not a state change.
+        assert!(effects.iter().any(|e| matches!(e, Effect::Notify(_))));
+        // Original plan should still be visible and unchanged.
         assert_eq!(core.view().settlement_plans.len(), 1);
     }
 

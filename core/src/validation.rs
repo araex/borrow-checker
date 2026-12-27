@@ -569,13 +569,14 @@ pub fn validate_settlement(
         if !ledger.participants.contains(&p) {
             return Err("Payer and receiver must be participants of the group".to_string());
         }
-        if model
-            .entities
-            .iter()
-            .find(|e| e.id == p)
-            .is_some_and(|e| e.removed)
-        {
-            return Err("Removed members cannot settle new payments".to_string());
+        match model.entities.iter().find(|e| e.id == p) {
+            None => {
+                return Err("Payer and receiver must be existing members".to_string());
+            }
+            Some(e) if e.removed => {
+                return Err("Removed members cannot settle new payments".to_string());
+            }
+            _ => {}
         }
     }
     let currency = ledger_currency(model, ledger.id);
@@ -614,13 +615,14 @@ pub fn validate_plan_transfer(
         if !ledger.participants.contains(&p) {
             return Err("Payer and receiver must be participants of the group".to_string());
         }
-        if model
-            .entities
-            .iter()
-            .find(|e| e.id == p)
-            .is_some_and(|e| e.removed)
-        {
-            return Err("Removed members cannot settle new payments".to_string());
+        match model.entities.iter().find(|e| e.id == p) {
+            None => {
+                return Err("Payer and receiver must be existing members".to_string());
+            }
+            Some(e) if e.removed => {
+                return Err("Removed members cannot settle new payments".to_string());
+            }
+            _ => {}
         }
     }
     if amount <= &BigDecimal::from(0) {

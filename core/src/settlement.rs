@@ -79,35 +79,35 @@ impl PlanError {
     }
 }
 
-/// Default wall-clock budget for the exact search. Realistic groups (<10
-/// nonzero balances) finish in well under a millisecond; this cap only
-/// matters for pathological large groups.
-pub const DEFAULT_EXACT_BUDGET: Duration = Duration::from_millis(500);
-
 /// Default wall-clock budget for an entire plan proposal request across all
 /// currencies. Prevents multi-currency ledgers from multiplying the wait.
+/// Realistic groups (<10 nonzero balances) finish in well under a millisecond.
 pub const DEFAULT_REQUEST_BUDGET: Duration = Duration::from_millis(1000);
 
-/// Budget for the greedy matching fallback. Smaller than the exact budget
-/// since the fallback is a best-effort heuristic, not a proof.
-pub const DEFAULT_HEURISTIC_BUDGET: Duration = Duration::from_millis(200);
+/// Helper for tests: a deadline far enough in the future to never trigger.
+#[cfg(test)]
+fn test_deadline() -> Instant {
+    Instant::now() + Duration::from_secs(60)
+}
 
 /// Propose a settlement plan for one currency.
 ///
 /// `balances` is the output of `accounting::payable_balances` for one
 /// currency: `(entity_id, cents)` pairs. Zero balances are dropped.
 ///
-/// Fallback chain, each with its own time budget:
-/// 1. Exact proven-minimum search (`budget`)
-/// 2. Greedy matching heuristic (`DEFAULT_HEURISTIC_BUDGET`)
-/// 3. Plain greedy baseline (always terminates, O(n log n))
+/// `deadline` is an absolute time bound shared across all search phases.
+/// Fallback chain:
+/// 1. Exact proven-minimum search (until `deadline`)
+/// 2. Greedy matching heuristic (until `deadline`, max 1M steps)
+/// 3. Plain greedy baseline (always terminates, O(n log n)) — used
+///    immediately when `deadline` has passed
 ///
 /// Returns `proven: true` only when the exact search succeeded. All
 /// fallback paths return `proven: false`.
 pub fn propose_plan(
     balances: &[(Uuid, BigInt)],
     currency: &str,
-    budget: Duration,
+    deadline: Instant,
 ) -> Result<SettlementPlan, PlanError> {
     // Sort by UUID for deterministic tie-breaking, matching the spike's
     // convention that ties go to the lower index.
@@ -151,10 +151,9 @@ pub fn propose_plan(
         });
     }
 
-    // Step 1: exact search.
-    let exact_deadline = Instant::now() + budget;
+    // Step 1: exact search, bounded by the shared deadline.
     let exact_budget = Budget {
-        deadline: Some(exact_deadline),
+        deadline: Some(deadline),
         ..Budget::default()
     };
 
@@ -167,21 +166,23 @@ pub fn propose_plan(
         });
     }
 
-    // Step 2: greedy matching heuristic, with its own bounded budget.
-    let heuristic_deadline = Instant::now() + DEFAULT_HEURISTIC_BUDGET;
-    let heuristic_budget = Budget {
-        deadline: Some(heuristic_deadline),
-        max_steps: Some(1_000_000),
-        ..Budget::default()
-    };
+    // Step 2: greedy matching heuristic, bounded by the SAME deadline.
+    // If the deadline has already passed, skip directly to the baseline.
+    if Instant::now() < deadline {
+        let heuristic_budget = Budget {
+            deadline: Some(deadline),
+            max_steps: Some(1_000_000),
+            ..Budget::default()
+        };
 
-    if let Ok(transfers) = greedy_matching_2025(&amounts, &heuristic_budget) {
-        return Ok(SettlementPlan {
-            currency: currency.to_string(),
-            transfers: resolve_transfers(&ids, &transfers),
-            proven: false,
-            input_balances,
-        });
+        if let Ok(transfers) = greedy_matching_2025(&amounts, &heuristic_budget) {
+            return Ok(SettlementPlan {
+                currency: currency.to_string(),
+                transfers: resolve_transfers(&ids, &transfers),
+                proven: false,
+                input_balances,
+            });
+        }
     }
 
     // Step 3: plain greedy baseline. Always terminates in O(n log n).
@@ -832,7 +833,7 @@ mod tests {
 
     #[test]
     fn empty_balances_produce_empty_proven_plan() {
-        let plan = propose_plan(&[], "EUR", DEFAULT_EXACT_BUDGET).unwrap();
+        let plan = propose_plan(&[], "EUR", test_deadline()).unwrap();
         assert!(plan.transfers.is_empty());
         assert!(plan.proven);
         assert_eq!(plan.currency, "EUR");
@@ -842,7 +843,7 @@ mod tests {
     fn all_zero_balances_produce_empty_proven_plan() {
         let ids = uuids(3);
         let balances: Vec<(Uuid, BigInt)> = ids.iter().map(|id| (*id, BigInt::from(0))).collect();
-        let plan = propose_plan(&balances, "EUR", DEFAULT_EXACT_BUDGET).unwrap();
+        let plan = propose_plan(&balances, "EUR", test_deadline()).unwrap();
         assert!(plan.transfers.is_empty());
         assert!(plan.proven);
     }
@@ -853,7 +854,7 @@ mod tests {
         let ids = uuids(2);
         let balances: Vec<(Uuid, BigInt)> =
             vec![(ids[0], BigInt::from(-600)), (ids[1], BigInt::from(600))];
-        let plan = propose_plan(&balances, "EUR", DEFAULT_EXACT_BUDGET).unwrap();
+        let plan = propose_plan(&balances, "EUR", test_deadline()).unwrap();
         assert!(plan.proven);
         assert_eq!(plan.transfers.len(), 1);
         assert_eq!(plan.transfers[0].from, ids[0]);
@@ -871,7 +872,7 @@ mod tests {
             (ids[1], BigInt::from(-200)),
             (ids[2], BigInt::from(300)),
         ];
-        let plan = propose_plan(&balances, "EUR", DEFAULT_EXACT_BUDGET).unwrap();
+        let plan = propose_plan(&balances, "EUR", test_deadline()).unwrap();
         assert!(plan.proven);
         assert_eq!(plan.transfers.len(), 2);
         // Verify the plan zeroes all balances.
@@ -897,7 +898,7 @@ mod tests {
             (ids[2], BigInt::from(-300)),
             (ids[3], BigInt::from(300)),
         ];
-        let plan = propose_plan(&balances, "EUR", DEFAULT_EXACT_BUDGET).unwrap();
+        let plan = propose_plan(&balances, "EUR", test_deadline()).unwrap();
         assert!(plan.proven);
         assert_eq!(plan.transfers.len(), 2);
     }
@@ -907,7 +908,7 @@ mod tests {
         let ids = uuids(2);
         let huge = BigInt::from(i64::MAX) + BigInt::from(1);
         let balances: Vec<(Uuid, BigInt)> = vec![(ids[0], -huge.clone()), (ids[1], huge)];
-        let result = propose_plan(&balances, "EUR", DEFAULT_EXACT_BUDGET);
+        let result = propose_plan(&balances, "EUR", test_deadline());
         assert_eq!(result.unwrap_err(), PlanError::AmountOverflow);
     }
 
@@ -925,7 +926,7 @@ mod tests {
             .zip(values.iter())
             .map(|(id, v)| (*id, v.clone()))
             .collect();
-        let plan = propose_plan(&balances, "EUR", Duration::from_nanos(0)).unwrap();
+        let plan = propose_plan(&balances, "EUR", Instant::now()).unwrap();
         // The fallback must have produced the plan (not proven).
         assert!(!plan.proven, "zero budget must trigger fallback");
         assert!(!plan.transfers.is_empty());
@@ -952,7 +953,7 @@ mod tests {
             .map(|id| (*id, BigInt::from(-1)))
             .collect();
         balances.push((ids[32], BigInt::from(32)));
-        let result = propose_plan(&balances, "EUR", DEFAULT_EXACT_BUDGET);
+        let result = propose_plan(&balances, "EUR", test_deadline());
         assert_eq!(result.unwrap_err(), PlanError::TooManyMembers(33));
     }
 
@@ -964,7 +965,7 @@ mod tests {
             (ids[1], BigInt::from(-200)),
             (ids[2], BigInt::from(300)),
         ];
-        let plan = propose_plan(&balances, "EUR", DEFAULT_EXACT_BUDGET).unwrap();
+        let plan = propose_plan(&balances, "EUR", test_deadline()).unwrap();
         // input_balances must be sorted by UUID and contain nonzero values.
         assert_eq!(plan.input_balances.len(), 3);
         let mut sorted_ids = ids.clone();
@@ -998,7 +999,7 @@ mod tests {
             .collect();
         // Zero budget for exact, and the heuristic will also time out on this
         // adversarial input. The baseline must still produce a valid plan.
-        let plan = propose_plan(&balances, "EUR", Duration::from_nanos(0)).unwrap();
+        let plan = propose_plan(&balances, "EUR", Instant::now()).unwrap();
         assert!(!plan.proven);
         assert!(!plan.transfers.is_empty());
         // Verify zeroing.
@@ -1025,8 +1026,8 @@ mod tests {
         ];
         let mut b2 = b1.clone();
         b2.reverse();
-        let p1 = propose_plan(&b1, "EUR", DEFAULT_EXACT_BUDGET).unwrap();
-        let p2 = propose_plan(&b2, "EUR", DEFAULT_EXACT_BUDGET).unwrap();
+        let p1 = propose_plan(&b1, "EUR", test_deadline()).unwrap();
+        let p2 = propose_plan(&b2, "EUR", test_deadline()).unwrap();
         assert_eq!(p1, p2);
     }
 

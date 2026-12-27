@@ -12,7 +12,13 @@ Find the fewest transfers that settle a ledger, separately for each original
 currency. Count only [nonzero payable balances](accounting.md#payable-balances).
 Group and ledger sizes are unrestricted.
 
-| People | Action |
+> **Implementation status (2026-12):** Core solver and Crux events are
+> implemented. Slint UI wiring is not yet done. The table below describes
+> target UX; the current core exposes `ProposeSettlementPlan`,
+> `RecordSettlementPlan`, and `DismissSettlementPlan` events with plan data
+> in the ViewModel.
+
+| People | Action (target UX) |
 |---|---|
 | Up to 16 | Start automatically. |
 | 17 or more | Show count and currency, warn about time and offer Continue or Skip. |
@@ -44,10 +50,9 @@ plan is shown and again before recording.
 ### Known limitation: synchronous search
 
 Plan computation runs synchronously on the event path. A request-wide budget
-(caps total search time across all currencies) bounds the wait, but the UI
-thread is blocked during search. Moving search to a background worker with
-cancellation is planned follow-up work. Realistic groups (under 10 nonzero
-balances, single currency) complete in under a millisecond and are unaffected.
+(1 second, shared across all currencies and all search phases) bounds the
+search time, but the UI thread is blocked during search. Moving search to a
+background worker with cancellation is planned follow-up work.
 
 ## Split types
 
