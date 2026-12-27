@@ -33,10 +33,14 @@ pub fn entry(id: Uuid, event_type: &str, ledger_id: Option<Uuid>) -> HistoryEntr
         by: Uuid::new_v4(),
         previous: Vec::new(),
         payload,
+        change_id: Uuid::nil(),
     }
 }
 
-pub fn change(change_id: Uuid, expected_version: u64, events: Vec<HistoryEntry>) -> Change {
+pub fn change(change_id: Uuid, expected_version: u64, mut events: Vec<HistoryEntry>) -> Change {
+    for e in &mut events {
+        e.change_id = change_id;
+    }
     Change {
         change_id,
         expected_version,
@@ -52,12 +56,9 @@ pub fn change_with_session(
     events: Vec<HistoryEntry>,
     session: serde_json::Value,
 ) -> Change {
-    Change {
-        change_id,
-        expected_version,
-        events,
-        session: Some(session),
-    }
+    let mut c = change(change_id, expected_version, events);
+    c.session = Some(session);
+    c
 }
 
 /// Session state round-trips through load but is stripped from export/import.
@@ -109,7 +110,6 @@ pub fn exercise_contract<S: Storage>(s: &S) {
     let loaded = s.load().unwrap().expect("state after first commit");
     assert_eq!(loaded.version, 1);
     assert_eq!(loaded.state, serde_json::json!({ "events": 1 }));
-    assert!(loaded.pending.is_empty(), "local adapters have no pending");
 
     // Retrying the same change ID with the same content is a safe no-op.
     let v = s.commit(&change(a, 1, first_events)).unwrap();

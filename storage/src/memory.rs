@@ -89,6 +89,7 @@ mod tests {
     use super::*;
     use crate::testing;
     use crate::STORAGE_FORMAT_VERSION;
+    use uuid::Uuid;
 
     #[test]
     fn memory_adapter_satisfies_contract() {
@@ -97,6 +98,14 @@ mod tests {
         testing::exercise_lookup_contract(&memory());
         testing::exercise_export_import(memory, memory);
         testing::exercise_session_contract(memory, memory);
+    }
+
+    #[test]
+    fn memory_adapter_has_no_pending() {
+        let memory = Memory::new(testing::dummy_reducer());
+        let c = testing::change(Uuid::new_v4(), 0, vec![]);
+        memory.commit(&c).unwrap();
+        assert!(memory.load().unwrap().unwrap().pending.is_empty());
     }
 
     #[test]

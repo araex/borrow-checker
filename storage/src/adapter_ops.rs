@@ -84,7 +84,8 @@ pub fn hash_content(change: &Change) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     change.change_id.hash(&mut h);
     serde_json::to_string(&change.events).expect("events are serializable").hash(&mut h);
-    serde_json::to_string(&change.session).expect("session is serializable").hash(&mut h);
+    // Session is device-local and deliberately not hashed: it never participates
+    // in durable change identity (and is absent from synced change files).
     h.finish()
 }
 

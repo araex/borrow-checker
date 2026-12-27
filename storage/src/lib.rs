@@ -112,6 +112,9 @@ pub struct VersionedState {
 
 /// One persisted history entry (the storage-level view of a domain event
 /// envelope): identity, type, time, actor, predecessor links and payload.
+/// `change_id` groups entries into the change (commit) that produced them, so
+/// per-change backends (git) can split the log back into change files on
+/// import.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HistoryEntry {
     pub id: Uuid,
@@ -120,6 +123,8 @@ pub struct HistoryEntry {
     pub by: Uuid,
     pub previous: Vec<Uuid>,
     pub payload: serde_json::Value,
+    #[serde(default = "uuid::Uuid::nil")]
+    pub change_id: Uuid,
 }
 
 /// Scope for [`Storage::read_history`].
