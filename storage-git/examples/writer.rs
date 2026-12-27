@@ -4,6 +4,10 @@
 //! independently rereads it through a fresh adapter and through the git CLI
 //! plumbing, verifying exact canonical bytes and IDs.
 //!
+//! The dataset is written with the SAME reducer the app uses (full-candidate
+//! core validation on load), so everything this example writes loads back
+//! through the application path — the published test data must satisfy this.
+//!
 //! Run: `cargo run -p borrowchecker-storage-git --example writer -- <output-dir>`
 //!
 //! This writes only to the local directory given on the command line. It
@@ -11,10 +15,24 @@
 
 use std::path::{Path, PathBuf};
 
+use borrowchecker_core::domain::{DomainEvent, Expense, Ratio, Split, SplitKind, SplitMode};
+use borrowchecker_core::wire::payload_to_wire;
 use borrowchecker_storage::testing;
-use borrowchecker_storage::{HistoryScope, Storage};
+use borrowchecker_storage::{HistoryScope, Reducer, Storage};
 use borrowchecker_storage_git::{GitConfig, GitStorage, open};
 use uuid::Uuid;
+
+/// The application reducer: project each storage envelope through the core
+/// wire codec and run the full-candidate validation, exactly like the shell.
+fn app_reducer() -> Reducer {
+    std::sync::Arc::new(|state, envelopes| {
+        let entries: Vec<serde_json::Value> = envelopes
+            .iter()
+            .map(|e| serde_json::from_slice(e.canonical_bytes()).expect("canonical bytes are JSON"))
+            .collect();
+        borrowchecker_core::replay::reducer_json(state, &entries)
+    })
+}
 
 fn main() {
     let out = std::env::args()
@@ -33,25 +51,42 @@ fn main() {
     let group_flat = Uuid::new_v4();
 
     // Group 1: creation (group.created + creator member.added as one atomic
-    // change), then an expense.
+    // change), then an expense. The expense payload is built through the core
+    // wire codec and the change carries the group's causal basis, so the
+    // dataset passes the app's full-candidate validation on load.
     let create_trip = testing::create_group_change(Uuid::new_v4(), group_trip, creator_ana, 0);
     let v1 = writer
         .commit(&create_trip)
         .expect("commit group 1 creation");
+    let expense_record = Expense {
+        id: Uuid::new_v4(),
+        group_id: group_trip,
+        description: "Dinner".into(),
+        paid_by: creator_ana,
+        amount: "12.5".parse().expect("decimal"),
+        currency: "CHF".into(),
+        datetime: chrono::DateTime::parse_from_rfc3339("2026-12-27T10:15:30Z")
+            .expect("timestamp")
+            .to_utc(),
+        splits: vec![Split {
+            member_id: creator_ana,
+            kind: SplitKind::Ratio(Ratio::equal_share(1).expect("ratio")),
+        }],
+        split_mode: SplitMode::Equal,
+    };
     let mut expense = testing::entry(
         Uuid::new_v4(),
         Uuid::new_v4(),
         group_trip,
         "expense.created",
     );
-    expense.payload = serde_json::json!({
-        "amount": "12.5",
-        "currency": "CHF",
-        "description": "Dinner",
-        "expense_id": Uuid::new_v4().to_string(),
-        "paid_by": creator_ana.to_string(),
+    expense.payload = payload_to_wire(&DomainEvent::ExpenseCreated {
+        expense: expense_record.clone(),
     });
     expense.at = "2026-12-27T10:15:30Z".to_string();
+    expense.by = creator_ana.to_string();
+    // A change to an existing group must cite the group's current head.
+    expense.basis = vec![create_trip.change_id];
     let expense_change = testing::change(expense.change_id, v1, vec![expense]);
     let v2 = writer.commit(&expense_change).expect("commit expense");
 
@@ -60,37 +95,54 @@ fn main() {
     let v3 = writer
         .commit(&create_flat)
         .expect("commit group 2 creation");
+    let member_id = Uuid::new_v4();
     let mut member = testing::entry(Uuid::new_v4(), Uuid::new_v4(), group_flat, "member.added");
-    member.payload = serde_json::json!({
-        "display_name": "Charlie",
-        "member_id": Uuid::new_v4().to_string(),
+    member.payload = payload_to_wire(&DomainEvent::MemberAdded {
+        member_id,
+        display_name: "Charlie".into(),
     });
     member.at = "2026-12-27T10:15:31Z".to_string();
+    member.by = creator_bo.to_string();
+    member.basis = vec![create_flat.change_id];
     let member_change = testing::change(member.change_id, v3, vec![member]);
     let v4 = writer.commit(&member_change).expect("commit member");
 
-    let written = writer.load().unwrap().expect("written state");
-    println!(
-        "wrote dataset {}",
-        written.manifest.as_ref().unwrap().dataset_id
-    );
-    println!("version {v4}, events {}", written.state["events"]);
     let expected_events = create_trip.events.len()
         + expense_change.events.len()
         + create_flat.events.len()
         + member_change.events.len();
-    assert_eq!(written.state["events"], expected_events as u64);
+    // Load runs the app reducer over the whole candidate: this is the load
+    // path a device takes after syncing this dataset from a remote.
+    let written = writer
+        .load()
+        .expect("load with the app reducer")
+        .expect("written state");
+    println!(
+        "wrote dataset {}",
+        written.manifest.as_ref().unwrap().dataset_id
+    );
+    println!("version {v4}, events {expected_events}");
+    assert_eq!(
+        writer.read_history(HistoryScope::All).unwrap().len(),
+        expected_events
+    );
     let written_bytes = canonical_set(&writer);
     drop(writer);
 
     // ---- Independent reread 1: a fresh adapter over the same repository ----
     let reader = open_writer(&repo_dir);
-    let reread = reader.load().unwrap().expect("reread state");
+    let reread = reader
+        .load()
+        .expect("reread loads through the app reducer")
+        .expect("reread state");
     assert_eq!(
         reread.manifest, written.manifest,
         "manifest identity stable"
     );
-    assert_eq!(reread.state["events"], expected_events as u64);
+    assert_eq!(
+        reader.read_history(HistoryScope::All).unwrap().len(),
+        expected_events
+    );
     assert_eq!(
         reader
             .read_history(HistoryScope::Group(group_trip))
@@ -155,7 +207,7 @@ fn open_writer(repo_dir: &Path) -> GitStorage {
             credentials: Default::default(),
             home_dir: None,
         },
-        testing::dummy_reducer(),
+        app_reducer(),
     )
     .expect("open writer")
 }

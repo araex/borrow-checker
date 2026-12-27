@@ -14,4 +14,7 @@ uuid.workspace = true
 puregit = { version = "0.0.2", features = ["server", "ssh", "http"] }
 
 [dev-dependencies]
+borrowchecker-core = { path = "../core" }
 borrowchecker-storage = { path = "../storage", features = ["testkit"] }
+bigdecimal.workspace = true
+chrono.workspace = true

@@ -647,7 +647,10 @@ dependencies = [
 name = "borrowchecker-storage-git"
 version = "0.1.0"
 dependencies = [
+ "bigdecimal",
+ "borrowchecker-core",
  "borrowchecker-storage",
+ "chrono",
  "puregit",
  "serde",
  "serde_json",

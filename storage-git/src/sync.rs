@@ -104,14 +104,48 @@ fn classify_advertisement(advert: &RefAdvertisement) -> Observation {
 /// Observes the remote's branches under the connection rules. Discovery
 /// failures are classified by [`transport::map_discovery`]: ambiguous
 /// discovery is `InvalidData`, never proof of absence.
+///
+/// Discovery is read-only, so ambiguous-discovery and network failures are
+/// retried a bounded number of times with a short backoff: servers
+/// intermittently reject the smart-HTTP advertisement probe (e.g. a transient
+/// HTTP 401 that a plain retry answers with 200), and a single failed probe
+/// must not condemn an otherwise healthy remote. Deterministic failures
+/// (auth, host key, unsupported remote, configuration) are returned at once.
 pub fn observe(ctx: &SyncCtx) -> Result<Observation, StorageError> {
     let remote = ctx.remote.ok_or_else(|| invalid("no remote is bound"))?;
     let algo = ctx.repo.algo();
     transport::with_transport(remote, ctx.creds, ctx.home, algo, |t| {
-        let advert = t
-            .discover(Service::UploadPack)
-            .map_err(transport::map_discovery)?;
-        Ok(classify_advertisement(&advert))
+        // Retry the advertisement probe on the SAME connection: some servers
+        // (observed: GitHub) answer the first smart-HTTP request on a fresh
+        // connection with a transient HTTP 401 and the immediate retry with
+        // 200, while a new connection is challenged again. Discovery is
+        // read-only, so retrying is always safe; deterministic classifications
+        // (auth, host key, unsupported) are returned at once.
+        const ATTEMPTS: usize = 5;
+        let mut last: Option<StorageError> = None;
+        for attempt in 0..ATTEMPTS {
+            match t.discover(Service::UploadPack) {
+                Ok(advert) => return Ok(classify_advertisement(&advert)),
+                Err(e) => {
+                    let mapped = transport::map_discovery(e);
+                    let retryable = match &mapped {
+                        StorageError::Network(_) => true,
+                        StorageError::InvalidData(msg) => {
+                            msg.starts_with("ambiguous remote discovery")
+                        }
+                        _ => false,
+                    };
+                    if !retryable || attempt + 1 == ATTEMPTS {
+                        return Err(mapped);
+                    }
+                    last = Some(mapped);
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        100 * (attempt as u64 + 1),
+                    ));
+                }
+            }
+        }
+        Err(last.expect("at least one attempt ran"))
     })
 }
 
