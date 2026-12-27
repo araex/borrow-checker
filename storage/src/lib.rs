@@ -1,39 +1,65 @@
 //! Storage API for BorrowChecker.
 //!
-//! One trait, [`Storage`], covers the full backend contract from
-//! `docs/architecture.md`: load, commit (with expected-version checks and
-//! idempotent change IDs), history reads, pull/push and export/import.
+//! One object-safe trait, [`Storage`], covers the full backend contract:
+//! load, commit (with expected-version checks and idempotent change IDs),
+//! history reads, sync, explicit group/dataset transfer, and clear.
 //!
-//! **Uniform event-sourced paradigm** (see
-//! `docs/spec/working/git-storage-adapter-design.md`): every backend stores an
-//! append-only event log plus committed change IDs. [`Document`] and [`Change`]
+//! **Uniform event-sourced paradigm**: every backend stores an append-only
+//! event log plus committed change receipts. [`Document`] and [`Change`]
 //! carry no state snapshot; `load()` always returns a materialized
 //! [`VersionedState::state`], derived by folding the history through the
-//! [`Reducer`] the adapter was constructed with. That keeps very different
-//! backends (single JSON file, distributed git repo, …) interchangeable behind
-//! one contract: the core and shell never see backend-specific shapes.
+//! [`Reducer`] the adapter was constructed with.
+//!
+//! **Multi-group dataset**: every event envelope carries an explicit
+//! `group_id`, `change_id`, `basis`, and `by` actor. Groups coexist in one
+//! dataset; each Group has exactly one distinct `group.created` event.
+//! Dataset-wide unique UUIDs identify events and changes.
+//!
+//! **Canonical wire format**: event envelopes serialize to a restricted
+//! canonical JSON (objects, arrays, strings, booleans only — no numbers or
+//! null) via [`canonical`] and [`envelope`]. Identity is SHA-256 over the
+//! exact canonical bytes, never `DefaultHasher`.
 //!
 //! Adapters ship in peer crates: `borrowchecker-storage-json` (single JSON
 //! file) and `borrowchecker-storage-git` (bare git repo of per-change files).
-//! This crate provides the API, the shared [`adapter_ops`], and [`Memory`], the
-//! dep-free in-memory test adapter. The shared contract suite lives in
-//! [`testing`] behind the `testkit` feature so every adapter crate can run it.
+//! This crate provides the API, the shared [`adapter_ops`], structural
+//! [`validate`] helpers, [`transfer`] codecs, and [`Memory`], the dep-free
+//! in-memory test adapter. The shared contract suite lives in [`testing`]
+//! behind the `testkit` feature so every adapter crate can run it.
 
+pub mod canonical;
+pub mod envelope;
 mod memory;
+pub mod timestamp;
+pub mod transfer;
+pub mod validate;
 
 pub mod adapter_ops;
 #[cfg(feature = "testkit")]
 pub mod testing;
 
+pub use envelope::Envelope;
 pub use memory::Memory;
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub const STORAGE_FORMAT_VERSION: u32 = 2;
+pub const STORAGE_FORMAT_VERSION: u32 = 4;
+
+/// Wire format identifier for the root dataset manifest.
+pub const DATASET_FORMAT: &str = "borrowchecker.dataset";
+/// Wire version string for the root dataset manifest.
+pub const DATASET_VERSION: &str = "1";
+/// Wire format identifier for a single-Group export wrapper.
+pub const GROUP_EXPORT_FORMAT: &str = "borrowchecker.group-export";
+/// Wire format identifier for a whole-dataset backup wrapper.
+pub const DATASET_BACKUP_FORMAT: &str = "borrowchecker.dataset-backup";
+/// Wire version string for transfer wrappers.
+pub const TRANSFER_VERSION: &str = "1";
 
 fn default_format_version() -> u32 {
     STORAGE_FORMAT_VERSION
@@ -41,23 +67,76 @@ fn default_format_version() -> u32 {
 
 /// Folds persisted history into a materialized state value. Implemented by the
 /// host (e.g. via the core's event replay); the storage crate itself stays
-/// domain-agnostic and treats state as an opaque JSON value.
-pub type Reducer = Arc<dyn Fn(serde_json::Value, &[HistoryEntry]) -> Result<serde_json::Value, String> + Send + Sync>;
+/// domain-agnostic and treats state as an opaque JSON value. Events arrive as
+/// validated [`Envelope`]s: read the typed fields through [`Envelope::header`]
+/// and the payload through [`Envelope::payload`].
+pub type Reducer =
+    Arc<dyn Fn(serde_json::Value, &[Envelope]) -> Result<serde_json::Value, String> + Send + Sync>;
 
-/// The whole persisted document: an append-only event log with its version and
-/// the committed change IDs (for idempotent retries). No state snapshot — state
-/// is derived through the [`Reducer`] on every load. `session` is device-local
-/// UI state (selected identity, current ledger, screen): stored by local
-/// backends, kept out of any synced/exported form.
+/// The dataset identity manifest. Persisted at the root of every backend;
+/// immutable once initialized. A manifest-only dataset (no events yet) is
+/// valid; an uninitialized local cache has no manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DatasetManifest {
+    pub dataset_id: Uuid,
+    pub format: String,
+    pub version: String,
+}
+
+impl DatasetManifest {
+    /// Creates a fresh manifest with a new random dataset UUID.
+    pub fn new() -> Self {
+        DatasetManifest {
+            dataset_id: Uuid::new_v4(),
+            format: DATASET_FORMAT.to_string(),
+            version: DATASET_VERSION.to_string(),
+        }
+    }
+
+    /// Validates the manifest's format and version strings.
+    pub fn validate(&self) -> Result<(), StorageError> {
+        if self.format != DATASET_FORMAT {
+            return Err(StorageError::InvalidData(format!(
+                "manifest format must be {DATASET_FORMAT:?}, found {:?}",
+                self.format
+            )));
+        }
+        if self.version != DATASET_VERSION {
+            return Err(StorageError::InvalidData(format!(
+                "manifest version must be {DATASET_VERSION:?}, found {:?}",
+                self.version
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl Default for DatasetManifest {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The whole persisted document: an append-only event log with its version,
+/// the committed change receipts (for idempotent retries), the dataset
+/// manifest, and device-local session state. No state snapshot — state is
+/// derived through the [`Reducer`] on every load. `session` is device-local
+/// UI state: stored by local backends, kept out of any synced/exported form.
+///
+/// `history` holds validated [`Envelope`]s — the sole persisted event type.
+/// Local JSON persistence writes each envelope as one JSON string containing
+/// its exact canonical bytes (see [`adapter_ops::encode_local_document`]).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Document {
     #[serde(default = "default_format_version")]
     pub format_version: u32,
     pub version: u64,
     pub changes: Vec<CommittedChange>,
-    pub history: Vec<HistoryEntry>,
+    pub history: Vec<Envelope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest: Option<DatasetManifest>,
 }
 
 impl Document {
@@ -68,16 +147,27 @@ impl Document {
             changes: Vec::new(),
             history: Vec::new(),
             session: None,
+            manifest: None,
         }
+    }
+
+    /// Whether this document is pristine: no events, no receipts, no manifest.
+    pub fn is_pristine(&self) -> bool {
+        self.version == 0
+            && self.changes.is_empty()
+            && self.history.is_empty()
+            && self.manifest.is_none()
     }
 }
 
-/// A change ID that was already committed, with a hash of its content so a
-/// retry with *changed* content under the same ID can be rejected.
+/// A durable receipt for a committed change. `content_hash` is the SHA-256
+/// hex digest of the exact frozen operation identity: the change ID, the
+/// complete unordered set of canonical event bytes, and the device-local
+/// session. A retry matches only when the entire frozen identity matches.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommittedChange {
     pub change_id: Uuid,
-    pub content_hash: u64,
+    pub content_hash: String,
 }
 
 /// The result of looking up a committed change and comparing its content with
@@ -101,50 +191,72 @@ pub struct Change {
     pub session: Option<serde_json::Value>,
 }
 
-/// The loaded state together with its version and the change IDs that are
-/// committed locally but not yet synced (empty for local-only backends).
+/// The loaded state together with its version, the dataset manifest, and the
+/// event IDs that are committed locally but not yet synced (empty for
+/// local-only backends).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VersionedState {
     pub version: u64,
     pub state: serde_json::Value,
     pub pending: Vec<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest: Option<DatasetManifest>,
 }
 
-/// One persisted history entry (the storage-level view of a domain event
-/// envelope): identity, type, time, actor, predecessor links and payload.
-/// `change_id` groups entries into the change (commit) that produced them, so
-/// per-change backends (git) can split the log back into change files on
-/// import.
+/// New-command input for a single event (the storage-level view of a domain
+/// event envelope): identity, change and group scope, type, time, actor,
+/// predecessor links, causal basis, correction target, and payload.
+///
+/// `HistoryEntry` is only the input side of [`Change::events`]: commit
+/// validates and encodes each entry into an [`Envelope`], the sole persisted
+/// event type; there is deliberately no conversion back from a persisted
+/// envelope to a `HistoryEntry`. `event_type` maps to the wire key `"type"`.
+/// Unknown envelope fields are retained in `unknown` and round-trip through
+/// canonical encoding.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HistoryEntry {
     pub id: Uuid,
-    pub event_type: String,
-    pub at: String,
-    pub by: Uuid,
-    pub previous: Vec<Uuid>,
-    pub payload: serde_json::Value,
-    #[serde(default = "uuid::Uuid::nil")]
     pub change_id: Uuid,
+    pub group_id: Uuid,
+    #[serde(rename = "type")]
+    pub event_type: String,
+    pub payload: serde_json::Value,
+    pub at: String,
+    /// UUID string, or the literal `"unknown"` for imported history.
+    pub by: String,
+    /// Same-record predecessor event IDs.
+    pub previous: Vec<Uuid>,
+    /// Sorted distinct same-Group change UUIDs: the maximal causal heads of
+    /// the validated Group snapshot against which the command was prepared.
+    pub basis: Vec<Uuid>,
+    /// The corrected change UUID; omitted when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corrects: Option<Uuid>,
+    /// Unknown envelope fields, preserved across serialization and transfers.
+    #[serde(flatten)]
+    pub unknown: BTreeMap<String, serde_json::Value>,
 }
 
-/// Scope for [`Storage::read_history`].
+/// Scope for [`Storage::read_history`]. Record scope matches events in the
+/// given Group whose payload directly names the record ID at the top level;
+/// no recursive payload UUID matching is performed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HistoryScope {
     All,
-    Ledger(Uuid),
-    Record(Uuid),
+    Group(Uuid),
+    Record { group_id: Uuid, record_id: Uuid },
 }
 
-/// Result of a pull: whether the remote changed anything.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PullResult {
-    pub remote_changed: bool,
-}
-
-/// Result of a push: whether local changes were pushed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PushResult {
+/// Result of a [`Storage::sync`] call. Partial integration is retained and
+/// reportable: `integrated` counts events actually added locally, `pending`
+/// lists event IDs still awaiting push, and `failure` carries the error that
+/// stopped the sync after any partial progress.
+#[derive(Debug)]
+pub struct SyncReport {
+    pub integrated: usize,
     pub pushed: bool,
+    pub pending: Vec<Uuid>,
+    pub failure: Option<StorageError>,
 }
 
 /// Errors a storage adapter can return.
@@ -155,19 +267,45 @@ pub enum StorageError {
     UnsupportedFormatVersion {
         found: u32,
     },
+    /// The change was based on a stale expected_version.
     VersionMismatch {
         expected: u64,
         actual: u64,
     },
+    /// Retained for shell compatibility with older storage builds. Storage
+    /// itself now returns [`StorageError::IdConflict`] for a `change_id`
+    /// committed with different content (protocol cases 3/19); the shell maps
+    /// that commit-path conflict to its integrity-error recovery.
     DuplicateChange {
         change_id: Uuid,
         differing_content: bool,
     },
-    /// Push was rejected because the remote moved (non-fast-forward); pull first.
-    PushRejected,
+    /// Canonical wire data is malformed, noncanonical, or structurally invalid.
+    InvalidData(String),
+    /// Two distinct events or changes claim the same UUID with different content.
+    IdConflict(String),
+    /// The remote dataset identity differs from the local manifest.
+    DatasetMismatch,
+    /// The bound remote is uninitialized (no manifest) and ordinary sync
+    /// refuses to publish to it: protocol section 7 — ordinary sync never
+    /// initializes a repository. The explicit `initialize_dataset` flow is
+    /// required before any publication.
+    RemoteUninitialized,
+    /// The remote history was rewritten; accepted ancestry no longer matches.
+    RemoteRewritten,
+    /// The remote moved during repeated sync attempts.
+    RemoteBusy,
+    /// The remote or core rejected the operation.
+    Rejected(String),
+    /// The outcome of a remote operation is unknown (e.g. lost reply).
+    Uncertain,
+    /// The remote host key changed.
+    HostKeyChanged,
+    /// The operation or format is not supported by this adapter.
+    Unsupported(String),
     /// Authentication failed (bad key / token / credentials).
     Auth,
-    /// Network or transport failure.
+    /// Network or transport failure; the message preserves the cause.
     Network(String),
     /// Clone/init of a remote repository failed.
     Clone(String),
@@ -198,9 +336,19 @@ impl fmt::Display for StorageError {
                     write!(f, "change {change_id} already committed")
                 }
             }
-            StorageError::PushRejected => {
-                write!(f, "push rejected: the remote has newer changes, pull first")
-            }
+            StorageError::InvalidData(msg) => write!(f, "invalid data: {msg}"),
+            StorageError::IdConflict(msg) => write!(f, "identity conflict: {msg}"),
+            StorageError::DatasetMismatch => write!(f, "dataset identity mismatch"),
+            StorageError::RemoteUninitialized => write!(
+                f,
+                "remote is uninitialized; explicit dataset initialization is required before sync can publish"
+            ),
+            StorageError::RemoteRewritten => write!(f, "remote history was rewritten"),
+            StorageError::RemoteBusy => write!(f, "remote busy: moved during sync retries"),
+            StorageError::Rejected(msg) => write!(f, "rejected: {msg}"),
+            StorageError::Uncertain => write!(f, "operation outcome uncertain"),
+            StorageError::HostKeyChanged => write!(f, "remote host key changed"),
+            StorageError::Unsupported(msg) => write!(f, "unsupported: {msg}"),
             StorageError::Auth => write!(f, "authentication failed"),
             StorageError::Network(msg) => write!(f, "network error: {msg}"),
             StorageError::Clone(msg) => write!(f, "clone/init failed: {msg}"),
@@ -216,21 +364,25 @@ impl From<std::io::Error> for StorageError {
     }
 }
 
-/// The full backend contract. Implementations must keep the event log and the
-/// committed change IDs together in one atomic commit.
+/// The full backend contract. Implementations must keep the event log, the
+/// committed change receipts, and the dataset manifest together in one atomic
+/// commit. All methods are object-safe.
 pub trait Storage {
     /// Load the persisted state, if any. `state` is always materialized through
-    /// the adapter's [`Reducer`]; `pending` lists change IDs committed locally
+    /// the adapter's [`Reducer`]; `pending` lists event IDs committed locally
     /// but not yet pushed (empty for local-only backends).
     fn load(&self) -> Result<Option<VersionedState>, StorageError>;
 
     /// Commit a change atomically. Returns the new version.
     ///
-    /// Retrying a `change_id` with identical content is a safe no-op;
-    /// retrying with different content is rejected.
+    /// Retrying a `change_id` with identical frozen content (events and
+    /// session) is a safe no-op; retrying with different content is rejected.
+    /// Append enforces structural and identity rules but does not re-run the
+    /// [`Reducer`] as command validation — the command was already validated
+    /// by the core before reaching storage.
     fn commit(&self, change: &Change) -> Result<u64, StorageError>;
 
-    /// Look up a durable change ID and verify it against the exact frozen
+    /// Look up a durable change receipt and verify it against the exact frozen
     /// content. Session-only changes (empty event lists) are included.
     ///
     /// The original change is required because a bare ID cannot distinguish an
@@ -242,20 +394,34 @@ pub trait Storage {
         Ok(self.load()?.map_or(0, |loaded| loaded.version))
     }
 
-    /// Read history entries, optionally scoped to a ledger or record.
-    fn read_history(&self, scope: HistoryScope) -> Result<Vec<HistoryEntry>, StorageError>;
+    /// Read history envelopes, optionally scoped to a Group or record.
+    fn read_history(&self, scope: HistoryScope) -> Result<Vec<Envelope>, StorageError>;
 
-    /// Pull remote changes. The local-only adapters have no remote.
-    fn pull(&self) -> Result<PullResult, StorageError>;
+    /// Synchronize with the remote, if any. Invokes the [`Reducer`] on the
+    /// complete candidate union BEFORE any ref mutation. Local-only adapters
+    /// have no remote and report no progress.
+    ///
+    /// There is deliberately no public ungated push/integrate API.
+    fn sync(&self) -> Result<SyncReport, StorageError>;
 
-    /// Push queued local changes. The local-only adapters have no remote.
-    fn push(&self) -> Result<PushResult, StorageError>;
+    /// Export one complete Group as canonical bytes. The wrapper carries no
+    /// dataset ID. Rejects uninitialized storage and Groups with no events.
+    fn export_group(&self, group_id: Uuid) -> Result<Vec<u8>, StorageError>;
 
-    /// Export the whole document (for migrating to another backend).
-    fn export(&self) -> Result<serde_json::Value, StorageError>;
+    /// Import a Group export, validating the complete candidate union through
+    /// the [`Reducer`] before mutation. Preserves the target manifest, retains
+    /// exact bytes and IDs, and does not sync. Returns the new version.
+    fn import_group(&self, bytes: &[u8], expected_version: u64) -> Result<u64, StorageError>;
 
-    /// Import a previously exported document, replacing local data.
-    fn import(&self, data: serde_json::Value) -> Result<(), StorageError>;
+    /// Back up the whole dataset (manifest and all Groups) as canonical bytes.
+    /// Excludes session, credentials, and journals. Rejects uninitialized
+    /// storage and datasets with no events (a manifest-only dataset loads
+    /// fine but its backup is `InvalidData`, protocol case 149).
+    fn backup_dataset(&self) -> Result<Vec<u8>, StorageError>;
+
+    /// Restore a dataset backup onto a pristine unbound target, preserving
+    /// manifest identity. Returns the new version.
+    fn restore_dataset(&self, bytes: &[u8], expected_version: u64) -> Result<u64, StorageError>;
 
     /// Delete all local data (fresh start).
     fn clear(&self) -> Result<(), StorageError>;
@@ -272,20 +438,23 @@ impl<T: Storage + ?Sized> Storage for Arc<T> {
     fn lookup_change(&self, change: &Change) -> Result<Option<LookupOutcome>, StorageError> {
         (**self).lookup_change(change)
     }
-    fn read_history(&self, scope: HistoryScope) -> Result<Vec<HistoryEntry>, StorageError> {
+    fn read_history(&self, scope: HistoryScope) -> Result<Vec<Envelope>, StorageError> {
         (**self).read_history(scope)
     }
-    fn pull(&self) -> Result<PullResult, StorageError> {
-        (**self).pull()
+    fn sync(&self) -> Result<SyncReport, StorageError> {
+        (**self).sync()
     }
-    fn push(&self) -> Result<PushResult, StorageError> {
-        (**self).push()
+    fn export_group(&self, group_id: Uuid) -> Result<Vec<u8>, StorageError> {
+        (**self).export_group(group_id)
     }
-    fn export(&self) -> Result<serde_json::Value, StorageError> {
-        (**self).export()
+    fn import_group(&self, bytes: &[u8], expected_version: u64) -> Result<u64, StorageError> {
+        (**self).import_group(bytes, expected_version)
     }
-    fn import(&self, data: serde_json::Value) -> Result<(), StorageError> {
-        (**self).import(data)
+    fn backup_dataset(&self) -> Result<Vec<u8>, StorageError> {
+        (**self).backup_dataset()
+    }
+    fn restore_dataset(&self, bytes: &[u8], expected_version: u64) -> Result<u64, StorageError> {
+        (**self).restore_dataset(bytes, expected_version)
     }
     fn clear(&self) -> Result<(), StorageError> {
         (**self).clear()
@@ -303,20 +472,23 @@ impl<T: Storage + ?Sized> Storage for &T {
     fn lookup_change(&self, change: &Change) -> Result<Option<LookupOutcome>, StorageError> {
         (**self).lookup_change(change)
     }
-    fn read_history(&self, scope: HistoryScope) -> Result<Vec<HistoryEntry>, StorageError> {
+    fn read_history(&self, scope: HistoryScope) -> Result<Vec<Envelope>, StorageError> {
         (**self).read_history(scope)
     }
-    fn pull(&self) -> Result<PullResult, StorageError> {
-        (**self).pull()
+    fn sync(&self) -> Result<SyncReport, StorageError> {
+        (**self).sync()
     }
-    fn push(&self) -> Result<PushResult, StorageError> {
-        (**self).push()
+    fn export_group(&self, group_id: Uuid) -> Result<Vec<u8>, StorageError> {
+        (**self).export_group(group_id)
     }
-    fn export(&self) -> Result<serde_json::Value, StorageError> {
-        (**self).export()
+    fn import_group(&self, bytes: &[u8], expected_version: u64) -> Result<u64, StorageError> {
+        (**self).import_group(bytes, expected_version)
     }
-    fn import(&self, data: serde_json::Value) -> Result<(), StorageError> {
-        (**self).import(data)
+    fn backup_dataset(&self) -> Result<Vec<u8>, StorageError> {
+        (**self).backup_dataset()
+    }
+    fn restore_dataset(&self, bytes: &[u8], expected_version: u64) -> Result<u64, StorageError> {
+        (**self).restore_dataset(bytes, expected_version)
     }
     fn clear(&self) -> Result<(), StorageError> {
         (**self).clear()

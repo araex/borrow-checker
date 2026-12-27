@@ -6,14 +6,13 @@ use crux_core::Core;
 use uuid::Uuid;
 
 use crate::domain::{
-    Dispute, DomainEvent, EventEnvelope, Expense, Ledger, NavTab, Ratio, Settlement, Split,
-    SplitKind, SplitMode, StagedPerson,
+    Dispute, DomainEvent, EventEnvelope, Expense, Group, Member, NavTab, Ratio, Settlement, Split,
+    SplitKind, SplitMode,
 };
 use crate::{
-    BorrowChecker, DeferredNavigation, DraftImpactField, Effect, Entity, Event, LedgerData,
+    BorrowChecker, DeferredNavigation, DraftImpactField, Effect, Event, GroupData,
     ManagementOperationKind, Model, PersistOperation, RemoveBlockReason, SaveFailure, SaveOutcome,
-    SaveStaging, SaveState, Screen, ViewModel, avatar_color_index, remove_block_reason,
-    remove_block_reason_copy,
+    SaveStaging, SaveState, Screen, ViewModel, remove_block_reason, remove_block_reason_copy,
 };
 
 struct Harness(Core<BorrowChecker>);
@@ -21,10 +20,6 @@ struct Harness(Core<BorrowChecker>);
 impl Harness {
     fn new() -> Self {
         Self(Core::new())
-    }
-
-    fn with_model(model: Model) -> Self {
-        Self(Core::new_with(BorrowChecker, model))
     }
 
     fn view(&self) -> ViewModel {
@@ -123,27 +118,40 @@ fn notice_messages(effects: Vec<Effect>) -> Vec<String> {
 }
 
 fn entity_id(vm: &ViewModel, name: &str) -> Uuid {
-    vm.entities
+    vm.members
         .iter()
-        .find(|entity| entity.display_name == name)
-        .unwrap_or_else(|| panic!("missing entity {name}"))
+        .find(|member| member.display_name == name)
+        .unwrap_or_else(|| panic!("missing member {name}"))
         .id
 }
 
+/// Select the local identity in the current group (test plumbing).
+fn select(harness: &Harness, member_id: Uuid) -> Event {
+    let vm = harness.view();
+    let group_id = vm
+        .groups
+        .iter()
+        .find(|group| group.is_current)
+        .or_else(|| vm.groups.first())
+        .expect("a group exists")
+        .id;
+    Event::SelectIdentity {
+        group_id,
+        member_id,
+    }
+}
+
+/// Create the "Lisbon" group with the first name as creator and the rest as
+/// staged members.
 fn setup_group(names: &[&str]) -> Harness {
     let harness = Harness::new();
-    for name in names {
-        harness.ok(Event::AddEntity {
-            display_name: (*name).to_string(),
-        });
-    }
-    let ids: Vec<Uuid> = names
-        .iter()
-        .map(|name| entity_id(&harness.view(), name))
-        .collect();
+    assert!(!names.is_empty(), "setup_group needs a creator name");
     harness.ok(Event::SetNewGroupName("Lisbon".to_string()));
-    for id in ids {
-        harness.ok(Event::ToggleNewGroupMember { id, checked: true });
+    harness.ok(Event::SetCreatorName(names[0].to_string()));
+    for name in &names[1..] {
+        harness.ok(Event::StageNewPerson {
+            name: (*name).to_string(),
+        });
     }
     harness.ok(Event::CreateGroup);
     harness
@@ -164,11 +172,11 @@ fn assert_same_frozen_change(actual: &PersistOperation, expected: &PersistOperat
     assert_eq!(actual.staging, expected.staging);
 }
 
-fn expense(ledger_id: Uuid, payer: Uuid, split_ids: &[Uuid]) -> Expense {
+fn expense(group_id: Uuid, payer: Uuid, split_ids: &[Uuid]) -> Expense {
     let ratio = Ratio::equal_share(split_ids.len().max(1)).unwrap();
     Expense {
         id: Uuid::new_v4(),
-        ledger_id,
+        group_id,
         description: "reference".to_string(),
         paid_by: payer,
         amount: BigDecimal::from(0),
@@ -177,7 +185,7 @@ fn expense(ledger_id: Uuid, payer: Uuid, split_ids: &[Uuid]) -> Expense {
         splits: split_ids
             .iter()
             .map(|entity_id| Split {
-                entity_id: *entity_id,
+                member_id: *entity_id,
                 kind: SplitKind::Ratio(ratio.clone()),
             })
             .collect(),
@@ -185,79 +193,70 @@ fn expense(ledger_id: Uuid, payer: Uuid, split_ids: &[Uuid]) -> Expense {
     }
 }
 
-fn settlement(ledger_id: Uuid, from: Uuid, to: Uuid) -> Settlement {
-    Settlement {
-        id: Uuid::new_v4(),
-        ledger_id,
+fn settlement(group_id: Uuid, from: Uuid, to: Uuid) -> Settlement {
+    Settlement::same_currency(
+        Uuid::new_v4(),
+        group_id,
         from,
         to,
-        amount: BigDecimal::from(0),
-        currency: "EUR".to_string(),
-        datetime: Utc::now(),
-    }
+        BigDecimal::from(0),
+        "EUR".to_string(),
+        Utc::now(),
+    )
 }
 
 fn pure_model() -> (Model, Uuid, Uuid, Uuid, Uuid, Uuid) {
     let ana = Uuid::new_v4();
     let bo = Uuid::new_v4();
     let cy = Uuid::new_v4();
-    let ledger_id = Uuid::new_v4();
-    let other_ledger_id = Uuid::new_v4();
+    let group_id = Uuid::new_v4();
+    let other_group_id = Uuid::new_v4();
     let mut model = Model {
-        entities: vec![
-            Entity {
-                id: ana,
-                display_name: "Ana".to_string(),
-                removed: false,
-            },
-            Entity {
-                id: bo,
-                display_name: "Bo".to_string(),
-                removed: false,
-            },
-            Entity {
-                id: cy,
-                display_name: "Cy".to_string(),
-                removed: false,
-            },
-        ],
-        ledgers: vec![
-            Ledger {
-                id: ledger_id,
+        groups: vec![
+            Group {
+                id: group_id,
                 display_name: "Lisbon".to_string(),
-                participants: vec![ana, bo],
+                members: vec![
+                    Member {
+                        id: ana,
+                        display_name: "Ana".to_string(),
+                        removed: false,
+                    },
+                    Member {
+                        id: bo,
+                        display_name: "Bo".to_string(),
+                        removed: false,
+                    },
+                ],
             },
-            Ledger {
-                id: other_ledger_id,
+            Group {
+                id: other_group_id,
                 display_name: "Other".to_string(),
-                participants: vec![bo],
+                members: vec![Member {
+                    id: cy,
+                    display_name: "Cy".to_string(),
+                    removed: false,
+                }],
             },
         ],
         ..Model::default()
     };
-    model.session.selected_entity = Some(ana);
-    model.session.current_ledger = Some(ledger_id);
-    model.session.records_loaded_for = Some(ledger_id);
-    (model, ana, bo, cy, ledger_id, other_ledger_id)
+    model.session.identities.insert(group_id, ana);
+    model.session.current_group = Some(group_id);
+    model.session.records_loaded_for = Some(group_id);
+    (model, ana, bo, cy, group_id, other_group_id)
 }
 
 #[test]
 fn group_management_screens_stay_in_groups_nav() {
     let harness = setup_group(&["Ana"]);
-    let ana = entity_id(&harness.view(), "Ana");
     harness.ok(Event::Navigate(Screen::GroupNew));
     let vm = harness.view();
     assert_eq!(vm.screen, Screen::GroupNew);
     assert_eq!(vm.nav, Some(NavTab::Groups));
-    let self_option = vm
-        .group_new
-        .participants
-        .iter()
-        .find(|participant| participant.id == ana)
-        .unwrap();
-    assert!(self_option.checked && self_option.locked && self_option.is_self);
-    assert_eq!(self_option.label, "Ana (you)");
-    assert_eq!(self_option.color_index, avatar_color_index("Ana"));
+    // A fresh draft has no creator yet, so creation is gated.
+    assert_eq!(vm.group_new.creator_name, "");
+    assert!(!vm.group_new.can_create);
 
     harness.ok(Event::Navigate(Screen::GroupSettings));
     let vm = harness.view();
@@ -266,11 +265,11 @@ fn group_management_screens_stay_in_groups_nav() {
 }
 
 #[test]
-fn new_group_draft_is_transient_self_locked_editable_and_resumable() {
+fn new_group_draft_is_transient_editable_and_resumable() {
     let harness = setup_group(&["Ana", "Bo"]);
-    let ana = entity_id(&harness.view(), "Ana");
     harness.ok(Event::Navigate(Screen::GroupNew));
     harness.ok(Event::SetNewGroupName("  Weekend  ".to_string()));
+    harness.ok(Event::SetCreatorName(" Ana ".to_string()));
     harness.ok(Event::StageNewPerson {
         name: " Cy ".to_string(),
     });
@@ -288,19 +287,14 @@ fn new_group_draft_is_transient_self_locked_editable_and_resumable() {
         temp_id: dee,
         name: "  Dee Edited  ".to_string(),
     });
-    harness.ok(Event::ToggleNewGroupMember {
-        id: ana,
-        checked: false,
-    });
 
     let vm = harness.view();
     assert_eq!(vm.group_new.name, "  Weekend  ");
+    assert_eq!(vm.group_new.creator_name, " Ana ");
     assert!(!vm.group_new.staged_people[0].checked);
     assert!(vm.group_new.staged_people[1].checked);
     assert_eq!(vm.group_new.staged_people[1].temp_id, dee);
     assert_eq!(vm.group_new.staged_people[1].display_name, "Dee Edited");
-    assert!(vm.group_new.participants[0].checked);
-    assert!(vm.group_new.participants[0].locked);
     assert!(vm.group_new.has_meaningful_draft);
     assert_eq!(vm.group_new.action_label, "Resume new group");
     assert_eq!(
@@ -309,16 +303,17 @@ fn new_group_draft_is_transient_self_locked_editable_and_resumable() {
     );
 
     // An unrelated session save contains neither the draft nor its temp IDs.
-    let unrelated = harness.operation(Event::SelectEntity(ana));
+    let ana = entity_id(&harness.view(), "Ana");
+    let unrelated = harness.operation(select(&harness, ana));
     let json = serde_json::to_string(&unrelated.model).unwrap();
-    assert!(!json.contains("\"new_ledger\""));
+    assert!(!json.contains("\"new_group\""));
     assert!(!json.contains("Weekend"));
     assert!(!json.contains("Dee Edited"));
     assert!(!json.contains(&cy.to_string()));
     assert!(!json.contains(&dee.to_string()));
     let restored: Model = serde_json::from_str(&json).unwrap();
-    assert!(restored.session.new_ledger.staged_people.is_empty());
-    assert!(restored.session.new_ledger.participants.is_empty());
+    assert!(restored.session.new_group.staged_people.is_empty());
+    assert!(restored.session.new_group.creator_name.is_empty());
     harness.ack(&unrelated);
 
     harness.ok(Event::Navigate(Screen::GroupDetail));
@@ -332,6 +327,7 @@ fn new_group_draft_is_transient_self_locked_editable_and_resumable() {
     harness.ok(Event::DiscardGroupDraft);
     let vm = harness.view();
     assert!(vm.group_new.name.is_empty());
+    assert!(vm.group_new.creator_name.is_empty());
     assert!(vm.group_new.staged_people.is_empty());
     assert!(!vm.group_new.has_meaningful_draft);
     assert_eq!(vm.group_new.action_label, "New group");
@@ -341,14 +337,9 @@ fn new_group_draft_is_transient_self_locked_editable_and_resumable() {
 fn creation_builds_one_ordered_batch_and_publishes_only_on_matching_ack() {
     let harness = setup_group(&["Ana", "Bo"]);
     add_expense(&harness, "Old group expense", "12");
-    let ana = entity_id(&harness.view(), "Ana");
-    let bo = entity_id(&harness.view(), "Bo");
     harness.ok(Event::Navigate(Screen::GroupNew));
     harness.ok(Event::SetNewGroupName("New group".to_string()));
-    harness.ok(Event::ToggleNewGroupMember {
-        id: bo,
-        checked: true,
-    });
+    harness.ok(Event::SetCreatorName("Ana".to_string()));
     harness.ok(Event::StageNewPerson {
         name: "Cy".to_string(),
     });
@@ -366,56 +357,84 @@ fn creation_builds_one_ordered_batch_and_publishes_only_on_matching_ack() {
     let operation = harness.operation(Event::CreateGroup);
     let vm = harness.view();
     assert_eq!(vm.screen, Screen::GroupNew);
-    assert_eq!(vm.ledgers.len(), 1);
-    assert_eq!(vm.entities.len(), 2);
+    assert_eq!(vm.groups.len(), 1);
+    assert_eq!(vm.members.len(), 2);
     assert_eq!(vm.group_new.staged_people.len(), 2);
     assert_eq!(operation.staging, SaveStaging::Staged);
-    assert_eq!(operation.events.len(), 3);
-    assert_eq!(operation.events[0].event_type, "entity.added");
-    assert_eq!(operation.events[1].event_type, "entity.added");
-    assert_eq!(operation.events[2].event_type, "ledger.created");
+    // One atomic change: group.created + creator member.added + staged members.
+    assert_eq!(operation.events.len(), 4);
+    assert_eq!(operation.events[0].event_type, "group.created");
+    for event in &operation.events[1..] {
+        assert_eq!(event.event_type, "member.added");
+    }
     let envelope_ids: BTreeSet<Uuid> = operation.events.iter().map(|event| event.id).collect();
-    assert_eq!(envelope_ids.len(), 3);
+    assert_eq!(envelope_ids.len(), 4);
     assert!(
         operation
             .events
             .iter()
-            .all(|event| event.previous.is_empty())
+            .all(|event| event.previous.is_empty() && event.basis.is_empty())
+    );
+    // The whole creation change is self-authored by the creator member.
+    let creator_id = match &operation.events[1].payload {
+        crate::domain::DomainEvent::MemberAdded { member_id, .. } => *member_id,
+        other => panic!("unexpected creator event: {other:?}"),
+    };
+    assert!(
+        operation
+            .events
+            .iter()
+            .all(|event| event.by == creator_id.to_string())
+    );
+    assert!(
+        operation
+            .events
+            .iter()
+            .all(|event| event.change_id == operation.change_id)
     );
 
-    let created = match &operation.events[2].payload {
-        crate::domain::DomainEvent::LedgerCreated { ledger } => ledger.clone(),
+    let created_id = match &operation.events[0].payload {
+        crate::domain::DomainEvent::GroupCreated { group_id, .. } => *group_id,
         other => panic!("unexpected final event: {other:?}"),
     };
-    let new_people: Vec<Entity> = operation.events[..2]
+    let new_people: Vec<(Uuid, String)> = operation.events[1..]
         .iter()
         .map(|event| match &event.payload {
-            crate::domain::DomainEvent::EntityAdded { entity } => entity.clone(),
+            crate::domain::DomainEvent::MemberAdded {
+                member_id,
+                display_name,
+            } => (*member_id, display_name.clone()),
             other => panic!("unexpected creation event: {other:?}"),
         })
         .collect();
-    assert_eq!(new_people[0].display_name, "Cy");
-    assert_eq!(new_people[1].display_name, "Dee");
-    assert!(
-        new_people
-            .iter()
-            .all(|entity| !temp_ids.contains(&entity.id))
-    );
-    assert_eq!(created.participants.len(), 4);
-    assert!(created.participants.contains(&ana));
-    assert!(created.participants.contains(&bo));
-    for (index, entity) in new_people.iter().enumerate() {
-        assert!(created.participants.contains(&entity.id));
+    assert_eq!(new_people[0].1, "Ana");
+    assert_eq!(new_people[1].1, "Cy");
+    assert_eq!(new_people[2].1, "Dee");
+    assert!(new_people.iter().all(|(id, _)| !temp_ids.contains(id)));
+    let created = operation
+        .model
+        .groups
+        .iter()
+        .find(|group| group.id == created_id)
+        .expect("candidate model contains the new group")
+        .clone();
+    assert_eq!(created.members.len(), 3);
+    for (index, (member_id, _)) in new_people.iter().enumerate() {
+        assert!(created.members.iter().any(|member| member.id == *member_id));
         assert_eq!(
-            operation.model.last_event.get(&entity.id),
-            Some(&operation.events[index].id)
+            operation.model.record_heads.get(member_id),
+            Some(&BTreeSet::from([operation.events[index + 1].id]))
         );
     }
     assert_eq!(
-        operation.model.last_event.get(&created.id),
-        Some(&operation.events[2].id)
+        operation.model.record_heads.get(&created_id),
+        Some(&BTreeSet::from([operation.events[0].id]))
     );
-    assert_eq!(operation.model.session.current_ledger, Some(created.id));
+    assert_eq!(operation.model.session.current_group, Some(created_id));
+    assert_eq!(
+        operation.model.session.identities.get(&created_id),
+        Some(&creator_id)
+    );
     assert!(operation.model.expenses.is_empty());
     assert!(operation.model.settlements.is_empty());
 
@@ -427,8 +446,8 @@ fn creation_builds_one_ordered_batch_and_publishes_only_on_matching_ack() {
             change_id: operation.change_id,
         }
     );
-    assert_eq!(vm.ledgers.len(), 1);
-    assert_eq!(vm.entities.len(), 2);
+    assert_eq!(vm.groups.len(), 1);
+    assert_eq!(vm.members.len(), 2);
     assert_eq!(vm.group_new.name, "New group");
     assert_eq!(vm.group_new.staged_people.len(), 2);
 
@@ -443,188 +462,163 @@ fn creation_builds_one_ordered_batch_and_publishes_only_on_matching_ack() {
     );
     let vm = harness.view();
     assert_eq!(vm.screen, Screen::GroupDetail);
-    assert_eq!(vm.ledgers.len(), 2);
-    assert_eq!(vm.entities.len(), 4);
+    assert_eq!(vm.groups.len(), 2);
+    assert_eq!(vm.members.len(), 3);
     let group = vm.group.unwrap();
-    assert_eq!(group.id, created.id);
+    assert_eq!(group.id, created_id);
     assert!(group.expenses.is_empty());
     assert!(vm.group_new.staged_people.is_empty());
     assert_eq!(vm.management_operation, None);
 
     let duplicate_effects = harness.ack(&retry);
     assert!(notice_messages(duplicate_effects).is_empty());
-    assert_eq!(harness.view().entities.len(), 4);
-    assert_eq!(harness.view().ledgers.len(), 2);
+    assert_eq!(harness.view().members.len(), 3);
+    assert_eq!(harness.view().groups.len(), 2);
 }
 
 #[test]
-fn one_person_creation_succeeds_and_self_cannot_be_deselected() {
+fn one_person_creation_succeeds_and_creator_is_always_included() {
     let harness = Harness::new();
-    harness.ok(Event::AddEntity {
-        display_name: "Ana".to_string(),
-    });
-    let ana = entity_id(&harness.view(), "Ana");
     harness.ok(Event::Navigate(Screen::GroupNew));
     harness.ok(Event::SetNewGroupName("Solo".to_string()));
-    harness.ok(Event::ToggleNewGroupMember {
-        id: ana,
-        checked: false,
-    });
+    // Without a creator name the creation is gated: the creator is always a
+    // member of the new group, there is no deselect.
+    let effects = harness.raw(Event::CreateGroup);
+    assert!(persist_operations(effects).is_empty());
+    assert!(!harness.view().group_new.can_create);
+
+    harness.ok(Event::SetCreatorName("Ana".to_string()));
     let operation = harness.operation(Event::CreateGroup);
-    assert_eq!(operation.events.len(), 1);
-    assert_eq!(operation.events[0].event_type, "ledger.created");
+    assert_eq!(operation.events.len(), 2);
+    assert_eq!(operation.events[0].event_type, "group.created");
+    assert_eq!(operation.events[1].event_type, "member.added");
     harness.ack(&operation);
     let vm = harness.view();
-    let group = vm.group.unwrap();
-    assert_eq!(group.participants.len(), 1);
-    assert_eq!(group.participants[0].id, ana);
+    assert_eq!(vm.members.len(), 1);
+    assert_eq!(vm.members[0].display_name, "Ana");
+    assert_eq!(vm.selected_member, Some(vm.members[0].id));
 
+    // Duplicate names are allowed: membership is scoped to the group UUID and
+    // identity is the member UUID, not the display name.
     harness.ok(Event::Navigate(Screen::GroupNew));
     harness.ok(Event::SetNewGroupName("Another".to_string()));
+    harness.ok(Event::SetCreatorName("Ana".to_string()));
     harness.ok(Event::StageNewPerson {
         name: "Ana".to_string(),
     });
-    let effects = harness.raw(Event::CreateGroup);
-    assert!(persist_operations(effects).is_empty());
+    let operation = harness.operation(Event::CreateGroup);
+    assert_eq!(operation.events.len(), 3);
+    harness.ack(&operation);
     let vm = harness.view();
-    assert_eq!(vm.ledgers.len(), 1);
-    assert_eq!(
-        vm.group_new.person_error.as_deref(),
-        Some("Ana already exists. Choose them from the list.")
-    );
-    assert!(!vm.group_new.can_create);
+    assert_eq!(vm.groups.len(), 2);
+    assert_eq!(vm.members.len(), 2);
+    let names: Vec<&str> = vm
+        .members
+        .iter()
+        .map(|member| member.display_name.as_str())
+        .collect();
+    assert_eq!(names, vec!["Ana", "Ana"]);
 }
 
 #[test]
-fn staged_names_are_trimmed_exact_unique_and_tombstone_aware() {
-    let (mut model, ana, _bo, _cy, ledger_id, _other) = pure_model();
-    let old = Uuid::new_v4();
-    model.entities.push(Entity {
-        id: old,
-        display_name: "Old".to_string(),
-        removed: true,
-    });
-    let temp_id = Uuid::new_v4();
-    let staged = vec![StagedPerson {
-        temp_id,
-        name: "Staged".to_string(),
-        selected: true,
-    }];
-    use crate::validation::{PersonNameError, validate_staged_person_name};
+fn staged_names_are_trimmed_and_duplicates_are_allowed() {
+    let (model, ana, _bo, _cy, group_id, _other) = pure_model();
+    use crate::validation::validate_person_name;
 
     assert_eq!(
-        validate_staged_person_name(&model, None, &staged, "  ", None),
-        Err(PersonNameError::Empty)
+        validate_person_name("  ").unwrap_err(),
+        "Enter a name.".to_string()
     );
-    assert_eq!(
-        validate_staged_person_name(&model, None, &staged, " Ana ", None)
-            .unwrap_err()
-            .copy(),
-        "Ana already exists. Choose them from the list."
+    assert_eq!(validate_person_name(" Ana ").unwrap(), "Ana");
+    // Duplicate and case-distinct names are allowed: identity is the member
+    // UUID, never the display name.
+    assert_eq!(validate_person_name("Ana").unwrap(), "Ana");
+    assert_eq!(validate_person_name("ana").unwrap(), "ana");
+    assert!(model.groups.iter().any(|group| group.id == group_id));
+    assert!(
+        model.groups[0]
+            .members
+            .iter()
+            .any(|member| member.id == ana)
     );
-    assert_eq!(
-        validate_staged_person_name(&model, Some(ledger_id), &staged, "Ana", None)
-            .unwrap_err()
-            .copy(),
-        "Ana is already in this group."
-    );
-    assert_eq!(
-        validate_staged_person_name(&model, None, &staged, "Old", None)
-            .unwrap_err()
-            .copy(),
-        "Old belonged to a removed person. Choose another name."
-    );
-    assert_eq!(
-        validate_staged_person_name(&model, None, &staged, "Staged", None)
-            .unwrap_err()
-            .copy(),
-        "Staged is already selected."
-    );
-    assert_eq!(
-        validate_staged_person_name(&model, None, &staged, "Staged", Some(temp_id)).unwrap(),
-        "Staged"
-    );
-    assert_eq!(
-        validate_staged_person_name(&model, None, &staged, "ana", None).unwrap(),
-        "ana",
-        "case-distinct names are allowed"
-    );
-    assert!(model.entities.iter().any(|entity| entity.id == ana));
 }
 
 #[test]
-fn onboarding_identity_pick_and_create_wait_for_ack_and_retain_input() {
-    let harness = Harness::new();
-    let created = harness.operation(Event::AddEntity {
-        display_name: "Ana".to_string(),
-    });
-    let vm = harness.view();
-    assert_eq!(vm.screen, Screen::Onboarding);
-    assert!(vm.entities.is_empty());
-    assert_eq!(vm.identity_name, "Ana");
-    assert_eq!(
-        vm.management_operation.unwrap().kind,
-        ManagementOperationKind::CreateIdentity
-    );
-    harness.fail(&created);
-    assert_eq!(harness.view().identity_name, "Ana");
-    assert!(harness.view().entities.is_empty());
+fn identity_pick_waits_for_ack_and_retains_input() {
+    let harness = setup_group(&["Ana", "Bo"]);
+    let group_id = harness.view().groups[0].id;
+    let ana = entity_id(&harness.view(), "Ana");
+    let bo = entity_id(&harness.view(), "Bo");
+    // The creator is selected automatically by the atomic creation.
+    assert_eq!(harness.view().selected_member, Some(ana));
+
+    // Switching identity is ack-gated: the live view keeps the old selection
+    // until the matching acknowledgment arrives.
+    let selected = harness.operation(select(&harness, bo));
+    assert_eq!(harness.view().selected_member, Some(ana));
+    assert!(harness.view().identity_save_pending);
+    harness.fail(&selected);
+    assert_eq!(harness.view().selected_member, Some(ana));
+    assert!(harness.view().identity_save_pending);
     let retry = harness.operation(Event::RetrySave);
-    assert_same_frozen_change(&retry, &created);
+    assert_same_frozen_change(&retry, &selected);
     harness.ack(&retry);
     let vm = harness.view();
     assert_eq!(vm.screen, Screen::GroupDetail);
-    assert_eq!(vm.entities.len(), 1);
-    assert_eq!(vm.selected_entity, Some(vm.entities[0].id));
-    assert!(vm.identity_name.is_empty());
+    assert_eq!(vm.selected_member, Some(bo));
+    assert!(!vm.identity_save_pending);
 
-    let ana = vm.entities[0].id;
-    harness.ok(Event::ResetUser);
-    let selected = harness.operation(Event::SelectEntity(ana));
+    // ResetIdentity is session-only and immediate; the identity gate returns
+    // to onboarding for this group until a new identity is acknowledged.
+    harness.ok(Event::ResetIdentity { group_id });
     let vm = harness.view();
     assert_eq!(vm.screen, Screen::Onboarding);
-    assert_eq!(vm.selected_entity, None);
-    assert_eq!(vm.identity_selection, Some(ana));
+    assert_eq!(vm.selected_member, None);
+
+    let selected = harness.operation(select(&harness, ana));
+    let vm = harness.view();
+    assert_eq!(vm.screen, Screen::Onboarding);
+    assert_eq!(vm.selected_member, None);
+    assert!(vm.identity_save_pending);
     harness.fail(&selected);
-    assert_eq!(harness.view().identity_selection, Some(ana));
     assert_eq!(harness.view().screen, Screen::Onboarding);
     let retry = harness.operation(Event::RetrySave);
     harness.ack(&retry);
     assert_eq!(harness.view().screen, Screen::GroupDetail);
-    assert_eq!(harness.view().selected_entity, Some(ana));
-    assert_eq!(harness.view().identity_selection, None);
+    assert_eq!(harness.view().selected_member, Some(ana));
+    assert!(!harness.view().identity_save_pending);
 }
 
 #[test]
 fn rename_add_and_remove_are_ack_gated_and_preserve_inputs_on_failure() {
     let harness = setup_group(&["Ana", "Bo"]);
-    harness.ok(Event::AddEntity {
-        display_name: "Cleo".to_string(),
-    });
-    let ledger_id = harness.view().ledgers[0].id;
-    let cleo = entity_id(&harness.view(), "Cleo");
+    let group_id = harness.view().groups[0].id;
     harness.ok(Event::Navigate(Screen::GroupSettings));
 
-    let rename = harness.operation(Event::RenameLedger {
-        ledger_id,
+    let rename = harness.operation(Event::RenameGroup {
+        group_id,
         new_display_name: "  Renamed  ".to_string(),
     });
-    assert_eq!(harness.view().ledgers[0].display_name, "Lisbon");
+    assert_eq!(harness.view().groups[0].display_name, "Lisbon");
     assert_eq!(harness.view().group_settings.rename_value, "  Renamed  ");
     harness.fail(&rename);
-    assert_eq!(harness.view().ledgers[0].display_name, "Lisbon");
+    assert_eq!(harness.view().groups[0].display_name, "Lisbon");
     assert_eq!(harness.view().group_settings.rename_value, "  Renamed  ");
     let retry = harness.operation(Event::RetrySave);
     assert_same_frozen_change(&retry, &rename);
     let effects = harness.ack(&retry);
     assert!(notice_messages(effects).contains(&"Group renamed to Renamed.".to_string()));
-    assert_eq!(harness.view().ledgers[0].display_name, "Renamed");
+    assert_eq!(harness.view().groups[0].display_name, "Renamed");
     assert_eq!(harness.view().group_settings.rename_value, "Renamed");
 
-    let add = harness.operation(Event::AddLedgerParticipant {
-        ledger_id,
-        entity_id: cleo,
+    let add = harness.operation(Event::AddMember {
+        group_id,
+        name: "Cleo".to_string(),
     });
+    let cleo = match &add.events[0].payload {
+        crate::domain::DomainEvent::MemberAdded { member_id, .. } => *member_id,
+        other => panic!("unexpected event: {other:?}"),
+    };
     assert!(
         !harness
             .view()
@@ -654,9 +648,9 @@ fn rename_add_and_remove_are_ack_gated_and_preserve_inputs_on_failure() {
             .any(|member| member.id == cleo)
     );
 
-    let remove = harness.operation(Event::RemoveLedgerParticipant {
-        ledger_id,
-        entity_id: cleo,
+    let remove = harness.operation(Event::RemoveMember {
+        group_id,
+        member_id: cleo,
     });
     assert!(
         harness
@@ -685,11 +679,12 @@ fn rename_add_and_remove_are_ack_gated_and_preserve_inputs_on_failure() {
             .iter()
             .any(|member| member.id == cleo)
     );
+    // Removed members stay visible as past members of this group only.
     assert!(
         vm.group_settings
-            .addable_people
+            .past_members
             .iter()
-            .any(|entity| entity.id == cleo)
+            .any(|member| member.id == cleo)
     );
 }
 
@@ -697,74 +692,73 @@ fn rename_add_and_remove_are_ack_gated_and_preserve_inputs_on_failure() {
 fn add_person_to_group_is_atomic_and_consumes_its_continuation_once() {
     let harness = setup_group(&["Ana", "Bo"]);
     let ana = entity_id(&harness.view(), "Ana");
-    let ledger_id = harness.view().ledgers[0].id;
-    let before = harness.operation(Event::SelectEntity(ana));
-    let prior_group_event = before.model.last_event[&ledger_id];
+    let group_id = harness.view().groups[0].id;
+    let before = harness.operation(select(&harness, ana));
+    let prior_group_heads = before.model.heads[&group_id].clone();
     harness.ack(&before);
     harness.ok(Event::Navigate(Screen::GroupSettings));
 
-    let operation = harness.operation(Event::AddPersonToGroup {
-        ledger_id,
+    let operation = harness.operation(Event::AddMember {
+        group_id,
         name: " Cy ".to_string(),
     });
-    assert_eq!(operation.events.len(), 2);
-    assert_eq!(operation.events[0].event_type, "entity.added");
-    assert_eq!(operation.events[1].event_type, "ledger.participant_added");
-    assert_ne!(operation.events[0].id, operation.events[1].id);
+    // One atomic group-local member record; no global person directory.
+    assert_eq!(operation.events.len(), 1);
+    assert_eq!(operation.events[0].event_type, "member.added");
     assert!(operation.events[0].previous.is_empty());
-    assert_eq!(operation.events[1].previous, vec![prior_group_event]);
-    let entity_id = match &operation.events[0].payload {
-        crate::domain::DomainEvent::EntityAdded { entity } => entity.id,
+    assert_eq!(
+        operation.events[0].basis,
+        prior_group_heads.iter().copied().collect::<Vec<_>>()
+    );
+    assert_eq!(operation.events[0].by, ana.to_string());
+    let member_id = match &operation.events[0].payload {
+        crate::domain::DomainEvent::MemberAdded { member_id, .. } => *member_id,
         other => panic!("unexpected event: {other:?}"),
     };
     assert_eq!(
-        operation.model.last_event[&entity_id],
-        operation.events[0].id
-    );
-    assert_eq!(
-        operation.model.last_event[&ledger_id],
-        operation.events[1].id
+        operation.model.record_heads[&member_id],
+        BTreeSet::from([operation.events[0].id])
     );
     let pending = harness.view().management_operation.unwrap();
-    assert_eq!(pending.kind, ManagementOperationKind::AddPersonToGroup);
-    assert_eq!(pending.target_id, ledger_id);
-    assert_eq!(pending.created_entity_ids, vec![entity_id]);
+    assert_eq!(pending.kind, ManagementOperationKind::AddMember);
+    assert_eq!(pending.target_id, group_id);
+    assert_eq!(pending.created_member_ids, vec![member_id]);
     assert!(pending.draft_revision > 0);
-    assert_eq!(harness.view().entities.len(), 2);
+    assert_eq!(harness.view().members.len(), 2);
     assert_eq!(harness.view().group_settings.new_person_name, " Cy ");
     assert_eq!(
         harness.view().group_settings.new_person_consequence,
-        "This adds Cy to Lisbon. You can add them to other groups later."
+        "This adds Cy to Lisbon. Membership is local to this group."
     );
 
     harness.fail(&operation);
-    assert_eq!(harness.view().entities.len(), 2);
+    assert_eq!(harness.view().members.len(), 2);
     assert_eq!(harness.view().group_settings.new_person_name, " Cy ");
     let retry = harness.operation(Event::RetrySave);
     assert_same_frozen_change(&retry, &operation);
     let effects = harness.ack(&retry);
     assert!(notice_messages(effects).contains(&"Cy was added to Lisbon.".to_string()));
     let vm = harness.view();
-    assert_eq!(vm.entities.len(), 3);
+    assert_eq!(vm.members.len(), 3);
     assert!(
         vm.group_settings
             .members
             .iter()
-            .any(|member| member.id == entity_id)
+            .any(|member| member.id == member_id)
     );
     assert!(vm.group_settings.new_person_name.is_empty());
     assert_eq!(vm.management_operation, None);
 
     let duplicate_effects = harness.ack(&retry);
     assert!(notice_messages(duplicate_effects).is_empty());
-    assert_eq!(harness.view().entities.len(), 3);
+    assert_eq!(harness.view().members.len(), 3);
     assert_eq!(
         harness
             .view()
             .group_settings
             .members
             .iter()
-            .filter(|member| member.id == entity_id)
+            .filter(|member| member.id == member_id)
             .count(),
         1
     );
@@ -772,61 +766,71 @@ fn add_person_to_group_is_atomic_and_consumes_its_continuation_once() {
 
 #[test]
 fn removal_predicate_orders_reasons_and_ignores_other_group_records() {
-    let (mut model, ana, bo, _cy, ledger_id, other_ledger_id) = pure_model();
+    let (mut model, ana, bo, _cy, group_id, other_group_id) = pure_model();
     assert_eq!(
-        remove_block_reason(&model, other_ledger_id, bo),
+        remove_block_reason(&model, other_group_id, bo),
         Some(RemoveBlockReason::GroupNotLoaded)
     );
     assert_eq!(
-        remove_block_reason(&model, ledger_id, Uuid::new_v4()),
+        remove_block_reason(&model, group_id, Uuid::new_v4()),
         Some(RemoveBlockReason::NotActiveMember)
     );
     assert_eq!(
-        remove_block_reason(&model, ledger_id, ana),
+        remove_block_reason(&model, group_id, ana),
         Some(RemoveBlockReason::SelfMember)
     );
 
-    model.ledgers[0].participants = vec![bo, bo];
+    model.groups[0]
+        .members
+        .iter_mut()
+        .find(|member| member.id == ana)
+        .unwrap()
+        .removed = true;
     assert_eq!(
-        remove_block_reason(&model, ledger_id, bo),
+        remove_block_reason(&model, group_id, bo),
         Some(RemoveBlockReason::LastActiveMember),
-        "active identities, not raw participant IDs, are counted"
+        "active members, not raw record counts, are counted"
     );
-    model.ledgers[0].participants = vec![ana, bo];
-    model.expenses.push(expense(ledger_id, bo, &[bo]));
-    model.session.disputes.push(Dispute {
+    model.groups[0]
+        .members
+        .iter_mut()
+        .find(|member| member.id == ana)
+        .unwrap()
+        .removed = false;
+    model.expenses.push(expense(group_id, bo, &[bo]));
+    model.session.fixture_disputes.push(Dispute {
         expense_id: Uuid::new_v4(),
-        ledger_id,
+        group_id,
         choices: Vec::new(),
         picked: None,
     });
     assert_eq!(
-        remove_block_reason(&model, ledger_id, bo),
+        remove_block_reason(&model, group_id, bo),
         Some(RemoveBlockReason::OpenDispute)
     );
-    model.session.disputes.clear();
+    model.session.fixture_disputes.clear();
     assert_eq!(
-        remove_block_reason(&model, ledger_id, bo),
+        remove_block_reason(&model, group_id, bo),
         Some(RemoveBlockReason::ExpenseReference),
         "payer references block even at zero balance"
     );
-    model.expenses = vec![expense(ledger_id, ana, &[bo])];
+    model.expenses = vec![expense(group_id, ana, &[bo])];
     assert_eq!(
-        remove_block_reason(&model, ledger_id, bo),
+        remove_block_reason(&model, group_id, bo),
         Some(RemoveBlockReason::ExpenseReference),
         "default/equal split references block"
     );
     model.expenses.clear();
-    model.settlements.push(settlement(ledger_id, ana, bo));
+    model.settlements.push(settlement(group_id, ana, bo));
     assert_eq!(
-        remove_block_reason(&model, ledger_id, bo),
+        remove_block_reason(&model, group_id, bo),
         Some(RemoveBlockReason::SettlementReference)
     );
 
-    model.settlements = vec![settlement(other_ledger_id, ana, bo)];
-    model.expenses = vec![expense(other_ledger_id, bo, &[bo])];
+    model.settlements = vec![settlement(other_group_id, ana, bo)];
+    model.expenses = vec![expense(other_group_id, bo, &[bo])];
     assert_eq!(
-        remove_block_reason(&model, ledger_id, bo),
+        remove_block_reason(&model, group_id, bo),
         None,
         "another group's records never block local removal"
     );
@@ -838,7 +842,7 @@ fn removal_command_and_vm_share_typed_reasons_and_readable_copy() {
     add_expense(&harness, "Lunch", "12");
     let ana = entity_id(&harness.view(), "Ana");
     let bo = entity_id(&harness.view(), "Bo");
-    let ledger_id = harness.view().ledgers[0].id;
+    let group_id = harness.view().groups[0].id;
     harness.ok(Event::Navigate(Screen::GroupSettings));
     let vm = harness.view();
     let bo_vm = vm
@@ -871,9 +875,9 @@ fn removal_command_and_vm_share_typed_reasons_and_readable_copy() {
         Some("You can't remove yourself from this group.")
     );
 
-    let effects = harness.raw(Event::RemoveLedgerParticipant {
-        ledger_id,
-        entity_id: bo,
+    let effects = harness.raw(Event::RemoveMember {
+        group_id,
+        member_id: bo,
     });
     assert!(persist_operations(effects).is_empty());
     let vm = harness.view();
@@ -892,9 +896,9 @@ fn removal_command_and_vm_share_typed_reasons_and_readable_copy() {
             .any(|member| member.id == bo)
     );
 
-    let effects = harness.raw(Event::RemoveLedgerParticipant {
-        ledger_id,
-        entity_id: ana,
+    let effects = harness.raw(Event::RemoveMember {
+        group_id,
+        member_id: ana,
     });
     assert!(persist_operations(effects).is_empty());
     assert_eq!(
@@ -916,16 +920,16 @@ fn acknowledged_removal_projects_equal_and_blank_custom_impacts_until_explicit_r
     let harness = setup_group(&["Ana", "Bo", "Cy"]);
     let ana = entity_id(&harness.view(), "Ana");
     let bo = entity_id(&harness.view(), "Bo");
-    let ledger_id = harness.view().ledgers[0].id;
+    let group_id = harness.view().groups[0].id;
     harness.ok(Event::OpenExpenseForm(None));
     harness.ok(Event::SetDraftPayer(Some(bo)));
     harness.ok(Event::SetDraftDescription("Keep me".to_string()));
     harness.ok(Event::SetDraftAmount("12".to_string()));
     harness.ok(Event::Navigate(Screen::GroupSettings));
 
-    let removal = harness.operation(Event::RemoveLedgerParticipant {
-        ledger_id,
-        entity_id: bo,
+    let removal = harness.operation(Event::RemoveMember {
+        group_id,
+        member_id: bo,
     });
     assert!(harness.view().editor.draft_impacts.is_empty());
     harness.fail(&removal);
@@ -947,12 +951,12 @@ fn acknowledged_removal_projects_equal_and_blank_custom_impacts_until_explicit_r
     assert_eq!(vm.editor.paid_by, Some(bo));
     assert!(vm.editor.draft_impacts.iter().any(|impact| {
         impact.field == DraftImpactField::Payer
-            && impact.entity_id == bo
+            && impact.member_id == bo
             && impact.message == "Bo is no longer in this group. Choose another payer."
     }));
     assert!(vm.editor.draft_impacts.iter().any(|impact| {
         impact.field == DraftImpactField::EqualSelection
-            && impact.entity_id == bo
+            && impact.member_id == bo
             && impact.message == "Bo is no longer in this group. Review the split before saving."
     }));
     assert!(!vm.editor.can_save);
@@ -987,7 +991,7 @@ fn acknowledged_removal_projects_equal_and_blank_custom_impacts_until_explicit_r
     );
     assert!(
         harness.view().editor.draft_impacts.iter().any(|impact| {
-            impact.field == DraftImpactField::CustomShare && impact.entity_id == bo
+            impact.field == DraftImpactField::CustomShare && impact.member_id == bo
         }),
         "blank custom rows remain projected in the inactive representation"
     );
@@ -1012,7 +1016,7 @@ fn acknowledged_removal_projects_equal_and_blank_custom_impacts_until_explicit_r
     assert_eq!(saved.description, "Keep me");
     assert_eq!(saved.amount, BigDecimal::from(12));
     assert_eq!(saved.splits.len(), 2);
-    assert!(saved.splits.iter().all(|split| split.entity_id != bo));
+    assert!(saved.splits.iter().all(|split| split.member_id != bo));
     assert!(saved.splits.iter().all(|split| {
         matches!(&split.kind, SplitKind::Ratio(ratio) if ratio == &Ratio::equal_share(2).unwrap())
     }));
@@ -1025,44 +1029,44 @@ fn custom_draft_impact_requires_explicit_row_and_share_review() {
     let ana = entity_id(&harness.view(), "Ana");
     let bo = entity_id(&harness.view(), "Bo");
     let cy = entity_id(&harness.view(), "Cy");
-    let ledger_id = harness.view().ledgers[0].id;
+    let group_id = harness.view().groups[0].id;
     harness.ok(Event::OpenExpenseForm(None));
     harness.ok(Event::SetDraftSplitMode(SplitMode::Custom));
     harness.ok(Event::SetDraftAmount("12".to_string()));
     harness.ok(Event::SetCustomShare {
-        entity_id: ana,
+        member_id: ana,
         input: "6".to_string(),
     });
     harness.ok(Event::SetCustomShare {
-        entity_id: bo,
+        member_id: bo,
         input: "6".to_string(),
     });
     harness.ok(Event::SetCustomShare {
-        entity_id: cy,
+        member_id: cy,
         input: String::new(),
     });
     harness.ok(Event::Navigate(Screen::GroupSettings));
-    let removal = harness.operation(Event::RemoveLedgerParticipant {
-        ledger_id,
-        entity_id: bo,
+    let removal = harness.operation(Event::RemoveMember {
+        group_id,
+        member_id: bo,
     });
     harness.ack(&removal);
 
     let vm = harness.view();
     assert_eq!(vm.editor.draft_impacts.len(), 2);
     assert!(vm.editor.draft_impacts.iter().any(|impact| {
-        impact.field == DraftImpactField::EqualSelection && impact.entity_id == bo
+        impact.field == DraftImpactField::EqualSelection && impact.member_id == bo
     }));
     assert!(
         vm.editor.draft_impacts.iter().any(|impact| {
-            impact.field == DraftImpactField::CustomShare && impact.entity_id == bo
+            impact.field == DraftImpactField::CustomShare && impact.member_id == bo
         })
     );
     let stale = vm
         .editor
         .custom_shares
         .iter()
-        .find(|share| share.entity_id == bo)
+        .find(|share| share.member_id == bo)
         .unwrap();
     assert_eq!(stale.input, "6");
     assert!(!stale.valid);
@@ -1070,13 +1074,13 @@ fn custom_draft_impact_requires_explicit_row_and_share_review() {
 
     // Blanking is not silent row removal and cannot bypass membership validation.
     harness.ok(Event::SetCustomShare {
-        entity_id: bo,
+        member_id: bo,
         input: String::new(),
     });
     assert_eq!(harness.view().editor.draft_impacts.len(), 2);
     let effects = harness.raw(Event::SubmitExpense);
     assert!(persist_operations(effects).is_empty());
-    harness.ok(Event::RemoveDraftCustomRow { entity_id: bo });
+    harness.ok(Event::RemoveDraftCustomRow { member_id: bo });
     assert!(
         harness.view().editor.draft_impacts.is_empty(),
         "explicit row removal in Custom mode repairs both stale representations"
@@ -1094,15 +1098,15 @@ fn custom_draft_impact_requires_explicit_row_and_share_review() {
             .contains("Fixed shares add up to 6.00 EUR")
     );
     harness.ok(Event::SetCustomShare {
-        entity_id: cy,
+        member_id: cy,
         input: "6".to_string(),
     });
     let submitted = harness.operation(Event::SubmitExpense);
     let saved = submitted.model.expenses.last().unwrap();
     assert_eq!(saved.splits.len(), 2);
-    assert!(saved.splits.iter().any(|split| split.entity_id == ana));
-    assert!(saved.splits.iter().any(|split| split.entity_id == cy));
-    assert!(saved.splits.iter().all(|split| split.entity_id != bo));
+    assert!(saved.splits.iter().any(|split| split.member_id == ana));
+    assert!(saved.splits.iter().any(|split| split.member_id == cy));
+    assert!(saved.splits.iter().all(|split| split.member_id != bo));
     harness.ack(&submitted);
 }
 
@@ -1110,7 +1114,7 @@ fn custom_draft_impact_requires_explicit_row_and_share_review() {
 fn meaningful_inactive_custom_rows_block_equal_submission() {
     let harness = setup_group(&["Ana", "Bo", "Cy"]);
     let bo = entity_id(&harness.view(), "Bo");
-    let ledger_id = harness.view().ledgers[0].id;
+    let group_id = harness.view().groups[0].id;
     harness.ok(Event::OpenExpenseForm(None));
     harness.ok(Event::SetDraftAmount("12".to_string()));
     harness.ok(Event::ToggleDraftParticipant {
@@ -1118,14 +1122,14 @@ fn meaningful_inactive_custom_rows_block_equal_submission() {
         checked: false,
     });
     harness.ok(Event::SetCustomShare {
-        entity_id: bo,
+        member_id: bo,
         input: "6".to_string(),
     });
     assert_eq!(harness.view().editor.split_mode, SplitMode::Equal);
     harness.ok(Event::Navigate(Screen::GroupSettings));
-    let removal = harness.operation(Event::RemoveLedgerParticipant {
-        ledger_id,
-        entity_id: bo,
+    let removal = harness.operation(Event::RemoveMember {
+        group_id,
+        member_id: bo,
     });
     harness.ack(&removal);
 
@@ -1143,36 +1147,43 @@ fn meaningful_inactive_custom_rows_block_equal_submission() {
         Some("Bo is no longer in this group. Review the split before saving.")
     );
 
-    harness.ok(Event::RemoveDraftCustomRow { entity_id: bo });
+    harness.ok(Event::RemoveDraftCustomRow { member_id: bo });
     assert!(harness.view().editor.draft_impacts.is_empty());
     let submitted = harness.operation(Event::SubmitExpense);
     let saved = submitted.model.expenses.last().unwrap();
     assert_eq!(saved.split_mode, SplitMode::Equal);
-    assert!(saved.splits.iter().all(|split| split.entity_id != bo));
+    assert!(saved.splits.iter().all(|split| split.member_id != bo));
     harness.ack(&submitted);
 }
 
 #[test]
 fn draft_impacts_are_scoped_to_the_matching_group() {
-    let (mut model, _ana, bo, _cy, ledger_id, other_ledger_id) = pure_model();
-    model.ledgers[0].participants.retain(|id| *id != bo);
-    model.session.draft_ledger = Some(other_ledger_id);
+    let (mut model, _ana, bo, _cy, group_id, other_group_id) = pure_model();
+    // Bo is not a member of the current group.
+    model.groups[0].members.retain(|member| member.id != bo);
+    model.session.draft_open = Some(None);
+    model.session.draft_group = Some(other_group_id);
     model.session.draft.paid_by = Some(bo);
     model.session.draft.split_among = vec![bo];
-    model.session.current_ledger = Some(ledger_id);
+    model.session.current_group = Some(group_id);
     let vm = crate::view::build(&model);
-    assert!(vm.editor.draft_impacts.is_empty());
+    assert!(
+        vm.editor.draft_impacts.is_empty(),
+        "a draft open for another group shows no impacts here"
+    );
+
+    // The same stale references are flagged once the draft belongs to the
+    // current group.
+    model.session.draft_group = Some(group_id);
+    let vm = crate::view::build(&model);
+    assert_eq!(vm.editor.draft_impacts.len(), 2);
 }
 
 #[test]
 fn dispute_blocks_removal_but_rename_and_add_remain_available() {
     let harness = setup_group(&["Ana", "Bo"]);
-    harness.ok(Event::AddEntity {
-        display_name: "Cleo".to_string(),
-    });
     let bo = entity_id(&harness.view(), "Bo");
-    let cleo = entity_id(&harness.view(), "Cleo");
-    let ledger_id = harness.view().ledgers[0].id;
+    let group_id = harness.view().groups[0].id;
     add_expense(&harness, "Lunch", "12");
     harness.ok(Event::InjectTestDispute);
     harness.ok(Event::Navigate(Screen::GroupSettings));
@@ -1186,9 +1197,9 @@ fn dispute_blocks_removal_but_rename_and_add_remain_available() {
             .removal_reason,
         Some(RemoveBlockReason::OpenDispute)
     );
-    let effects = harness.raw(Event::RemoveLedgerParticipant {
-        ledger_id,
-        entity_id: bo,
+    let effects = harness.raw(Event::RemoveMember {
+        group_id,
+        member_id: bo,
     });
     assert!(persist_operations(effects).is_empty());
     assert_eq!(
@@ -1200,16 +1211,20 @@ fn dispute_blocks_removal_but_rename_and_add_remain_available() {
         Some("Resolve the open conflict before removing members.")
     );
 
-    let rename = harness.operation(Event::RenameLedger {
-        ledger_id,
+    let rename = harness.operation(Event::RenameGroup {
+        group_id,
         new_display_name: "Still editable".to_string(),
     });
     harness.ack(&rename);
-    assert_eq!(harness.view().ledgers[0].display_name, "Still editable");
-    let add = harness.operation(Event::AddLedgerParticipant {
-        ledger_id,
-        entity_id: cleo,
+    assert_eq!(harness.view().groups[0].display_name, "Still editable");
+    let add = harness.operation(Event::AddMember {
+        group_id,
+        name: "Cleo".to_string(),
     });
+    let cleo = match &add.events[0].payload {
+        crate::domain::DomainEvent::MemberAdded { member_id, .. } => *member_id,
+        other => panic!("unexpected event: {other:?}"),
+    };
     harness.ack(&add);
     assert!(
         harness
@@ -1223,46 +1238,42 @@ fn dispute_blocks_removal_but_rename_and_add_remain_available() {
 }
 
 #[test]
-fn management_vm_projects_addable_past_members_and_group_copy() {
-    let (mut model, ana, bo, _cy, ledger_id, _other) = pure_model();
-    let old = Uuid::new_v4();
-    model.entities.push(Entity {
-        id: old,
-        display_name: "Old".to_string(),
-        removed: true,
-    });
-    model.ledgers[0].participants = vec![ana, old];
-    model.session.current_ledger = Some(ledger_id);
+fn management_vm_projects_group_members_past_members_and_copy() {
+    let (mut model, ana, bo, _cy, group_id, _other) = pure_model();
+    // Bo was removed from this group; the tombstone stays group-local.
+    model.groups[0]
+        .members
+        .iter_mut()
+        .find(|member| member.id == bo)
+        .unwrap()
+        .removed = true;
+    model.session.current_group = Some(group_id);
     let vm = crate::view::build(&model);
     assert_eq!(vm.group_chooser_label, "Choose group: Lisbon");
     assert_eq!(vm.group_settings_label, "Group settings for Lisbon. Ana.");
     assert_eq!(vm.groups_sheet_title, "Groups");
     assert_eq!(vm.loading_group_label, "Loading group…");
     assert_eq!(vm.retry_group_load_label, "Retry group load");
-    assert_eq!(vm.ledgers[0].accessible_label, "Current group: Lisbon");
-    assert_eq!(vm.ledgers[0].detail_label, "Lisbon. Ana.");
+    assert_eq!(vm.groups[0].accessible_label, "Current group: Lisbon");
+    assert_eq!(vm.groups[0].detail_label, "Lisbon. Ana.");
     assert_eq!(vm.group_settings.members.len(), 1);
     assert!(vm.group_settings.can_rename);
     assert!(!vm.group_settings.can_save_rename);
     assert!(vm.group_settings.members[0].is_self);
-    let addable = vm
-        .group_settings
-        .addable_people
-        .iter()
-        .find(|entity| entity.id == bo)
-        .unwrap();
-    assert_eq!(addable.action_label, "Add Bo to Lisbon");
+    assert_eq!(vm.group_settings.members[0].id, ana);
+    // Removed members remain visible as past members of this group only.
     assert_eq!(vm.group_settings.past_members.len(), 1);
-    assert_eq!(vm.group_settings.past_members[0].id, old);
+    assert_eq!(vm.group_settings.past_members[0].id, bo);
     assert!(vm.group_settings.past_members[0].removed);
 }
 
 #[test]
 fn duplicate_group_names_are_advisory_and_never_block_creation() {
     let harness = setup_group(&["Ana"]);
-    let existing = harness.view().ledgers[0].id;
+    let existing = harness.view().groups[0].id;
     harness.ok(Event::Navigate(Screen::GroupNew));
     harness.ok(Event::SetNewGroupName("  Lisbon  ".to_string()));
+    harness.ok(Event::SetCreatorName("Ana".to_string()));
     let vm = harness.view();
     let duplicate = vm.group_new.duplicate_group.unwrap();
     assert_eq!(duplicate.message, "A group named Lisbon already exists.");
@@ -1273,22 +1284,22 @@ fn duplicate_group_names_are_advisory_and_never_block_creation() {
     let operation = harness.operation(Event::CreateGroup);
     harness.ack(&operation);
     let vm = harness.view();
-    assert_eq!(vm.ledgers.len(), 2);
+    assert_eq!(vm.groups.len(), 2);
     assert!(
-        vm.ledgers
+        vm.groups
             .iter()
             .all(|ledger| ledger.display_name == "Lisbon")
     );
-    assert_ne!(vm.ledgers[0].id, vm.ledgers[1].id);
+    assert_ne!(vm.groups[0].id, vm.groups[1].id);
     assert!(
-        vm.ledgers
+        vm.groups
             .iter()
             .all(|ledger| !ledger.member_summary.is_empty())
     );
     harness.history(operation.events.clone());
     let current = harness
         .view()
-        .ledgers
+        .groups
         .into_iter()
         .find(|ledger| ledger.is_current)
         .unwrap();
@@ -1300,11 +1311,12 @@ fn verified_creation_with_newer_version_reconciles_before_publication() {
     let harness = setup_group(&["Ana", "Bo"]);
     harness.ok(Event::Navigate(Screen::GroupNew));
     harness.ok(Event::SetNewGroupName("Candidate".to_string()));
+    harness.ok(Event::SetCreatorName("Ana".to_string()));
     harness.ok(Event::StageNewPerson {
         name: "Cy".to_string(),
     });
     let operation = harness.operation(Event::CreateGroup);
-    let created_id = operation.model.session.current_ledger.unwrap();
+    let created_id = operation.model.session.current_group.unwrap();
     let newer_version = operation.model.version + 1;
     let attempt_id = harness.view().save_attempt_id.unwrap();
     harness.raw(Event::SaveUnknown {
@@ -1338,17 +1350,23 @@ fn verified_creation_with_newer_version_reconciles_before_publication() {
     let mut loaded = operation.model.clone();
     loaded.version = newer_version;
     loaded
-        .ledgers
+        .groups
         .iter_mut()
         .find(|ledger| ledger.id == created_id)
         .unwrap()
         .display_name = "Authoritative name".to_string();
-    let newer_entity = Entity {
+    let newer_member = Member {
         id: Uuid::new_v4(),
         display_name: "Newer".to_string(),
         removed: false,
     };
-    loaded.entities.push(newer_entity.clone());
+    loaded
+        .groups
+        .iter_mut()
+        .find(|group| group.id == created_id)
+        .unwrap()
+        .members
+        .push(newer_member.clone());
     harness.raw(Event::Reconciled(Box::new(loaded), reload.attempt_id));
 
     let vm = harness.view();
@@ -1356,18 +1374,14 @@ fn verified_creation_with_newer_version_reconciles_before_publication() {
     assert_eq!(vm.screen, Screen::GroupDetail);
     assert_eq!(vm.group.unwrap().id, created_id);
     assert_eq!(
-        vm.ledgers
+        vm.groups
             .iter()
             .find(|ledger| ledger.id == created_id)
             .unwrap()
             .display_name,
         "Authoritative name"
     );
-    assert!(
-        vm.entities
-            .iter()
-            .any(|entity| entity.id == newer_entity.id)
-    );
+    assert!(vm.members.iter().any(|member| member.id == newer_member.id));
     assert!(vm.group_new.staged_people.is_empty());
     assert_eq!(vm.management_operation, None);
 }
@@ -1413,24 +1427,24 @@ fn mode_switch_preserves_impacted_values_in_both_directions() {
         let harness = setup_group(&["Ana", "Bo", "Cy"]);
         let ana = entity_id(&harness.view(), "Ana");
         let bo = entity_id(&harness.view(), "Bo");
-        let ledger_id = harness.view().ledgers[0].id;
+        let group_id = harness.view().groups[0].id;
         harness.ok(Event::OpenExpenseForm(None));
         harness.ok(Event::SetDraftAmount("12".to_string()));
         if initial_mode == SplitMode::Custom {
             harness.ok(Event::SetDraftSplitMode(SplitMode::Custom));
         }
         harness.ok(Event::SetCustomShare {
-            entity_id: ana,
+            member_id: ana,
             input: "6".to_string(),
         });
         harness.ok(Event::SetCustomShare {
-            entity_id: bo,
+            member_id: bo,
             input: "6".to_string(),
         });
         harness.ok(Event::Navigate(Screen::GroupSettings));
-        let removal = harness.operation(Event::RemoveLedgerParticipant {
-            ledger_id,
-            entity_id: bo,
+        let removal = harness.operation(Event::RemoveMember {
+            group_id,
+            member_id: bo,
         });
         harness.ack(&removal);
         let before = harness.view().editor.clone();
@@ -1456,7 +1470,7 @@ fn mode_switch_preserves_impacted_values_in_both_directions() {
             id: bo,
             checked: false,
         });
-        harness.ok(Event::RemoveDraftCustomRow { entity_id: bo });
+        harness.ok(Event::RemoveDraftCustomRow { member_id: bo });
         assert!(harness.view().editor.draft_impacts.is_empty());
         harness.ok(Event::SetDraftSplitMode(destination));
         assert_eq!(harness.view().editor.split_mode, destination);
@@ -1466,13 +1480,14 @@ fn mode_switch_preserves_impacted_values_in_both_directions() {
 #[test]
 fn submit_rejects_a_draft_from_another_group_without_mutating_it() {
     let harness = setup_group(&["Ana", "Bo"]);
-    let first = harness.view().ledgers[0].id;
+    let first = harness.view().groups[0].id;
     harness.ok(Event::OpenExpenseForm(None));
     harness.ok(Event::SetDraftDescription("Draft A".to_string()));
     harness.ok(Event::SetDraftAmount("12".to_string()));
     let before = harness.view().editor.clone();
     harness.ok(Event::Navigate(Screen::GroupNew));
     harness.ok(Event::SetNewGroupName("B".to_string()));
+    harness.ok(Event::SetCreatorName("Ana".to_string()));
     harness.ok(Event::CreateGroup);
     let second = harness.view().group.unwrap().id;
     assert_ne!(first, second);
@@ -1487,22 +1502,23 @@ fn submit_rejects_a_draft_from_another_group_without_mutating_it() {
     assert_eq!(vm.editor.description, before.description);
     assert_eq!(vm.editor.amount_text, before.amount_text);
     assert_eq!(vm.editor.paid_by, before.paid_by);
-    assert_eq!(vm.editor.custom_shares, before.custom_shares);
+    // The editor projection now lists the current group's members; the draft
+    // itself is proven untouched by the resume assertions below.
     assert!(vm.group.unwrap().expenses.is_empty());
 
     // Returning to A resumes the exact preserved draft.
-    let effects = harness.raw(Event::SwitchLedger(first));
+    let effects = harness.raw(Event::SwitchGroup(first));
     let generation = effects
         .into_iter()
         .find_map(|effect| match effect {
-            Effect::ReadLedger(operation) => Some(operation.operation.generation),
+            Effect::ReadGroup(operation) => Some(operation.operation.generation),
             _ => None,
         })
         .unwrap();
-    let effects = harness.raw(Event::LedgerLoaded {
-        ledger_id: first,
+    let effects = harness.raw(Event::GroupLoaded {
+        group_id: first,
         generation,
-        data: LedgerData {
+        data: GroupData {
             expenses: Vec::new(),
             settlements: Vec::new(),
         },
@@ -1520,7 +1536,7 @@ fn submit_rejects_a_draft_from_another_group_without_mutating_it() {
 #[test]
 fn history_refreshes_only_after_ack_and_rejects_stale_generations() {
     let harness = setup_group(&["Ana", "Bo"]);
-    let ledger_id = harness.view().ledgers[0].id;
+    let group_id = harness.view().groups[0].id;
     let stale_generation = harness
         .raw(Event::LoadHistory)
         .into_iter()
@@ -1530,8 +1546,8 @@ fn history_refreshes_only_after_ack_and_rejects_stale_generations() {
         })
         .unwrap();
     harness.ok(Event::Navigate(Screen::GroupSettings));
-    let effects = harness.raw(Event::AddPersonToGroup {
-        ledger_id,
+    let effects = harness.raw(Event::AddMember {
+        group_id,
         name: "Cy".to_string(),
     });
     assert!(
@@ -1590,17 +1606,13 @@ fn history_refreshes_only_after_ack_and_rejects_stale_generations() {
 #[test]
 fn resolving_last_dispute_in_b_returns_to_b_settings_with_a_pending() {
     let harness = setup_group(&["Ana", "Bo"]);
-    let bo = entity_id(&harness.view(), "Bo");
     add_expense(&harness, "Expense A", "10");
     harness.ok(Event::InjectTestDispute);
     harness.ok(Event::Navigate(Screen::GroupNew));
     harness.ok(Event::SetNewGroupName("B".to_string()));
-    harness.ok(Event::ToggleNewGroupMember {
-        id: bo,
-        checked: true,
-    });
+    harness.ok(Event::SetCreatorName("Ana".to_string()));
     harness.ok(Event::CreateGroup);
-    let ledger_b = harness.view().group.unwrap().id;
+    let group_b = harness.view().group.unwrap().id;
     add_expense(&harness, "Expense B", "12");
     let expense_b = harness.view().group.unwrap().expenses[0].id;
     harness.ok(Event::InjectTestDispute);
@@ -1624,12 +1636,16 @@ fn resolving_last_dispute_in_b_returns_to_b_settings_with_a_pending() {
     });
     assert_eq!(resolution.model.session.screen, Screen::GroupSettings);
     assert_eq!(resolution.model.session.reviewing_dispute, None);
-    assert_eq!(resolution.model.session.disputes.len(), 1, "A remains open");
+    assert_eq!(
+        resolution.model.session.fixture_disputes.len(),
+        1,
+        "A's fixture remains open; B's is resolved out of the candidate"
+    );
     harness.ack(&resolution);
 
     let vm = harness.view();
     assert_eq!(vm.screen, Screen::GroupSettings);
-    assert_eq!(vm.group.unwrap().id, ledger_b);
+    assert_eq!(vm.group.unwrap().id, group_b);
     assert!(
         vm.disputes.is_empty(),
         "B's projection has no remaining review"
@@ -1643,6 +1659,7 @@ fn creation_edits_freeze_and_newer_revision_blocks_ack_navigation() {
     let harness = setup_group(&["Ana"]);
     harness.ok(Event::Navigate(Screen::GroupNew));
     harness.ok(Event::SetNewGroupName("B".to_string()));
+    harness.ok(Event::SetCreatorName("Ana".to_string()));
     let operation = harness.operation(Event::CreateGroup);
     assert!(!harness.view().group_new.can_create);
     harness.ok(Event::SetNewGroupName("Changed".to_string()));
@@ -1683,52 +1700,67 @@ fn creation_edits_freeze_and_newer_revision_blocks_ack_navigation() {
         screen: Screen::GroupDetail,
         clear_editor: false,
         clear_settle: false,
-        clear_new_ledger: true,
+        clear_new_group: true,
         draft_revision: 0,
         settle_revision: 0,
-        new_ledger_revision: 1,
+        new_group_revision: 1,
     });
     model.session.screen = Screen::GroupNew;
-    model.session.new_ledger.name = "Newer draft".to_string();
-    model.session.new_ledger_revision = 2;
+    model.session.new_group.name = "Newer draft".to_string();
+    model.session.new_group_revision = 2;
     crate::acknowledge_save(&mut model, change_id, 1, true).unwrap();
     assert_eq!(model.session.screen, Screen::GroupNew);
-    assert_eq!(model.session.new_ledger.name, "Newer draft");
-    assert_eq!(model.session.new_ledger_revision, 2);
+    assert_eq!(model.session.new_group.name, "Newer draft");
+    assert_eq!(model.session.new_group_revision, 2);
     assert_eq!(model.session.pending_nav, None);
 }
 
 #[test]
-fn name_checks_include_other_drafts_recompute_and_cancel_inline_editor() {
+fn duplicate_names_are_allowed_and_name_errors_recompute_inline() {
     let harness = setup_group(&["Ana"]);
-    let ledger_id = harness.view().ledgers[0].id;
+    let group_id = harness.view().groups[0].id;
     harness.ok(Event::Navigate(Screen::GroupNew));
     harness.ok(Event::SetNewGroupName("New".to_string()));
+    harness.ok(Event::SetCreatorName("Ana".to_string()));
     harness.ok(Event::StageNewPerson {
         name: "Cy".to_string(),
     });
     let temp_id = harness.view().group_new.staged_people[0].temp_id;
 
-    let effects = harness.raw(Event::AddPersonToGroup {
-        ledger_id,
+    // Duplicate names are allowed: identity is the member UUID, and the new
+    // group draft is independent of the current group's members.
+    let addition = harness.operation(Event::AddMember {
+        group_id,
         name: "Cy".to_string(),
     });
-    assert!(persist_operations(effects).is_empty());
-    assert_eq!(
-        harness.view().error.as_deref(),
-        Some("Cy is already selected.")
-    );
-    assert_eq!(harness.view().group_settings.new_person_name, "Cy");
+    harness.ack(&addition);
+    assert_eq!(harness.view().members.len(), 2);
     harness.ok(Event::StageNewPerson {
         name: "Cy".to_string(),
     });
-    assert_eq!(harness.view().group_new.staged_people.len(), 1);
+    assert_eq!(harness.view().group_new.staged_people.len(), 2);
+    assert_eq!(harness.view().group_new.person_error, None);
 
-    harness.ok(Event::EditStagedPerson {
-        temp_id,
-        name: "Ana".to_string(),
+    // An empty name is rejected inline without touching the staged chip.
+    harness.raw(Event::StageNewPerson {
+        name: "  ".to_string(),
     });
-    assert!(harness.view().group_new.person_error.is_some());
+    assert_eq!(
+        harness.view().group_new.person_error.as_deref(),
+        Some("Enter a name.")
+    );
+    assert_eq!(harness.view().group_new.staged_people.len(), 2);
+    harness.raw(Event::EditStagedPerson {
+        temp_id,
+        name: "  ".to_string(),
+    });
+    assert_eq!(
+        harness.view().group_new.person_error.as_deref(),
+        Some("Enter a name.")
+    );
+    assert_eq!(harness.view().group_new.staged_people[0].display_name, "Cy");
+
+    // Any recompute or an explicit cancel clears the stale error.
     harness.ok(Event::ToggleStagedPerson {
         temp_id,
         checked: false,
@@ -1738,26 +1770,15 @@ fn name_checks_include_other_drafts_recompute_and_cancel_inline_editor() {
         temp_id,
         checked: true,
     });
-    assert_eq!(
-        harness.view().group_new.person_error.as_deref(),
-        Some("Cy is already selected.")
-    );
-
-    // Clear the other draft through its own successful atomic operation.
-    let addition = harness.operation(Event::AddPersonToGroup {
-        ledger_id,
-        name: "Dee".to_string(),
-    });
-    harness.ack(&addition);
-    harness.ok(Event::EditStagedPerson {
+    harness.raw(Event::EditStagedPerson {
         temp_id,
-        name: "Ana".to_string(),
+        name: "  ".to_string(),
     });
     assert!(harness.view().group_new.person_error.is_some());
     harness.ok(Event::CancelInlineEditor);
     let vm = harness.view();
     assert_eq!(vm.group_new.person_error, None);
-    assert_eq!(vm.group_new.staged_people.len(), 1);
+    assert_eq!(vm.group_new.staged_people.len(), 2);
     assert_eq!(vm.group_new.staged_people[0].temp_id, temp_id);
     assert_eq!(vm.group_new.staged_people[0].display_name, "Cy");
     assert!(vm.group_new.staged_people[0].checked);
@@ -1765,18 +1786,22 @@ fn name_checks_include_other_drafts_recompute_and_cancel_inline_editor() {
 }
 
 #[test]
-fn onboarding_recovery_locks_cancels_and_clears_both_identity_intents() {
-    let harness = Harness::new();
-    let operation = harness.operation(Event::AddEntity {
-        display_name: "Ana".to_string(),
-    });
-    assert!(harness.view().identity_inputs_locked);
-    harness.ok(Event::AddEntity {
-        display_name: "Bo".to_string(),
-    });
-    assert_eq!(harness.view().identity_name, "Ana");
-    harness.fail(&operation);
-    assert!(harness.view().identity_inputs_locked);
+fn identity_selection_recovery_cancels_and_clears_the_intent() {
+    let harness = setup_group(&["Ana", "Bo"]);
+    let group_id = harness.view().groups[0].id;
+    let ana = entity_id(&harness.view(), "Ana");
+    let bo = entity_id(&harness.view(), "Bo");
+
+    // A pending identity selection locks further identity input.
+    let selection = harness.operation(select(&harness, bo));
+    assert!(harness.view().identity_save_pending);
+    assert_eq!(harness.view().selected_member, Some(ana));
+    let effects = harness.raw(select(&harness, ana));
+    assert!(persist_operations(effects).is_empty());
+    assert_eq!(harness.view().selected_member, Some(ana));
+
+    harness.fail(&selection);
+    assert!(harness.view().identity_save_pending);
     assert!(harness.view().can_cancel_save);
     let effects = harness.raw(Event::CancelSave);
     let attempt_id = effects
@@ -1786,59 +1811,46 @@ fn onboarding_recovery_locks_cancels_and_clears_both_identity_intents() {
             _ => None,
         })
         .unwrap();
-    harness.raw(Event::Reconciled(Box::default(), attempt_id));
+    // The authoritative model never contained the selection.
+    let mut loaded = selection.model.clone();
+    loaded.version = selection.expected_version;
+    loaded.session.identities.insert(group_id, ana);
+    harness.raw(Event::Reconciled(Box::new(loaded), attempt_id));
     let vm = harness.view();
     assert_eq!(vm.save_state, SaveState::Idle);
-    assert!(!vm.identity_inputs_locked);
-    assert_eq!(vm.identity_name, "Ana");
-    assert_eq!(vm.screen, Screen::Onboarding);
-
-    let (mut model, ana, _bo, _cy, _ledger, _other) = pure_model();
-    model.session.selected_entity = None;
-    model.session.screen = Screen::Onboarding;
-    model.session.identity_name = "Typed name".to_string();
-    let harness = Harness::with_model(model);
-    let selection = harness.operation(Event::SelectEntity(ana));
-    assert_eq!(harness.view().identity_name, "Typed name");
-    assert_eq!(harness.view().identity_selection, Some(ana));
-    harness.ack(&selection);
-    assert_eq!(harness.view().identity_name, "");
-    assert_eq!(harness.view().identity_selection, None);
+    assert!(!vm.identity_save_pending);
+    assert_eq!(vm.selected_member, Some(ana));
 }
 
 #[test]
 fn duplicate_secondary_details_cover_creation_and_identical_timestamps() {
-    let (mut model, ana, bo, _cy, first, second) = pure_model();
-    model.ledgers[0].display_name = "Same".to_string();
-    model.ledgers[1].display_name = "Same".to_string();
-    model.ledgers[0].participants = vec![ana, bo];
-    model.ledgers[1].participants = vec![ana, bo];
+    let (mut model, ana, _bo, _cy, first, second) = pure_model();
+    model.groups[0].display_name = "Same".to_string();
+    model.groups[1].display_name = "Same".to_string();
     let at = Utc::now();
     model.session.history = [first, second]
         .iter()
-        .map(|ledger_id| {
-            let ledger = model
-                .ledgers
-                .iter()
-                .find(|ledger| ledger.id == *ledger_id)
-                .unwrap()
-                .clone();
-            EventEnvelope {
-                id: Uuid::new_v4(),
-                event_type: "ledger.created".to_string(),
-                payload: DomainEvent::LedgerCreated { ledger },
-                at,
-                by: ana,
-                previous: Vec::new(),
-                corrects: None,
-            }
+        .map(|group_id| EventEnvelope {
+            id: Uuid::new_v4(),
+            change_id: Uuid::new_v4(),
+            group_id: *group_id,
+            event_type: "group.created".to_string(),
+            payload: DomainEvent::GroupCreated {
+                group_id: *group_id,
+                display_name: "Same".to_string(),
+            },
+            at,
+            by: ana.to_string(),
+            previous: Vec::new(),
+            basis: Vec::new(),
+            corrects: None,
         })
         .collect();
     let vm = crate::view::build(&model);
-    let first_detail = &vm.ledgers[0].secondary_detail;
-    let second_detail = &vm.ledgers[1].secondary_detail;
+    let first_detail = &vm.groups[0].secondary_detail;
+    let second_detail = &vm.groups[1].secondary_detail;
     assert!(first_detail.contains("Ana · Bo"));
-    assert!(second_detail.contains("Ana · Bo"));
+    assert!(second_detail.contains("Cy"));
     assert!(first_detail.contains("UTC"));
     assert!(second_detail.contains("UTC"));
     assert!(first_detail.contains("Creation 1"));
@@ -1865,7 +1877,7 @@ fn resume_group_draft_marks_open_editor_draft_before_navigation() {
 fn remove_custom_row_exposes_guidance_and_allows_valid_submit() {
     let harness = setup_group(&["Ana", "Bo", "Cy"]);
     let bo = entity_id(&harness.view(), "Bo");
-    let ledger_id = harness.view().ledgers[0].id;
+    let group_id = harness.view().groups[0].id;
     harness.ok(Event::OpenExpenseForm(None));
     harness.ok(Event::SetDraftAmount("12".to_string()));
     harness.ok(Event::ToggleDraftParticipant {
@@ -1873,13 +1885,13 @@ fn remove_custom_row_exposes_guidance_and_allows_valid_submit() {
         checked: false,
     });
     harness.ok(Event::SetCustomShare {
-        entity_id: bo,
+        member_id: bo,
         input: "6".to_string(),
     });
     harness.ok(Event::Navigate(Screen::GroupSettings));
-    let removal = harness.operation(Event::RemoveLedgerParticipant {
-        ledger_id,
-        entity_id: bo,
+    let removal = harness.operation(Event::RemoveMember {
+        group_id,
+        member_id: bo,
     });
     harness.ack(&removal);
     let vm = harness.view();
@@ -1887,7 +1899,7 @@ fn remove_custom_row_exposes_guidance_and_allows_valid_submit() {
         .editor
         .custom_shares
         .iter()
-        .find(|share| share.entity_id == bo)
+        .find(|share| share.member_id == bo)
         .unwrap();
     assert!(!stale.valid);
     assert_eq!(stale.remove_label, "Remove Bo from the split.");
@@ -1901,7 +1913,7 @@ fn remove_custom_row_exposes_guidance_and_allows_valid_submit() {
     );
     assert!(persist_operations(harness.raw(Event::SubmitExpense)).is_empty());
 
-    harness.ok(Event::RemoveDraftCustomRow { entity_id: bo });
+    harness.ok(Event::RemoveDraftCustomRow { member_id: bo });
     assert!(harness.view().editor.draft_impacts.is_empty());
     let submitted = harness.operation(Event::SubmitExpense);
     assert!(
@@ -1912,7 +1924,7 @@ fn remove_custom_row_exposes_guidance_and_allows_valid_submit() {
             .unwrap()
             .splits
             .iter()
-            .all(|split| split.entity_id != bo)
+            .all(|split| split.member_id != bo)
     );
     harness.ack(&submitted);
 }

@@ -1,6 +1,10 @@
 //! Spec-shaped screen data. The core formats every display string; raw editor
 //! inputs remain raw text in `ExpenseDraft` and are never reconstructed from
 //! these formatted values.
+//!
+//! Projections are Group-scoped: members come from the group's local member
+//! records, the selected identity is per group, and historical names in the
+//! activity feed resolve through the causal index (never from later names).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::str::FromStr;
@@ -12,9 +16,10 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::domain::{
-    Dispute, Entity, EventEnvelope, Expense, ExpenseDraft, Ledger, NavTab, Screen, SplitKind,
+    Dispute, EventEnvelope, Expense, ExpenseDraft, Group, Member, NavTab, Screen, SplitKind,
     SplitMode,
 };
+use crate::replay::CausalIndex;
 use crate::{
     CHECKING_SAVE_OUTCOME, ManagementOperationKind, Model, RemoveBlockReason, RemoveRejection,
     SAVE_ERROR, SAVE_INTEGRITY_ERROR, SAVED_DATA_CHANGED, SaveStaging, SaveState, accounting,
@@ -22,7 +27,7 @@ use crate::{
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct EntityVm {
+pub struct MemberVm {
     pub id: Uuid,
     pub display_name: String,
     pub removed: bool,
@@ -33,7 +38,7 @@ pub struct EntityVm {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct LedgerSummaryVm {
+pub struct GroupSummaryVm {
     pub id: Uuid,
     pub display_name: String,
     pub is_current: bool,
@@ -49,29 +54,14 @@ pub struct LedgerSummaryVm {
     pub secondary_detail: String,
 }
 
-/// A failed on-demand ledger read. The last good ledger remains in `group`;
-/// this typed error lets the frontend offer RetryLedgerLoad without confusing
+/// A failed on-demand group read. The last good group remains in `group`;
+/// this typed error lets the frontend offer RetryGroupLoad without confusing
 /// it with a startup load or a persistence failure.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct LedgerLoadErrorVm {
-    pub ledger_id: Uuid,
+pub struct GroupLoadErrorVm {
+    pub group_id: Uuid,
     #[serde(default)]
     pub message: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ParticipantOptionVm {
-    pub id: Uuid,
-    pub display_name: String,
-    pub checked: bool,
-    #[serde(default)]
-    pub color_index: u8,
-    #[serde(default)]
-    pub is_self: bool,
-    #[serde(default)]
-    pub locked: bool,
-    #[serde(default)]
-    pub label: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -86,7 +76,7 @@ pub struct StagedPersonVm {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DuplicateGroupVm {
     pub name: String,
-    pub matches: Vec<LedgerSummaryVm>,
+    pub matches: Vec<GroupSummaryVm>,
     pub message: String,
     pub open_existing_group: Option<Uuid>,
 }
@@ -95,11 +85,11 @@ pub struct DuplicateGroupVm {
 #[serde(default)]
 pub struct GroupNewVm {
     pub name: String,
-    pub participants: Vec<ParticipantOptionVm>,
+    pub creator_name: String,
     pub staged_people: Vec<StagedPersonVm>,
     pub can_create: bool,
     pub name_error: Option<String>,
-    pub members_error: Option<String>,
+    pub creator_error: Option<String>,
     pub person_error: Option<String>,
     pub duplicate_group: Option<DuplicateGroupVm>,
     pub has_meaningful_draft: bool,
@@ -107,9 +97,6 @@ pub struct GroupNewVm {
     pub members_hint: String,
     pub selection_hint: String,
 }
-
-/// Backwards-compatible name for the original shell projection.
-pub type NewLedgerVm = GroupNewVm;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GroupSettingsMemberVm {
@@ -131,15 +118,14 @@ pub struct GroupSettingsMemberVm {
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GroupSettingsVm {
-    pub group: Option<LedgerSummaryVm>,
+    pub group: Option<GroupSummaryVm>,
     pub rename_value: String,
     pub rename_error: Option<String>,
     pub can_rename: bool,
     pub can_save_rename: bool,
     pub duplicate_group: Option<DuplicateGroupVm>,
     pub members: Vec<GroupSettingsMemberVm>,
-    pub addable_people: Vec<EntityVm>,
-    pub past_members: Vec<EntityVm>,
+    pub past_members: Vec<MemberVm>,
     pub new_person_name: String,
     pub new_person_error: Option<String>,
     pub new_person_consequence: String,
@@ -150,8 +136,8 @@ pub struct ManagementOperationVm {
     pub change_id: Uuid,
     pub kind: ManagementOperationKind,
     pub target_id: Uuid,
-    pub entity_id: Option<Uuid>,
-    pub created_entity_ids: Vec<Uuid>,
+    pub member_id: Option<Uuid>,
+    pub created_member_ids: Vec<Uuid>,
     pub draft_revision: u64,
 }
 
@@ -169,8 +155,8 @@ pub struct ManagementOutcomeVm {
     pub change_id: Uuid,
     pub kind: ManagementOperationKind,
     pub target_id: Uuid,
-    pub entity_id: Option<Uuid>,
-    pub created_entity_ids: Vec<Uuid>,
+    pub member_id: Option<Uuid>,
+    pub created_member_ids: Vec<Uuid>,
     pub draft_revision: u64,
     pub outcome: ManagementOutcome,
 }
@@ -180,7 +166,7 @@ pub enum HeaderKind {
     Owed,
     Owe,
     AllSettled,
-    /// The viewer has no payable balance, but other ledger members do.
+    /// The viewer has no payable balance, but other group members do.
     /// ui-copy has no dedicated string for this case; the core uses
     /// "Your balance is settled" rather than falsely saying "All settled".
     Neutral,
@@ -226,7 +212,7 @@ pub enum BalanceDirection {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BalanceRowVm {
-    pub entity_id: Uuid,
+    pub member_id: Uuid,
     pub name: String,
     pub color_index: u8,
     pub amount_text: String,
@@ -250,7 +236,7 @@ pub struct GroupVm {
     pub id: Uuid,
     pub display_name: String,
     pub currency: String,
-    pub participants: Vec<EntityVm>,
+    pub participants: Vec<MemberVm>,
     pub header: HeaderVm,
     pub disputed: bool,
     pub expenses: Vec<ExpenseRowVm>,
@@ -272,7 +258,7 @@ pub struct ParticipantVm {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CustomShareVm {
-    pub entity_id: Uuid,
+    pub member_id: Uuid,
     pub name: String,
     pub color_index: u8,
     pub input: String,
@@ -298,7 +284,7 @@ pub enum DraftImpactField {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DraftImpactVm {
     pub field: DraftImpactField,
-    pub entity_id: Uuid,
+    pub member_id: Uuid,
     pub name: String,
     pub message: String,
 }
@@ -367,7 +353,7 @@ pub struct SettleVm {
     pub from: Option<Uuid>,
     pub to: Option<Uuid>,
     pub amount_text: String,
-    pub options: Vec<EntityVm>,
+    pub options: Vec<MemberVm>,
     pub currency: String,
     pub error: Option<String>,
     pub blocked: bool,
@@ -419,31 +405,28 @@ pub struct ViewModel {
     pub pending: u32,
     pub error: Option<String>,
     pub load_error: Option<String>,
-    pub ledger_load_error: Option<LedgerLoadErrorVm>,
-    pub loading_ledger: bool,
+    pub group_load_error: Option<GroupLoadErrorVm>,
+    pub loading_group: bool,
     /// Typed recovery projection, independent of the generic error banner.
     pub save_state: SaveState,
     pub save_attempt_id: Option<u64>,
     pub recovery_message: Option<String>,
     pub recovery_action: Option<RecoveryAction>,
     pub can_cancel_save: bool,
-    pub entities: Vec<EntityVm>,
-    pub selected_entity: Option<Uuid>,
-    pub selected_entity_name: String,
+    /// The selected local identity in the current group.
+    pub selected_member: Option<Uuid>,
+    pub selected_member_name: String,
+    /// Whether an identity selection save is in flight (inputs locked).
     #[serde(default)]
-    pub identity_name: String,
+    pub identity_save_pending: bool,
+    pub groups: Vec<GroupSummaryVm>,
+    /// All member records of the current group (active and removed).
     #[serde(default)]
-    pub identity_selection: Option<Uuid>,
-    #[serde(default)]
-    pub identity_inputs_locked: bool,
-    pub ledgers: Vec<LedgerSummaryVm>,
-    pub new_ledger: NewLedgerVm,
+    pub members: Vec<MemberVm>,
     #[serde(default)]
     pub group_new: GroupNewVm,
     #[serde(default)]
     pub group_settings: GroupSettingsVm,
-    #[serde(default)]
-    pub addable_entities: Vec<EntityVm>,
     #[serde(default)]
     pub management_operation: Option<ManagementOperationVm>,
     #[serde(default)]
@@ -467,7 +450,7 @@ pub struct ViewModel {
     /// A draft left by navigating away from the editor. The outer option is
     /// the affordance; the inner option is the editing expense (None = new).
     pub draft_open: Option<Option<Uuid>>,
-    /// All open disputes in the current ledger.
+    /// All open disputes in the current group.
     pub disputes: Vec<DisputeVm>,
     /// Backend-setup form (Screen::BackendSetup).
     #[serde(default)]
@@ -477,7 +460,7 @@ pub struct ViewModel {
     #[serde(default)]
     pub dispute_return_screen: Option<Screen>,
     pub settle: SettleVm,
-    /// Whether a settlement plan was requested for the current ledger.
+    /// Whether a settlement plan was requested for the current group.
     /// Distinguishes "not requested" from "requested but all balances zero".
     #[serde(default)]
     pub settlement_plan_requested: bool,
@@ -490,7 +473,7 @@ pub struct ViewModel {
     #[serde(default)]
     pub settlement_plan_errors: Vec<SettlementPlanErrorVm>,
     /// Group-wide history for the Activity nav tab. `group.activity` is the
-    /// same stable, newest-first data scoped to the open ledger.
+    /// same stable, newest-first data scoped to the open group.
     pub activity: Vec<ActivityVm>,
 }
 
@@ -512,86 +495,64 @@ pub fn avatar_color_index(name: &str) -> u8 {
 }
 
 fn name_of(model: &Model, id: Uuid) -> String {
-    model
-        .entities
-        .iter()
-        .find(|entity| entity.id == id)
-        .map(|entity| entity.display_name.clone())
-        .unwrap_or_else(|| "Unknown member".to_string())
+    model.member_name(id)
 }
 
-fn entity_vm(model: &Model, entity: &Entity) -> EntityVm {
-    EntityVm {
-        id: entity.id,
-        display_name: entity.display_name.clone(),
-        removed: entity.removed,
-        is_selected: model
-            .session
-            .identity_selection
-            .or(model.session.selected_entity)
-            == Some(entity.id),
-        color_index: avatar_color_index(&entity.display_name),
+fn member_vm(model: &Model, group_id: Uuid, member: &Member) -> MemberVm {
+    MemberVm {
+        id: member.id,
+        display_name: member.display_name.clone(),
+        removed: member.removed,
+        is_selected: model.session.identities.get(&group_id) == Some(&member.id),
+        color_index: avatar_color_index(&member.display_name),
         action_label: String::new(),
     }
 }
 
-fn active_participants(model: &Model, ledger_id: Uuid) -> Vec<Uuid> {
+fn active_members(model: &Model, group_id: Uuid) -> Vec<Uuid> {
     model
-        .ledgers
-        .iter()
-        .find(|ledger| ledger.id == ledger_id)
-        .map(|ledger| {
-            ledger
-                .participants
-                .iter()
-                .copied()
-                .filter(|id| {
-                    model
-                        .entities
-                        .iter()
-                        .any(|entity| entity.id == *id && !entity.removed)
-                })
-                .collect()
-        })
+        .group(group_id)
+        .map(|group| group.active_member_ids())
         .unwrap_or_default()
 }
 
-fn member_names(model: &Model, ledger: &Ledger) -> Vec<String> {
+fn member_names(model: &Model, group: &Group) -> Vec<String> {
     let mut seen = BTreeSet::new();
-    active_participants(model, ledger.id)
+    group
+        .active_member_ids()
         .into_iter()
         .filter(|id| seen.insert(*id))
         .map(|id| name_of(model, id))
         .collect()
 }
 
-fn creation_envelope(model: &Model, ledger_id: Uuid) -> Option<&EventEnvelope> {
+fn creation_envelope(model: &Model, group_id: Uuid) -> Option<&EventEnvelope> {
     model.session.history.iter().find(|envelope| {
         matches!(
             &envelope.payload,
-            crate::domain::DomainEvent::LedgerCreated { ledger } if ledger.id == ledger_id
+            crate::domain::DomainEvent::GroupCreated { group_id: id, .. } if *id == group_id
         )
     })
 }
 
-fn ledger_summary(model: &Model, ledger: &Ledger) -> LedgerSummaryVm {
-    let is_current = model.session.current_ledger == Some(ledger.id);
-    let member_summary = member_names(model, ledger).join(" · ");
-    let creation = creation_envelope(model, ledger.id);
+fn group_summary(model: &Model, group: &Group) -> GroupSummaryVm {
+    let is_current = model.session.current_group == Some(group.id);
+    let member_summary = member_names(model, group).join(" · ");
+    let creation = creation_envelope(model, group.id);
     let creation_detail =
         creation.map(|envelope| format!("{} UTC", envelope.at.format("%b %-d, %Y · %H:%M:%S%.f")));
     let name_collision = model
-        .ledgers
+        .groups
         .iter()
-        .filter(|candidate| candidate.display_name == ledger.display_name)
+        .filter(|candidate| candidate.display_name == group.display_name)
         .count()
         > 1;
     let timestamp_collision = creation.is_some_and(|envelope| {
         model
-            .ledgers
+            .groups
             .iter()
             .filter(|candidate| {
-                candidate.id != ledger.id && candidate.display_name == ledger.display_name
+                candidate.id != group.id && candidate.display_name == group.display_name
             })
             .any(|candidate| {
                 creation_envelope(model, candidate.id).is_some_and(|other| other.at == envelope.at)
@@ -604,12 +565,11 @@ fn ledger_summary(model: &Model, ledger: &Ledger) -> LedgerSummaryVm {
                 .history
                 .iter()
                 .filter(|envelope| match &envelope.payload {
-                    crate::domain::DomainEvent::LedgerCreated { ledger: created } => {
-                        model.ledgers.iter().any(|candidate| {
-                            candidate.id == created.id
-                                && candidate.display_name == ledger.display_name
-                        })
-                    }
+                    crate::domain::DomainEvent::GroupCreated {
+                        group_id: created, ..
+                    } => model.groups.iter().any(|candidate| {
+                        candidate.id == *created && candidate.display_name == group.display_name
+                    }),
                     _ => false,
                 })
                 .position(|envelope| envelope.id == target.id)
@@ -630,19 +590,19 @@ fn ledger_summary(model: &Model, ledger: &Ledger) -> LedgerSummaryVm {
             secondary.push(format!("Creation {ordinal}"));
         }
     }
-    LedgerSummaryVm {
-        id: ledger.id,
-        display_name: ledger.display_name.clone(),
+    GroupSummaryVm {
+        id: group.id,
+        display_name: group.display_name.clone(),
         is_current,
         accessible_label: if is_current {
-            format!("Current group: {}", ledger.display_name)
+            format!("Current group: {}", group.display_name)
         } else {
-            format!("Choose group: {}", ledger.display_name)
+            format!("Choose group: {}", group.display_name)
         },
         detail_label: if member_summary.is_empty() {
-            format!("{}.", ledger.display_name)
+            format!("{}.", group.display_name)
         } else {
-            format!("{}. {member_summary}.", ledger.display_name)
+            format!("{}. {member_summary}.", group.display_name)
         },
         creation_detail,
         secondary_detail: secondary.join(" · "),
@@ -676,65 +636,40 @@ fn expense_summary(expense: &Expense) -> String {
 }
 
 struct LocatedActivity {
-    ledger_id: Option<Uuid>,
+    group_id: Uuid,
     row: ActivityVm,
 }
 
 /// Build history in storage/append order, then reverse it. Device timestamps
-/// never decide activity order (docs/spec/history.md). The forward scan also
-/// supplies the record→ledger map and last expense payload needed by deletions,
-/// whose event payload intentionally carries only an expense ID.
-fn activity_entries(model: &Model) -> Vec<LocatedActivity> {
+/// never decide activity order (docs/spec/history.md). Actor and member names
+/// resolve through the causal index: the recorded name in each event's own
+/// causal context, never a later name.
+fn activity_entries(model: &Model, index: &CausalIndex) -> Vec<LocatedActivity> {
     let mut rows = Vec::new();
-    let mut record_ledgers: HashMap<Uuid, Uuid> = HashMap::new();
     let mut last_expenses: HashMap<Uuid, Expense> = HashMap::new();
-    let mut historical_names: HashMap<Uuid, String> = HashMap::new();
 
     for envelope in &model.session.history {
-        let EventEnvelope {
-            id, payload, by, ..
-        } = envelope;
-        let record_id = payload.record_id();
-        let direct_ledger = payload.ledger_id();
-        let ledger_id = direct_ledger
-            .or_else(|| record_id.and_then(|record| record_ledgers.get(&record).copied()));
-        let historical_name = |id: Uuid| {
-            historical_names
-                .get(&id)
-                .cloned()
-                .unwrap_or_else(|| name_of(model, id))
-        };
-        let actor = match payload {
-            crate::domain::DomainEvent::EntityAdded { entity } if entity.id == *by => {
-                entity.display_name.clone()
-            }
-            _ => historical_name(*by),
-        };
+        let actor = index.actor_name(envelope);
+        let name = |id: Uuid| index.member_name(envelope, id);
 
         // Expense verbs follow ui-copy (added/updated/deleted). Non-expense
-        // rows use explicit object copy: settlements are "settled", ledgers
+        // rows use explicit object copy: settlements are "settled", groups
         // are "created"/"renamed", and membership changes say "member …".
-        let (verb, summary) = match payload {
-            crate::domain::DomainEvent::EntityAdded { entity } => {
-                ("member added", entity.display_name.clone())
+        let (verb, summary) = match &envelope.payload {
+            crate::domain::DomainEvent::GroupCreated { display_name, .. } => {
+                ("created", display_name.clone())
             }
-            crate::domain::DomainEvent::EntityRenamed {
-                new_display_name, ..
-            } => ("member renamed", new_display_name.clone()),
-            crate::domain::DomainEvent::EntityRemoved { entity_id } => {
-                ("member removed", historical_name(*entity_id))
+            crate::domain::DomainEvent::GroupRenamed { display_name } => {
+                ("renamed", display_name.clone())
             }
-            crate::domain::DomainEvent::LedgerCreated { ledger } => {
-                ("created", ledger.display_name.clone())
+            crate::domain::DomainEvent::MemberAdded { display_name, .. } => {
+                ("member added", display_name.clone())
             }
-            crate::domain::DomainEvent::LedgerRenamed {
-                new_display_name, ..
-            } => ("renamed", new_display_name.clone()),
-            crate::domain::DomainEvent::LedgerParticipantAdded { entity_id, .. } => {
-                ("member added", historical_name(*entity_id))
+            crate::domain::DomainEvent::MemberRenamed { display_name, .. } => {
+                ("member renamed", display_name.clone())
             }
-            crate::domain::DomainEvent::LedgerParticipantRemoved { entity_id, .. } => {
-                ("member removed", historical_name(*entity_id))
+            crate::domain::DomainEvent::MemberRemoved { member_id } => {
+                ("member removed", name(*member_id))
             }
             crate::domain::DomainEvent::ExpenseCreated { expense } => {
                 ("added", expense_summary(expense))
@@ -749,42 +684,57 @@ fn activity_entries(model: &Model) -> Vec<LocatedActivity> {
                     .map(expense_summary)
                     .unwrap_or_else(|| "Expense".to_string()),
             ),
+            crate::domain::DomainEvent::ExpenseResolved {
+                expense_id,
+                outcome,
+            } => match outcome {
+                crate::domain::ResolutionOutcome::Replacement { expense } => {
+                    ("updated", expense_summary(expense))
+                }
+                crate::domain::ResolutionOutcome::Deletion => (
+                    "deleted",
+                    last_expenses
+                        .get(expense_id)
+                        .map(expense_summary)
+                        .unwrap_or_else(|| "Expense".to_string()),
+                ),
+            },
             crate::domain::DomainEvent::SettlementRecorded { settlement } => (
                 "settled",
                 format!(
                     "{} → {} · {}",
-                    historical_name(settlement.from),
-                    historical_name(settlement.to),
-                    plain_amount(&settlement.amount, &settlement.currency)
+                    name(settlement.from),
+                    name(settlement.to),
+                    plain_amount(
+                        &settlement.obligation_amount,
+                        &settlement.obligation_currency
+                    )
                 ),
             ),
         };
         let row = ActivityVm {
-            version: *id,
+            version: envelope.id,
             text: format!("{actor} · {verb} · {summary}"),
             actor,
             verb: verb.to_string(),
             summary,
-            // Sync/pending bookkeeping arrives with the sync milestone.
+            // Sync/pending bookkeeping arrives with the sync report.
             pending: false,
         };
-        rows.push(LocatedActivity { ledger_id, row });
+        rows.push(LocatedActivity {
+            group_id: envelope.group_id,
+            row,
+        });
 
-        if let (Some(record), Some(ledger)) = (record_id, direct_ledger) {
-            record_ledgers.insert(record, ledger);
-        }
-        match payload {
-            crate::domain::DomainEvent::EntityAdded { entity } => {
-                historical_names.insert(entity.id, entity.display_name.clone());
-            }
-            crate::domain::DomainEvent::EntityRenamed {
-                entity_id,
-                new_display_name,
-            } => {
-                historical_names.insert(*entity_id, new_display_name.clone());
-            }
+        match &envelope.payload {
             crate::domain::DomainEvent::ExpenseCreated { expense }
             | crate::domain::DomainEvent::ExpenseUpdated { expense, .. } => {
+                last_expenses.insert(expense.id, expense.clone());
+            }
+            crate::domain::DomainEvent::ExpenseResolved {
+                outcome: crate::domain::ResolutionOutcome::Replacement { expense },
+                ..
+            } => {
                 last_expenses.insert(expense.id, expense.clone());
             }
             _ => {}
@@ -795,8 +745,8 @@ fn activity_entries(model: &Model) -> Vec<LocatedActivity> {
     rows
 }
 
-fn expense_row(model: &Model, expense: &Expense) -> ExpenseRowVm {
-    let your_share = model.session.selected_entity.map(|viewer| {
+fn expense_row(model: &Model, group_id: Uuid, expense: &Expense) -> ExpenseRowVm {
+    let your_share = model.selected_identity(group_id).map(|viewer| {
         let own_share = accounting::share_of(expense, viewer);
         let (kind, verb, exact) = if expense.paid_by == viewer {
             // Payer and split membership are independent: a payer outside the
@@ -831,10 +781,10 @@ fn expense_row(model: &Model, expense: &Expense) -> ExpenseRowVm {
     }
 }
 
-fn balance_rows(model: &Model, ledger: &Ledger, currency: &str) -> Vec<BalanceRowVm> {
-    let exact = accounting::exact_balances(ledger.id, &model.expenses, &model.settlements);
+fn balance_rows(model: &Model, group: &Group, currency: &str) -> Vec<BalanceRowVm> {
+    let exact = accounting::exact_balances(group.id, &model.expenses, &model.settlements);
     let payable = accounting::payable_balances(&exact, currency);
-    let mut ids = ledger.participants.clone();
+    let mut ids = group.active_member_ids();
     let mut referenced: Vec<Uuid> = exact
         .keys()
         .filter(|(_, cur)| cur == currency)
@@ -845,10 +795,10 @@ fn balance_rows(model: &Model, ledger: &Ledger, currency: &str) -> Vec<BalanceRo
     ids.extend(referenced);
 
     ids.into_iter()
-        .map(|entity_id| {
+        .map(|member_id| {
             let cents = payable
                 .iter()
-                .find(|(id, _)| *id == entity_id)
+                .find(|(id, _)| *id == member_id)
                 .map(|(_, cents)| cents.clone())
                 .unwrap_or_else(|| BigInt::from(0));
             let number = accounting::format_cents_bigint(&cents);
@@ -862,9 +812,9 @@ fn balance_rows(model: &Model, ledger: &Ledger, currency: &str) -> Vec<BalanceRo
                 Sign::Minus => BalanceDirection::Negative,
                 Sign::NoSign => BalanceDirection::Neutral,
             };
-            let name = name_of(model, entity_id);
+            let name = name_of(model, member_id);
             BalanceRowVm {
-                entity_id,
+                member_id,
                 color_index: avatar_color_index(&name),
                 name,
                 amount_text,
@@ -874,18 +824,17 @@ fn balance_rows(model: &Model, ledger: &Ledger, currency: &str) -> Vec<BalanceRo
         .collect()
 }
 
-fn header(model: &Model, ledger: &Ledger, currency: &str, disputed: bool) -> HeaderVm {
+fn header(model: &Model, group: &Group, currency: &str, disputed: bool) -> HeaderVm {
     if disputed {
         return HeaderVm {
             kind: HeaderKind::Hidden,
             text: "Balances are hidden while a conflict is open".to_string(),
         };
     }
-    let exact = accounting::exact_balances(ledger.id, &model.expenses, &model.settlements);
+    let exact = accounting::exact_balances(group.id, &model.expenses, &model.settlements);
     let payable = accounting::payable_balances(&exact, currency);
     let cents = model
-        .session
-        .selected_entity
+        .selected_identity(group.id)
         .and_then(|viewer| {
             payable
                 .iter()
@@ -927,43 +876,42 @@ fn header(model: &Model, ledger: &Ledger, currency: &str, disputed: bool) -> Hea
 
 fn build_group(
     model: &Model,
-    ledger: &Ledger,
+    group: &Group,
     disputed: bool,
     activity: &[LocatedActivity],
 ) -> GroupVm {
-    let currency = validation::ledger_currency(model, ledger.id);
+    let currency = validation::group_currency(model, group.id);
     let mut expenses: Vec<&Expense> = model
         .expenses
         .iter()
-        .filter(|expense| expense.ledger_id == ledger.id)
+        .filter(|expense| expense.group_id == group.id)
         .collect();
     expenses.sort_by(|a, b| b.datetime.cmp(&a.datetime).then_with(|| a.id.cmp(&b.id)));
-    let participants = ledger
-        .participants
+    let participants = group
+        .members
         .iter()
-        .filter_map(|id| model.entities.iter().find(|entity| entity.id == *id))
-        .filter(|entity| !entity.removed)
-        .map(|entity| entity_vm(model, entity))
+        .filter(|member| !member.removed)
+        .map(|member| member_vm(model, group.id, member))
         .collect();
     GroupVm {
-        id: ledger.id,
-        display_name: ledger.display_name.clone(),
-        header: header(model, ledger, &currency, disputed),
+        id: group.id,
+        display_name: group.display_name.clone(),
+        header: header(model, group, &currency, disputed),
         currency: currency.clone(),
         participants,
         disputed,
         expenses: expenses
             .into_iter()
-            .map(|expense| expense_row(model, expense))
+            .map(|expense| expense_row(model, group.id, expense))
             .collect(),
         balances: if disputed {
             Vec::new()
         } else {
-            balance_rows(model, ledger, &currency)
+            balance_rows(model, group, &currency)
         },
         activity: activity
             .iter()
-            .filter(|entry| entry.ledger_id == Some(ledger.id))
+            .filter(|entry| entry.group_id == group.id)
             .map(|entry| entry.row.clone())
             .collect(),
     }
@@ -1169,14 +1117,14 @@ fn build_editor(model: &Model) -> EditorVm {
     let draft = &model.session.draft;
     let mut participants = model
         .session
-        .current_ledger
-        .map(|ledger_id| active_participants(model, ledger_id))
+        .current_group
+        .map(|group_id| active_members(model, group_id))
         .unwrap_or_default();
     let mut seen = BTreeSet::new();
     participants.retain(|id| seen.insert(*id));
     let active: HashSet<Uuid> = participants.iter().copied().collect();
-    let matches_group = model.session.draft_ledger.is_some()
-        && model.session.draft_ledger == model.session.current_ledger;
+    let matches_group = model.session.draft_group.is_some()
+        && model.session.draft_group == model.session.current_group;
     let invalid = |id: Uuid| matches_group && !active.contains(&id);
     let impact_copy = |field: DraftImpactField, name: &str| match field {
         DraftImpactField::Payer => {
@@ -1229,8 +1177,8 @@ fn build_editor(model: &Model) -> EditorVm {
 
     let mut custom_ids = participants.clone();
     for share in &draft.custom {
-        if !custom_ids.contains(&share.entity_id) {
-            custom_ids.push(share.entity_id);
+        if !custom_ids.contains(&share.member_id) {
+            custom_ids.push(share.member_id);
         }
     }
     let custom_shares = custom_ids
@@ -1240,12 +1188,12 @@ fn build_editor(model: &Model) -> EditorVm {
             let input = draft
                 .custom
                 .iter()
-                .find(|share| share.entity_id == *id)
+                .find(|share| share.member_id == *id)
                 .map(|share| share.input.clone())
                 .unwrap_or_default();
             let show_impact = invalid(*id);
             CustomShareVm {
-                entity_id: *id,
+                member_id: *id,
                 color_index: avatar_color_index(&name),
                 impact: show_impact.then(|| impact_copy(DraftImpactField::CustomShare, &name)),
                 remove_label: if invalid(*id) {
@@ -1265,7 +1213,7 @@ fn build_editor(model: &Model) -> EditorVm {
         let name = name_of(model, id);
         draft_impacts.push(DraftImpactVm {
             field: DraftImpactField::Payer,
-            entity_id: id,
+            member_id: id,
             message: impact_copy(DraftImpactField::Payer, &name),
             name,
         });
@@ -1274,16 +1222,16 @@ fn build_editor(model: &Model) -> EditorVm {
         let name = name_of(model, id);
         draft_impacts.push(DraftImpactVm {
             field: DraftImpactField::EqualSelection,
-            entity_id: id,
+            member_id: id,
             message: impact_copy(DraftImpactField::EqualSelection, &name),
             name,
         });
     }
-    for share in draft.custom.iter().filter(|share| invalid(share.entity_id)) {
-        let name = name_of(model, share.entity_id);
+    for share in draft.custom.iter().filter(|share| invalid(share.member_id)) {
+        let name = name_of(model, share.member_id);
         draft_impacts.push(DraftImpactVm {
             field: DraftImpactField::CustomShare,
-            entity_id: share.entity_id,
+            member_id: share.member_id,
             message: impact_copy(DraftImpactField::CustomShare, &name),
             name,
         });
@@ -1347,7 +1295,7 @@ fn build_editor(model: &Model) -> EditorVm {
     }
 }
 
-fn dispute_vm(model: &Model, dispute: &Dispute) -> DisputeVm {
+fn dispute_vm(model: &Model, index: &CausalIndex, dispute: &Dispute) -> DisputeVm {
     DisputeVm {
         expense_id: dispute.expense_id,
         picked: dispute.picked,
@@ -1355,7 +1303,22 @@ fn dispute_vm(model: &Model, dispute: &Dispute) -> DisputeVm {
             .choices
             .iter()
             .map(|choice| {
-                let author_name = name_of(model, choice.author);
+                // The author's recorded name in the version's own causal
+                // context; fall back to the current record name, then the
+                // stable actor string.
+                let author_name = choice
+                    .change_id
+                    .and_then(|change_id| {
+                        Uuid::parse_str(&choice.author).ok().and_then(|author| {
+                            index.historical_member_name(dispute.group_id, author, change_id)
+                        })
+                    })
+                    .or_else(|| {
+                        Uuid::parse_str(&choice.author)
+                            .ok()
+                            .map(|author| name_of(model, author))
+                    })
+                    .unwrap_or_else(|| choice.author.clone());
                 let (summary, amount_text) = match &choice.expense {
                     Some(expense) => (
                         expense.description.clone(),
@@ -1377,37 +1340,45 @@ fn dispute_vm(model: &Model, dispute: &Dispute) -> DisputeVm {
 }
 
 fn build_settle(model: &Model) -> SettleVm {
-    let current = model.session.current_ledger;
+    let current = model.session.current_group;
     let options = current
-        .map(|ledger_id| active_participants(model, ledger_id))
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|id| model.entities.iter().find(|entity| entity.id == *id))
-        .map(|entity| entity_vm(model, entity))
-        .collect();
+        .map(|group_id| {
+            model
+                .group(group_id)
+                .map(|group| {
+                    group
+                        .members
+                        .iter()
+                        .filter(|member| !member.removed)
+                        .map(|member| member_vm(model, group_id, member))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
     SettleVm {
         from: model.session.settle.from,
         to: model.session.settle.to,
         amount_text: model.session.settle.amount_text.clone(),
         options,
         currency: current
-            .map(|ledger_id| validation::ledger_currency(model, ledger_id))
+            .map(|group_id| validation::group_currency(model, group_id))
             .unwrap_or_else(|| "EUR".to_string()),
         error: model.session.settle.error.clone(),
-        blocked: current.is_some_and(|ledger_id| {
+        blocked: current.is_some_and(|group_id| {
             model
-                .session
                 .disputes
                 .iter()
-                .any(|dispute| dispute.ledger_id == ledger_id)
+                .chain(model.session.fixture_disputes.iter())
+                .any(|dispute| dispute.group_id == group_id)
         }),
     }
 }
 
 fn build_settlement_plans(model: &Model) -> Vec<SettlementPlanVm> {
-    // Only project plans that belong to the current ledger. Plans from a
-    // previous ledger must not be shown after a ledger switch.
-    if model.session.settlement_plans_ledger != model.session.current_ledger {
+    // Only project plans that belong to the current group. Plans from a
+    // previous group must not be shown after a group switch.
+    if model.session.settlement_plans_group != model.session.current_group {
         return Vec::new();
     }
     model
@@ -1432,7 +1403,7 @@ fn build_settlement_plans(model: &Model) -> Vec<SettlementPlanVm> {
 }
 
 fn build_settlement_plan_errors(model: &Model) -> Vec<SettlementPlanErrorVm> {
-    if model.session.settlement_plans_ledger != model.session.current_ledger {
+    if model.session.settlement_plans_group != model.session.current_group {
         return Vec::new();
     }
     model
@@ -1449,17 +1420,17 @@ fn build_settlement_plan_errors(model: &Model) -> Vec<SettlementPlanErrorVm> {
 fn duplicate_group(
     model: &Model,
     name: &str,
-    exclude_ledger: Option<Uuid>,
+    exclude_group: Option<Uuid>,
 ) -> Option<DuplicateGroupVm> {
     let name = name.trim();
     if name.is_empty() {
         return None;
     }
-    let matches: Vec<LedgerSummaryVm> = model
-        .ledgers
+    let matches: Vec<GroupSummaryVm> = model
+        .groups
         .iter()
-        .filter(|ledger| Some(ledger.id) != exclude_ledger && ledger.display_name == name)
-        .map(|ledger| ledger_summary(model, ledger))
+        .filter(|group| Some(group.id) != exclude_group && group.display_name == name)
+        .map(|group| group_summary(model, group))
         .collect();
     if matches.is_empty() {
         return None;
@@ -1473,72 +1444,21 @@ fn duplicate_group(
 }
 
 fn build_group_new(model: &Model) -> GroupNewVm {
-    let draft = &model.session.new_ledger;
-    let self_id = model.session.selected_entity.filter(|id| {
-        model
-            .entities
-            .iter()
-            .any(|entity| entity.id == *id && !entity.removed)
-    });
-    let mut entities: Vec<&Entity> = model
-        .entities
-        .iter()
-        .filter(|entity| !entity.removed)
-        .collect();
-    // Stable sort: self first, then directory order.
-    entities.sort_by_key(|entity| Some(entity.id) != self_id);
-    let participants = entities
-        .iter()
-        .map(|entity| {
-            let is_self = Some(entity.id) == self_id;
-            ParticipantOptionVm {
-                id: entity.id,
-                display_name: entity.display_name.clone(),
-                label: if is_self {
-                    format!("{} (you)", entity.display_name)
-                } else {
-                    entity.display_name.clone()
-                },
-                checked: is_self || draft.participants.contains(&entity.id),
-                color_index: avatar_color_index(&entity.display_name),
-                is_self,
-                locked: is_self,
-            }
-        })
-        .collect::<Vec<_>>();
-    let unique_participants: BTreeSet<Uuid> = draft.participants.iter().copied().collect();
-    let participants_valid = self_id.is_some_and(|id| draft.participants.contains(&id))
-        && !draft.participants.is_empty()
-        && unique_participants.len() == draft.participants.len()
-        && draft.participants.iter().all(|id| {
-            model
-                .entities
-                .iter()
-                .any(|entity| entity.id == *id && !entity.removed)
-        });
+    let draft = &model.session.new_group;
     let staged_valid = draft
         .staged_people
         .iter()
         .filter(|person| person.selected)
-        .all(|person| {
-            validation::validate_staged_person_name(
-                model,
-                None,
-                &crate::staged_people_for_name_check(model, true),
-                &person.name,
-                Some(person.temp_id),
-            )
-            .is_ok()
-        });
+        .all(|person| !person.name.trim().is_empty());
     let can_create = !draft.name.trim().is_empty()
-        && participants_valid
+        && !draft.creator_name.trim().is_empty()
         && staged_valid
         && draft.person_error.is_none()
         && !save_unresolved(model);
-    let has_meaningful_draft = draft.is_meaningful(model.session.selected_entity);
+    let has_meaningful_draft = draft.is_meaningful();
     GroupNewVm {
         name: draft.name.clone(),
-        participants,
+        creator_name: draft.creator_name.clone(),
         staged_people: draft
             .staged_people
             .iter()
@@ -1553,8 +1473,8 @@ fn build_group_new(model: &Model) -> GroupNewVm {
         can_create,
         name_error: (draft.show_errors && draft.name.trim().is_empty())
             .then(|| "Enter a group name.".to_string()),
-        members_error: (draft.show_errors && !participants_valid)
-            .then(|| "Select at least one member.".to_string()),
+        creator_error: (draft.show_errors && draft.creator_name.trim().is_empty())
+            .then(|| "Enter your name.".to_string()),
         person_error: draft.person_error.clone(),
         duplicate_group: duplicate_group(model, &draft.name, None),
         has_meaningful_draft,
@@ -1564,22 +1484,22 @@ fn build_group_new(model: &Model) -> GroupNewVm {
             "New group"
         }
         .to_string(),
-        members_hint: "Choose who shares expenses in this group.".to_string(),
+        members_hint: "You are added as the first member; add others after creation.".to_string(),
         selection_hint: "Only selected new people are saved when you create the group.".to_string(),
     }
 }
 
-fn removal_draft_warning(model: &Model, ledger_id: Uuid, entity_id: Uuid) -> String {
-    if model.session.draft_open.is_none() || model.session.draft_ledger != Some(ledger_id) {
+fn removal_draft_warning(model: &Model, group_id: Uuid, member_id: Uuid) -> String {
+    if model.session.draft_open.is_none() || model.session.draft_group != Some(group_id) {
         return String::new();
     }
     let draft = &model.session.draft;
-    let affected = draft.paid_by == Some(entity_id)
-        || draft.split_among.contains(&entity_id)
+    let affected = draft.paid_by == Some(member_id)
+        || draft.split_among.contains(&member_id)
         || draft
             .custom
             .iter()
-            .any(|share| share.entity_id == entity_id);
+            .any(|share| share.member_id == member_id);
     if affected {
         "You'll need to update an unfinished expense.".to_string()
     } else {
@@ -1588,24 +1508,25 @@ fn removal_draft_warning(model: &Model, ledger_id: Uuid, entity_id: Uuid) -> Str
 }
 
 fn build_group_settings(model: &Model) -> GroupSettingsVm {
-    let Some(ledger) = model
+    let Some(group) = model
         .session
-        .current_ledger
-        .and_then(|id| model.ledgers.iter().find(|ledger| ledger.id == id))
+        .current_group
+        .and_then(|id| model.group(id))
         .cloned()
     else {
         return GroupSettingsVm::default();
     };
-    let mut member_ids: Vec<Uuid> = active_participants(model, ledger.id);
+    let self_id = model.session.identities.get(&group.id).copied();
+    let mut member_ids = group.active_member_ids();
     let mut seen = BTreeSet::new();
     member_ids.retain(|id| seen.insert(*id));
-    member_ids.sort_by_key(|id| Some(*id) != model.session.selected_entity);
+    member_ids.sort_by_key(|id| Some(*id) != self_id);
     let members = member_ids
         .iter()
         .map(|id| {
             let name = name_of(model, *id);
-            let is_self = model.session.selected_entity == Some(*id);
-            let reason = remove_block_reason(model, ledger.id, *id);
+            let is_self = self_id == Some(*id);
+            let reason = remove_block_reason(model, group.id, *id);
             GroupSettingsMemberVm {
                 id: *id,
                 label: if is_self {
@@ -1620,71 +1541,28 @@ fn build_group_settings(model: &Model) -> GroupSettingsVm {
                 removal_reason: reason,
                 removal_reason_text: reason
                     .map(|reason| validation::remove_block_reason_copy(reason, &name)),
-                removal_scope: format!("This removes {name} from {} only.", ledger.display_name),
+                removal_scope: format!("This removes {name} from {} only.", group.display_name),
                 manage_label: format!("Manage {name}"),
-                remove_label: format!("Remove {name} from {}", ledger.display_name),
-                draft_warning: removal_draft_warning(model, ledger.id, *id),
+                remove_label: format!("Remove {name} from {}", group.display_name),
+                draft_warning: removal_draft_warning(model, group.id, *id),
             }
         })
         .collect();
-    let addable_people = model
-        .entities
+    let past_members = group
+        .members
         .iter()
-        .filter(|entity| !entity.removed && !ledger.participants.contains(&entity.id))
-        .map(|entity| {
-            let mut vm = entity_vm(model, entity);
-            vm.action_label = format!("Add {} to {}", entity.display_name, ledger.display_name);
-            vm
-        })
+        .filter(|member| member.removed)
+        .map(|member| member_vm(model, group.id, member))
         .collect::<Vec<_>>();
-
-    let mut past_ids = Vec::new();
-    let mut past_seen = BTreeSet::new();
-    let mut push_past = |id: Uuid| {
-        if model
-            .entities
-            .iter()
-            .any(|entity| entity.id == id && entity.removed)
-            && past_seen.insert(id)
-        {
-            past_ids.push(id);
-        }
-    };
-    for id in &ledger.participants {
-        push_past(*id);
-    }
-    for expense in model
-        .expenses
-        .iter()
-        .filter(|expense| expense.ledger_id == ledger.id)
-    {
-        push_past(expense.paid_by);
-        for split in &expense.splits {
-            push_past(split.entity_id);
-        }
-    }
-    for settlement in model
-        .settlements
-        .iter()
-        .filter(|settlement| settlement.ledger_id == ledger.id)
-    {
-        push_past(settlement.from);
-        push_past(settlement.to);
-    }
-    let past_members = past_ids
-        .iter()
-        .filter_map(|id| model.entities.iter().find(|entity| entity.id == *id))
-        .map(|entity| entity_vm(model, entity))
-        .collect();
-    let new_person_here = model.session.add_person_ledger == Some(ledger.id);
-    let rename_here = model.session.rename_ledger == Some(ledger.id);
+    let new_person_here = model.session.add_person_group == Some(group.id);
+    let rename_here = model.session.rename_group == Some(group.id);
     let rename_value = if rename_here {
         model.session.rename_name.clone()
     } else {
-        ledger.display_name.clone()
+        group.display_name.clone()
     };
     let rename_changed =
-        !rename_value.trim().is_empty() && rename_value.trim() != ledger.display_name;
+        !rename_value.trim().is_empty() && rename_value.trim() != group.display_name;
     let new_person_name = if new_person_here {
         model.session.add_person_name.clone()
     } else {
@@ -1694,25 +1572,24 @@ fn build_group_settings(model: &Model) -> GroupSettingsVm {
         model.session.save_state == SaveState::Idle && model.session.active_save.is_none();
     let new_person_consequence = if new_person_name.trim().is_empty() {
         format!(
-            "This adds a new person to {}. You can add them to other groups later.",
-            ledger.display_name
+            "This adds a new member to {}. Membership is local to this group.",
+            group.display_name
         )
     } else {
         format!(
-            "This adds {} to {}. You can add them to other groups later.",
+            "This adds {} to {}. Membership is local to this group.",
             new_person_name.trim(),
-            ledger.display_name
+            group.display_name
         )
     };
     GroupSettingsVm {
-        group: Some(ledger_summary(model, &ledger)),
-        duplicate_group: duplicate_group(model, &rename_value, Some(ledger.id)),
+        group: Some(group_summary(model, &group)),
+        duplicate_group: duplicate_group(model, &rename_value, Some(group.id)),
         rename_value,
         rename_error: model.session.rename_error.clone(),
         can_rename: management_idle,
         can_save_rename: rename_changed && management_idle,
         members,
-        addable_people,
         past_members,
         new_person_name,
         new_person_error: if new_person_here {
@@ -1725,45 +1602,56 @@ fn build_group_settings(model: &Model) -> GroupSettingsVm {
 }
 
 pub fn build(model: &Model) -> ViewModel {
-    // Identity gate: without a selected identity we show onboarding — unless
-    // the shell booted us into backend setup (no app-state yet).
-    let screen = if model.session.selected_entity.is_none()
-        && model.session.screen != Screen::BackendSetup
+    // Identity gate: a current group without a selected local identity shows
+    // onboarding (pick who you are in this group) — unless the shell booted
+    // us into backend setup (no app-state yet). First run has no current
+    // group yet, so the new-group flow stays reachable.
+    let screen = if model.session.screen != Screen::BackendSetup
+        && model
+            .session
+            .current_group
+            .is_some_and(|group_id| !model.session.identities.contains_key(&group_id))
     {
         Screen::Onboarding
     } else {
         model.session.screen
     };
-    let entities: Vec<EntityVm> = model
-        .entities
+    let groups = model
+        .groups
         .iter()
-        .map(|entity| entity_vm(model, entity))
-        .collect();
-    let ledgers = model
-        .ledgers
-        .iter()
-        .map(|ledger| ledger_summary(model, ledger))
+        .map(|group| group_summary(model, group))
         .collect::<Vec<_>>();
-    let disputes = model
+    let members = model
         .session
-        .current_ledger
-        .map(|ledger_id| {
-            model
-                .session
-                .disputes
+        .current_group
+        .and_then(|group_id| model.group(group_id))
+        .map(|group| {
+            group
+                .members
                 .iter()
-                .filter(|dispute| dispute.ledger_id == ledger_id)
-                .map(|dispute| dispute_vm(model, dispute))
+                .map(|member| member_vm(model, group.id, member))
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    let located_activity = activity_entries(model);
-    let group = model.session.current_ledger.and_then(|ledger_id| {
+    let index = CausalIndex::new(&model.session.history);
+    let disputes = model
+        .session
+        .current_group
+        .map(|group_id| {
+            model
+                .disputes
+                .iter()
+                .chain(model.session.fixture_disputes.iter())
+                .filter(|dispute| dispute.group_id == group_id)
+                .map(|dispute| dispute_vm(model, &index, dispute))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let located_activity = activity_entries(model, &index);
+    let group = model.session.current_group.and_then(|group_id| {
         model
-            .ledgers
-            .iter()
-            .find(|ledger| ledger.id == ledger_id)
-            .map(|ledger| build_group(model, ledger, !disputes.is_empty(), &located_activity))
+            .group(group_id)
+            .map(|group| build_group(model, group, !disputes.is_empty(), &located_activity))
     });
     let dispute_review = if screen == Screen::Dispute {
         model.session.reviewing_dispute.and_then(|expense_id| {
@@ -1775,15 +1663,15 @@ pub fn build(model: &Model) -> ViewModel {
     } else {
         None
     };
-    let selected_entity_name = model
+    let selected_member = model
         .session
-        .selected_entity
+        .current_group
+        .and_then(|group_id| model.session.identities.get(&group_id).copied());
+    let selected_member_name = selected_member
         .map(|id| name_of(model, id))
         .unwrap_or_default();
     let group_new = build_group_new(model);
-    let new_ledger = group_new.clone();
     let group_settings = build_group_settings(model);
-    let addable_entities = group_settings.addable_people.clone();
     let management_operation =
         model
             .session
@@ -1793,11 +1681,11 @@ pub fn build(model: &Model) -> ViewModel {
                 change_id: pending.change_id,
                 kind: pending.kind,
                 target_id: pending.target_id,
-                entity_id: pending.entity_id,
-                created_entity_ids: pending.created_entity_ids.clone(),
+                member_id: pending.member_id,
+                created_member_ids: pending.created_member_ids.clone(),
                 draft_revision: pending.draft_revision,
             });
-    let current_summary = ledgers.iter().find(|ledger| ledger.is_current);
+    let current_summary = groups.iter().find(|group| group.is_current);
     let group_chooser_label = group
         .as_ref()
         .map(|group| format!("Choose group: {}", group.display_name))
@@ -1815,8 +1703,8 @@ pub fn build(model: &Model) -> ViewModel {
         })
         .unwrap_or_else(|| "Group settings".to_string());
 
-    let draft_open = if model.session.draft_ledger.is_some()
-        && model.session.draft_ledger == model.session.current_ledger
+    let draft_open = if model.session.draft_group.is_some()
+        && model.session.draft_group == model.session.current_group
     {
         model.session.draft_open
     } else {
@@ -1874,35 +1762,31 @@ pub fn build(model: &Model) -> ViewModel {
         },
         error: model.session.error.clone(),
         load_error: model.session.load_error.clone(),
-        ledger_load_error: model.session.failed_ledger.map(|ledger_id| {
+        group_load_error: model.session.failed_group.map(|group_id| {
             let name = model
-                .ledgers
+                .groups
                 .iter()
-                .find(|ledger| ledger.id == ledger_id)
-                .map(|ledger| ledger.display_name.as_str())
+                .find(|group| group.id == group_id)
+                .map(|group| group.display_name.as_str())
                 .unwrap_or("Unknown group");
-            LedgerLoadErrorVm {
-                ledger_id,
+            GroupLoadErrorVm {
+                group_id,
                 message: format!("Couldn't open {name}. Try again."),
             }
         }),
-        loading_ledger: model.session.pending_ledger.is_some(),
+        loading_group: model.session.pending_group.is_some(),
         save_state: model.session.save_state,
         save_attempt_id: model.session.active_attempt.map(|attempt| attempt.id),
         recovery_message,
         recovery_action,
         can_cancel_save,
-        selected_entity: model.session.selected_entity,
-        selected_entity_name,
-        identity_name: model.session.identity_name.clone(),
-        identity_selection: model.session.identity_selection,
-        identity_inputs_locked: identity_save_unresolved(model),
-        entities,
-        ledgers,
-        new_ledger,
+        selected_member,
+        selected_member_name,
+        identity_save_pending: identity_save_unresolved(model),
+        groups,
+        members,
         group_new,
         group_settings,
-        addable_entities,
         management_operation,
         management_outcome: model.session.management_outcome.clone(),
         selection_save_error: model.session.selection_save_error.clone(),
@@ -1919,8 +1803,8 @@ pub fn build(model: &Model) -> ViewModel {
         dispute_review,
         dispute_return_screen: model.session.dispute_return_screen,
         settle: build_settle(model),
-        settlement_plan_requested: model.session.settlement_plans_ledger.is_some()
-            && model.session.settlement_plans_ledger == model.session.current_ledger,
+        settlement_plan_requested: model.session.settlement_plans_group.is_some()
+            && model.session.settlement_plans_group == model.session.current_group,
         settlement_plans: build_settlement_plans(model),
         settlement_plan_errors: build_settlement_plan_errors(model),
         activity: located_activity

@@ -1,4 +1,10 @@
-//! Domain types per `docs/spec/domain-model.md`.
+//! Domain types per `docs/spec/domain-model.md` and the coordinated
+// Group-only delivery contract.
+//!
+//! Groups are the sole expense-sharing concept: there is no parent domain
+//! Group/Ledger split and no global entity directory. Members, actors and all
+//! financial records are scoped to a Group UUID; duplicate display names are
+//! allowed and identity is always the member UUID.
 //!
 //! Amounts are exact [`BigDecimal`]s (serialized as strings, per the
 //! architecture API rules) and split ratios are exact rationals, so balances
@@ -13,29 +19,44 @@ use num_bigint::BigInt;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use uuid::Uuid;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Entity {
+/// A member record local to one Group. `removed` is a tombstone: a removed
+/// member stays in the group so past expenses and settlements keep resolving
+/// to its recorded name. It cannot be used in new writes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Member {
     pub id: Uuid,
     pub display_name: String,
-    /// Tombstone: a removed entity stays in the group so past expenses and
-    /// settlements keep resolving to its name. It cannot be used in new
-    /// expenses, ledgers or as the selected identity.
     #[serde(default)]
     pub removed: bool,
 }
 
+/// The sole expense-sharing concept. Members are local to the group; the same
+/// human appearing in two groups is two member records.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Ledger {
+pub struct Group {
     pub id: Uuid,
     pub display_name: String,
-    pub participants: Vec<Uuid>,
+    #[serde(default)]
+    pub members: Vec<Member>,
+}
+
+impl Group {
+    pub fn member(&self, member_id: Uuid) -> Option<&Member> {
+        self.members.iter().find(|m| m.id == member_id)
+    }
+
+    /// Active (non-removed) member IDs in stable order.
+    pub fn active_member_ids(&self) -> Vec<Uuid> {
+        self.members
+            .iter()
+            .filter(|m| !m.removed)
+            .map(|m| m.id)
+            .collect()
+    }
 }
 
 /// How the expense is split. "Equal" is its own mode — equal fixed amounts
 /// entered by hand stay a custom split (ui-screen-data invariant).
-///
-/// Compatibility: documents written before this field existed were all
-/// equal splits (the old UI only offered equal), so the default is `Equal`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SplitMode {
     #[default]
@@ -46,7 +67,7 @@ pub enum SplitMode {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Expense {
     pub id: Uuid,
-    pub ledger_id: Uuid,
+    pub group_id: Uuid,
     pub description: String,
     pub paid_by: Uuid,
     pub amount: BigDecimal,
@@ -59,7 +80,7 @@ pub struct Expense {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Split {
-    pub entity_id: Uuid,
+    pub member_id: Uuid,
     pub kind: SplitKind,
 }
 
@@ -71,15 +92,49 @@ pub enum SplitKind {
     Ratio(Ratio),
 }
 
+/// A recorded payment. `amount`/`currency` are the actual payment; the
+/// obligation (what the payment settles in the ledger) is
+/// `obligation_amount`/`obligation_currency`, converted at `exchange_rate`.
+/// The UI emits same-currency rate-one payments; replay validates converted
+/// histories exactly: `amount * exchange_rate == obligation_amount`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settlement {
     pub id: Uuid,
-    pub ledger_id: Uuid,
+    pub group_id: Uuid,
     pub from: Uuid,
     pub to: Uuid,
     pub amount: BigDecimal,
     pub currency: String,
+    pub obligation_amount: BigDecimal,
+    pub obligation_currency: String,
+    pub exchange_rate: Ratio,
     pub datetime: DateTime<Utc>,
+}
+
+impl Settlement {
+    /// A same-currency, rate-one payment (the only shape the UI emits).
+    pub fn same_currency(
+        id: Uuid,
+        group_id: Uuid,
+        from: Uuid,
+        to: Uuid,
+        amount: BigDecimal,
+        currency: String,
+        datetime: DateTime<Utc>,
+    ) -> Settlement {
+        Settlement {
+            id,
+            group_id,
+            from,
+            to,
+            obligation_amount: amount.clone(),
+            obligation_currency: currency.clone(),
+            amount,
+            currency,
+            exchange_rate: Ratio::one(),
+            datetime,
+        }
+    }
 }
 
 /// An exact rational number, serialized as numerator/denominator strings.
@@ -105,6 +160,13 @@ impl Ratio {
         })
     }
 
+    pub fn one() -> Ratio {
+        Ratio {
+            numerator: BigInt::from(1),
+            denominator: BigInt::from(1),
+        }
+    }
+
     pub fn equal_share(count: usize) -> Result<Ratio, String> {
         Ratio::new(BigInt::from(1), BigInt::from(count))
     }
@@ -112,6 +174,13 @@ impl Ratio {
     /// The ratio as an exact rational; never pre-round through BigDecimal.
     pub fn rational(&self) -> num_rational::Ratio<BigInt> {
         num_rational::Ratio::new(self.numerator.clone(), self.denominator.clone())
+    }
+
+    /// Whether the stored numerator/denominator are already reduced
+    /// (canonical wire form requires reduced fractions).
+    pub fn is_reduced(&self) -> bool {
+        let r = num_rational::Ratio::new(self.numerator.clone(), self.denominator.clone());
+        r.numer() == &self.numerator && r.denom() == &self.denominator
     }
 }
 
@@ -150,34 +219,39 @@ impl<'de> Deserialize<'de> for Ratio {
     }
 }
 
-/// The shared domain events (persisted in the backend, synced later).
+/// The tagged outcome of an `expense.resolved` event (storage protocol §12):
+/// a full replacement Expense with the same ID in the same Group, or an
+/// explicit deletion. No null or string-only sentinel represents deletion.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ResolutionOutcome {
+    Replacement { expense: Expense },
+    Deletion,
+}
+
+/// The shared domain events (persisted in the backend, synced later). Wire
+/// type tags per the delivery contract; `group_id` lives on the envelope, so
+/// group-scoped payloads carry only their record fields.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "payload")]
 pub enum DomainEvent {
-    EntityAdded {
-        entity: Entity,
+    GroupCreated {
+        group_id: Uuid,
+        display_name: String,
     },
-    EntityRenamed {
-        entity_id: Uuid,
-        new_display_name: String,
+    GroupRenamed {
+        display_name: String,
     },
-    EntityRemoved {
-        entity_id: Uuid,
+    MemberAdded {
+        member_id: Uuid,
+        display_name: String,
     },
-    LedgerCreated {
-        ledger: Ledger,
+    MemberRenamed {
+        member_id: Uuid,
+        display_name: String,
     },
-    LedgerRenamed {
-        ledger_id: Uuid,
-        new_display_name: String,
-    },
-    LedgerParticipantAdded {
-        ledger_id: Uuid,
-        entity_id: Uuid,
-    },
-    LedgerParticipantRemoved {
-        ledger_id: Uuid,
-        entity_id: Uuid,
+    MemberRemoved {
+        member_id: Uuid,
     },
     ExpenseCreated {
         expense: Expense,
@@ -189,6 +263,13 @@ pub enum DomainEvent {
     ExpenseDeleted {
         expense_id: Uuid,
     },
+    /// A dispute resolution (storage protocol §12): the envelope's `previous`
+    /// links every reviewed head and the tagged outcome is a full replacement
+    /// or an explicit deletion.
+    ExpenseResolved {
+        expense_id: Uuid,
+        outcome: ResolutionOutcome,
+    },
     SettlementRecorded {
         settlement: Settlement,
     },
@@ -197,80 +278,101 @@ pub enum DomainEvent {
 impl DomainEvent {
     pub fn event_type(&self) -> &'static str {
         match self {
-            DomainEvent::EntityAdded { .. } => "entity.added",
-            DomainEvent::EntityRenamed { .. } => "entity.renamed",
-            DomainEvent::EntityRemoved { .. } => "entity.removed",
-            DomainEvent::LedgerCreated { .. } => "ledger.created",
-            DomainEvent::LedgerRenamed { .. } => "ledger.renamed",
-            DomainEvent::LedgerParticipantAdded { .. } => "ledger.participant_added",
-            DomainEvent::LedgerParticipantRemoved { .. } => "ledger.participant_removed",
+            DomainEvent::GroupCreated { .. } => "group.created",
+            DomainEvent::GroupRenamed { .. } => "group.renamed",
+            DomainEvent::MemberAdded { .. } => "member.added",
+            DomainEvent::MemberRenamed { .. } => "member.renamed",
+            DomainEvent::MemberRemoved { .. } => "member.removed",
             DomainEvent::ExpenseCreated { .. } => "expense.created",
             DomainEvent::ExpenseUpdated { .. } => "expense.updated",
             DomainEvent::ExpenseDeleted { .. } => "expense.deleted",
+            DomainEvent::ExpenseResolved { .. } => "expense.resolved",
             DomainEvent::SettlementRecorded { .. } => "settlement.recorded",
         }
     }
 
-    /// The record this event is about (drives `previous` links and history scoping).
+    /// The record this event is about (drives `previous` links and history
+    /// scoping). Group-level events return `None`; their record is the
+    /// envelope's `group_id` (see [`EventEnvelope::record_id`]).
     pub fn record_id(&self) -> Option<Uuid> {
         match self {
-            DomainEvent::EntityAdded { entity } => Some(entity.id),
-            DomainEvent::EntityRenamed { entity_id, .. }
-            | DomainEvent::EntityRemoved { entity_id } => Some(*entity_id),
-            DomainEvent::LedgerCreated { ledger } => Some(ledger.id),
-            DomainEvent::LedgerRenamed { ledger_id, .. }
-            | DomainEvent::LedgerParticipantAdded { ledger_id, .. }
-            | DomainEvent::LedgerParticipantRemoved { ledger_id, .. } => Some(*ledger_id),
+            DomainEvent::GroupCreated { group_id, .. } => Some(*group_id),
+            DomainEvent::GroupRenamed { .. } => None,
+            DomainEvent::MemberAdded { member_id, .. }
+            | DomainEvent::MemberRenamed { member_id, .. }
+            | DomainEvent::MemberRemoved { member_id } => Some(*member_id),
             DomainEvent::ExpenseCreated { expense } => Some(expense.id),
             DomainEvent::ExpenseUpdated { expense_id, .. }
-            | DomainEvent::ExpenseDeleted { expense_id } => Some(*expense_id),
+            | DomainEvent::ExpenseDeleted { expense_id }
+            | DomainEvent::ExpenseResolved { expense_id, .. } => Some(*expense_id),
             DomainEvent::SettlementRecorded { settlement } => Some(settlement.id),
         }
     }
 
-    /// The ledger this event belongs to, if any.
-    pub fn ledger_id(&self) -> Option<Uuid> {
+    /// The member this event registers or mutates, if any.
+    pub fn member_id(&self) -> Option<Uuid> {
         match self {
-            DomainEvent::LedgerCreated { ledger } => Some(ledger.id),
-            DomainEvent::LedgerRenamed { ledger_id, .. }
-            | DomainEvent::LedgerParticipantAdded { ledger_id, .. }
-            | DomainEvent::LedgerParticipantRemoved { ledger_id, .. } => Some(*ledger_id),
-            DomainEvent::ExpenseCreated { expense } => Some(expense.ledger_id),
-            DomainEvent::ExpenseUpdated { expense, .. } => Some(expense.ledger_id),
-            // A deletion carries no ledger reference; history scoping uses the payload.
-            DomainEvent::ExpenseDeleted { .. } => None,
-            DomainEvent::SettlementRecorded { settlement } => Some(settlement.ledger_id),
-            _ => None,
-        }
-    }
-
-    /// For self-registration the actor is the newly created ID (spec, envelope).
-    pub fn self_actor(&self) -> Option<Uuid> {
-        match self {
-            DomainEvent::EntityAdded { entity } => Some(entity.id),
+            DomainEvent::MemberAdded { member_id, .. }
+            | DomainEvent::MemberRenamed { member_id, .. }
+            | DomainEvent::MemberRemoved { member_id } => Some(*member_id),
             _ => None,
         }
     }
 }
 
+/// The actor literal used for imported history whose author is not resolvable.
+/// New app commands never use it — they always carry a member UUID.
+pub const UNKNOWN_ACTOR: &str = "unknown";
+
 /// Every domain event is wrapped in an envelope (docs/spec/domain-model.md).
+///
+/// `by` is a string: a member UUID, or the literal "unknown" for imported
+/// history. `basis` holds the sorted, distinct same-Group change UUIDs that
+/// were the maximal causal heads of the snapshot the command was prepared
+/// against; the initial Group creation has an empty basis. `corrects` names
+/// the change this event supersedes (dispute resolution); it is omitted when
+/// absent. All events of one change share `group_id`, `by`, `at` and `basis`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EventEnvelope {
     pub id: Uuid,
+    pub change_id: Uuid,
+    pub group_id: Uuid,
     pub event_type: String,
     pub payload: DomainEvent,
     pub at: DateTime<Utc>,
-    pub by: Uuid,
+    pub by: String,
+    #[serde(default)]
     pub previous: Vec<Uuid>,
+    #[serde(default)]
+    pub basis: Vec<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub corrects: Option<Uuid>,
+}
+
+impl EventEnvelope {
+    /// The record this envelope is about: the payload record, or the group
+    /// itself for group-level events.
+    pub fn record_id(&self) -> Uuid {
+        self.payload.record_id().unwrap_or(self.group_id)
+    }
+
+    /// The actor as a UUID, or `None` for the "unknown" import literal or an
+    /// unparseable string.
+    pub fn by_uuid(&self) -> Option<Uuid> {
+        Uuid::parse_str(&self.by).ok()
+    }
+
+    pub fn is_unknown_actor(&self) -> bool {
+        self.by == UNKNOWN_ACTOR
+    }
 }
 
 /// Which page the shell is showing (local session state, owned by the core).
 ///
 /// Navigation model per docs/spec/ui.md: bottom nav Groups · Friends ·
-/// Activity · Me; Groups hosts the ledger list, the group detail, the expense
+/// Activity · Me; Groups hosts the group list, the group detail, the expense
 /// editor, the conflict review and settle-up. Onboarding is the identity
-/// gate shown until an identity is picked.
+/// gate shown until a first group (with its creator membership) exists.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Screen {
     #[default]
@@ -325,7 +427,7 @@ impl Screen {
 /// amount in the expense currency, "1/2" = ratio of the remainder.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CustomShareDraft {
-    pub entity_id: Uuid,
+    pub member_id: Uuid,
     pub input: String,
 }
 
@@ -342,9 +444,9 @@ pub struct ExpenseDraft {
     pub datetime_text: String,
     pub paid_by: Option<Uuid>,
     pub split_mode: SplitMode,
-    /// Equal mode: the picked participants.
+    /// Equal mode: the picked members.
     pub split_among: Vec<Uuid>,
-    /// Custom mode: one input per ledger participant.
+    /// Custom mode: one input per group member.
     pub custom: Vec<CustomShareDraft>,
     pub error: Option<String>,
 }
@@ -365,13 +467,14 @@ impl Default for ExpenseDraft {
     }
 }
 
-/// A transient, ledger-keyed dispute injected for e2e testing (this build has
-/// no sync, so disputes cannot occur naturally). Never persisted — the durable
-/// `expense.resolved` flow arrives with the sync/git milestone.
+/// An open conflict over one expense record: the record has more than one
+/// causal head (concurrent versions). Derived from the envelope DAG during
+/// replay; the e2e fixture injects the same shape transiently. Never
+/// persisted directly — replay recomputes it from history.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Dispute {
     pub expense_id: Uuid,
-    pub ledger_id: Uuid,
+    pub group_id: Uuid,
     pub choices: Vec<DisputeChoice>,
     /// The version picked in the review UI (transient UI state).
     pub picked: Option<Uuid>,
@@ -379,15 +482,20 @@ pub struct Dispute {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DisputeChoice {
+    /// The head event ID of this version.
     pub version_id: Uuid,
-    pub author: Uuid,
+    /// The change that introduced this version, when known (derived disputes).
+    /// Resolutions set `corrects` to the losing choice's change.
+    pub change_id: Option<Uuid>,
+    /// Actor string (member UUID or "unknown").
+    pub author: String,
     pub at: DateTime<Utc>,
     /// `None` = this version deletes the expense.
     pub expense: Option<Expense>,
 }
 
 /// A person staged in the new-group form. The temporary ID is only a local
-/// chip key; creation allocates a fresh permanent ID exactly once.
+/// chip key; creation allocates a fresh permanent member ID exactly once.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StagedPerson {
     pub temp_id: Uuid,
@@ -397,27 +505,29 @@ pub struct StagedPerson {
 
 /// The transient new-group form draft. `Session` skips this entire value when
 /// serializing, so neither temporary IDs nor unfinished selections can leak
-/// into an unrelated save or a restart.
+/// into an unrelated save or a restart. There is no global person directory:
+/// the creator and every staged person become group-local member records in
+/// the one atomic creation change.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct NewLedgerDraft {
+pub struct NewGroupDraft {
     pub name: String,
-    pub participants: Vec<Uuid>,
+    pub creator_name: String,
     pub staged_people: Vec<StagedPerson>,
     pub person_error: Option<String>,
     pub show_errors: bool,
 }
 
-impl NewLedgerDraft {
-    pub fn is_meaningful(&self, selected_entity: Option<Uuid>) -> bool {
+impl NewGroupDraft {
+    pub fn is_meaningful(&self) -> bool {
         !self.name.trim().is_empty()
-            || self
-                .participants
-                .iter()
-                .any(|id| Some(*id) != selected_entity)
+            || !self.creator_name.trim().is_empty()
             || !self.staged_people.is_empty()
     }
 }
+
+/// Backwards-compatible name for the original shell projection.
+pub type NewLedgerDraft = NewGroupDraft;
 
 /// The settle-up dialog state.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]

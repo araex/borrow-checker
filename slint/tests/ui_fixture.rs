@@ -7,18 +7,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use borrowchecker_core::domain::{Screen, SplitMode};
-use borrowchecker_core::{
-    ChoiceVm, DisputeVm, EntityVm, Event, ManagementOutcome, Model, SaveState, Session,
-};
+use borrowchecker_core::domain::Screen;
+use borrowchecker_core::{ChoiceVm, DisputeVm, Event, Model, SaveState};
+use borrowchecker_slint::SharedStorage;
 use borrowchecker_slint::testing;
 use borrowchecker_slint::{
     ActivityItem, AppWindow, BalanceItem, ChoiceItem, CustomShareItem, DisputeItem, EntityItem,
     ExpenseItem, FormContext, LedgerItem, NewGroupParticipantItem, ParticipantItem,
     SettingsMemberItem, SharedCore, SplitSegment, StagedPersonItem,
 };
-use borrowchecker_slint::SharedStorage;
-use i_slint_backend_testing::{AccessibleLiveness, AccessibleRole, ElementHandle};
+use i_slint_backend_testing::{AccessibleRole, ElementHandle};
 use serde_json::Value;
 use slint::{ComponentHandle as _, Model as _, ModelRc, SharedString, VecModel};
 use uuid::Uuid;
@@ -441,6 +439,8 @@ fn fixture(name: &str) -> AppWindow {
     string_property!("new-group-name", set_new_group_name);
     bool_property!("new-group-can-create", set_new_group_can_create);
     string_property!("new-group-name-error", set_new_group_name_error);
+    string_property!("new-group-creator-name", set_new_group_creator_name);
+    string_property!("new-group-creator-error", set_new_group_creator_error);
     string_property!("new-group-members-error", set_new_group_members_error);
     string_property!("new-group-person-error", set_new_group_person_error);
     string_property!(
@@ -709,33 +709,9 @@ fn assert_label(app: &AppWindow, label: &str) {
     );
 }
 
-fn live_region_count(app: &AppWindow, label: &str, expected: AccessibleLiveness) -> usize {
-    ElementHandle::find_by_accessible_label(app, label)
-        .filter(|element| {
-            element.accessible_live_region().is_some_and(|actual| {
-                std::mem::discriminant(&actual) == std::mem::discriminant(&expected)
-            })
-        })
-        .count()
-}
-
-fn assert_live_region(app: &AppWindow, label: &str, expected: AccessibleLiveness) {
-    assert!(
-        live_region_count(app, label, expected) > 0,
-        "missing live region {expected:?} for {label:?}"
-    );
-}
-
 fn button(app: &AppWindow, label: &str) -> ElementHandle {
     ElementHandle::find_by_accessible_label(app, label)
         .find(|element| element.accessible_role() == Some(AccessibleRole::Button))
-        .unwrap_or_else(|| panic!("missing button {label:?}"))
-}
-
-fn last_button(app: &AppWindow, label: &str) -> ElementHandle {
-    ElementHandle::find_by_accessible_label(app, label)
-        .filter(|element| element.accessible_role() == Some(AccessibleRole::Button))
-        .last()
         .unwrap_or_else(|| panic!("missing button {label:?}"))
 }
 
@@ -757,6 +733,10 @@ fn bump(counter: &Rc<Cell<usize>>) -> impl FnMut() + 'static {
     let counter = counter.clone();
     move || counter.set(counter.get() + 1)
 }
+
+// ---------------------------------------------------------------------------
+// Fixture-driven tests (properties set directly; no core involved)
+// ---------------------------------------------------------------------------
 
 #[test]
 fn home_fixture_tabs_sync_ledger_and_debug_hook() {
@@ -784,7 +764,7 @@ fn home_fixture_tabs_sync_ledger_and_debug_hook() {
     assert_eq!(
         ElementHandle::find_by_accessible_label(&app, "Choose group: Home group").count(),
         1,
-        "the ledger name appears once, as the tappable title"
+        "the group name appears once, as the tappable title"
     );
     assert!(
         ElementHandle::find_by_accessible_label(&app, "Choose group")
@@ -1049,10 +1029,10 @@ fn onboarding_global_retries_and_identity_callbacks() {
     app.on_retry_load(bump(&loads));
     click(&button(&app, "Retry load"));
     assert_eq!(loads.get(), 1);
-    let ledger_loads = counter();
-    app.on_retry_ledger_load(bump(&ledger_loads));
+    let group_loads = counter();
+    app.on_retry_ledger_load(bump(&group_loads));
     click(&button(&app, "Retry group load"));
-    assert_eq!(ledger_loads.get(), 1);
+    assert_eq!(group_loads.get(), 1);
 
     let selections = counter();
     app.on_select_entity({
@@ -1082,247 +1062,6 @@ fn back_closes_sheet_then_uses_platform_default_on_home() {
     assert_eq!(cancels.get(), 1);
     app.set_page("home".into());
     assert!(!app.invoke_back_pressed());
-}
-
-struct ShellFixture {
-    app: AppWindow,
-    core: SharedCore,
-    context: Rc<RefCell<FormContext>>,
-    storage: SharedStorage,
-    root: PathBuf,
-    first_ledger: Uuid,
-    second_ledger: Uuid,
-}
-
-impl ShellFixture {
-    fn new(label: &str) -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "borrowchecker-poc-ui-{}-{}-{}",
-            std::process::id(),
-            label,
-            Uuid::new_v4()
-        ));
-        fs::create_dir_all(&root).unwrap();
-        let storage = testing::storage(root.join("state.json"));
-        let app = AppWindow::new().unwrap();
-        app.show().unwrap();
-        let core = testing::core_with(Model::default());
-        let context = testing::form_context();
-        for name in ["Ana", "Bo"] {
-            testing::dispatch(
-                &app,
-                &core,
-                &storage,
-                Event::AddEntity {
-                    display_name: name.to_string(),
-                },
-                context.as_ref(),
-            );
-        }
-        let first_ledger = Self::add_ledger(&app, &core, &storage, &context, "First");
-        let second_ledger = Self::add_ledger(&app, &core, &storage, &context, "Second");
-        Self {
-            app,
-            core,
-            context,
-            storage,
-            root,
-            first_ledger,
-            second_ledger,
-        }
-    }
-
-    fn add_ledger(
-        app: &AppWindow,
-        core: &SharedCore,
-        storage: &SharedStorage,
-        context: &RefCell<FormContext>,
-        name: &str,
-    ) -> Uuid {
-        testing::dispatch(
-            app,
-            core,
-            storage,
-            Event::SetNewLedgerName(name.to_string()),
-            context,
-        );
-        let participant_ids: Vec<Uuid> = core
-            .borrow()
-            .view()
-            .entities
-            .iter()
-            .map(|entity| entity.id)
-            .collect();
-        for id in participant_ids {
-            testing::dispatch(
-                app,
-                core,
-                storage,
-                Event::ToggleNewLedgerParticipant { id, checked: true },
-                context,
-            );
-        }
-        testing::dispatch(app, core, storage, Event::CreateLedger, context);
-        core.borrow().view().ledgers.last().unwrap().id
-    }
-
-    fn dispatch(&self, event: Event) {
-        testing::dispatch(
-            &self.app,
-            &self.core,
-            &self.storage,
-            event,
-            self.context.as_ref(),
-        );
-    }
-
-    fn wire(&self) {
-        testing::wire(&self.app, &self.core, &self.storage, &self.context);
-    }
-
-    fn state_path(&self) -> PathBuf {
-        self.root.join("state.json")
-    }
-
-    fn open_editor(&self) {
-        self.dispatch(Event::OpenExpenseForm(None));
-        self.dispatch(Event::SetDraftAmount("12".to_string()));
-    }
-}
-
-fn break_store(path: &Path) -> PathBuf {
-    let backup = path.with_extension("backup");
-    fs::rename(path, &backup).unwrap();
-    fs::create_dir_all(path).unwrap();
-    backup
-}
-
-fn repair_store(path: &Path, backup: &Path) {
-    fs::remove_dir_all(path).unwrap();
-    fs::rename(backup, path).unwrap();
-}
-
-#[test]
-fn shell_save_failure_retries_same_operation_and_preserves_scroll() {
-    i_slint_backend_testing::init_no_event_loop();
-    let fixture = ShellFixture::new("save-retry");
-    fixture.open_editor();
-    fixture.app.set_home_scroll_offset(123.0);
-    let state_path = fixture.state_path();
-    let backup = break_store(&state_path);
-    fixture.dispatch(Event::SubmitExpense);
-    assert_eq!(fixture.app.get_page(), "editor");
-    assert!(
-        fixture
-            .app
-            .get_error_text()
-            .contains("Couldn't save locally")
-    );
-
-    fixture.wire();
-    repair_store(&state_path, &backup);
-    click(&button(&fixture.app, "Retry save"));
-    assert_eq!(fixture.app.get_error_text(), "");
-    assert_eq!(fixture.app.get_page(), "home");
-    assert_eq!(fixture.app.get_home_scroll_offset(), 123.0);
-    assert_eq!(fixture.core.borrow().view().screen, Screen::GroupDetail);
-}
-
-#[test]
-fn shell_ledger_failure_retries_with_last_good_view() {
-    i_slint_backend_testing::init_no_event_loop();
-    let fixture = ShellFixture::new("ledger-retry");
-    let state_path = fixture.state_path();
-    let backup = break_store(&state_path);
-    fixture.dispatch(Event::SwitchLedger(fixture.first_ledger));
-    assert!(!fixture.app.get_loading_ledger());
-    assert_eq!(
-        fixture.app.get_ledger_error_text(),
-        "Couldn't open First. Try again."
-    );
-    assert_eq!(
-        fixture
-            .core
-            .borrow()
-            .view()
-            .ledgers
-            .iter()
-            .find(|ledger| ledger.is_current)
-            .unwrap()
-            .id,
-        fixture.second_ledger,
-        "the last good ledger remains visible after failure"
-    );
-
-    fixture.wire();
-    repair_store(&state_path, &backup);
-    click(&button(&fixture.app, "Retry group load"));
-    assert_eq!(fixture.app.get_ledger_error_text(), "");
-    assert!(!fixture.app.get_loading_ledger());
-    assert_eq!(
-        fixture
-            .core
-            .borrow()
-            .view()
-            .ledgers
-            .iter()
-            .find(|ledger| ledger.is_current)
-            .unwrap()
-            .id,
-        fixture.first_ledger
-    );
-}
-
-#[test]
-fn shell_startup_retry_and_back_paths() {
-    i_slint_backend_testing::init_no_event_loop();
-    let fixture = ShellFixture::new("startup-back");
-    let state_path = fixture.state_path();
-    let backup = break_store(&state_path);
-    fixture.dispatch(Event::RetryLoad);
-    assert_eq!(
-        fixture.app.get_load_error_text(),
-        "Something went wrong. Try again."
-    );
-    fixture.wire();
-    repair_store(&state_path, &backup);
-    click(&button(&fixture.app, "Retry load"));
-    assert_eq!(fixture.app.get_load_error_text(), "");
-
-    fixture.app.set_page("editor".into());
-    fixture.app.set_sheet("payer".into());
-    assert!(testing::back(
-        &fixture.app,
-        &fixture.core,
-        &fixture.storage,
-        fixture.context.as_ref()
-    ));
-    assert_eq!(fixture.app.get_sheet(), "");
-    assert!(testing::back(
-        &fixture.app,
-        &fixture.core,
-        &fixture.storage,
-        fixture.context.as_ref()
-    ));
-    assert_eq!(fixture.app.get_page(), "home");
-    assert!(!testing::back(
-        &fixture.app,
-        &fixture.core,
-        &fixture.storage,
-        fixture.context.as_ref()
-    ));
-}
-
-#[test]
-fn shell_successful_save_keeps_scroll_offset() {
-    i_slint_backend_testing::init_no_event_loop();
-    let fixture = ShellFixture::new("scroll-save");
-    fixture.open_editor();
-    fixture.app.set_home_scroll_offset(77.0);
-    fixture.dispatch(Event::SubmitExpense);
-    assert_eq!(fixture.app.get_page(), "home");
-    assert_eq!(fixture.app.get_home_scroll_offset(), 77.0);
-    assert_eq!(fixture.core.borrow().view().screen, Screen::GroupDetail);
 }
 
 #[test]
@@ -1419,47 +1158,6 @@ fn editor_empty_amount_uses_exact_em_dashes_and_valid_amount_has_color() {
     );
 }
 
-fn manual_dispute_vm(expense_id: Uuid, version_id: Uuid, summary: &str) -> DisputeVm {
-    DisputeVm {
-        expense_id,
-        picked: None,
-        choices: vec![ChoiceVm {
-            version_id,
-            author_name: "Ana".to_string(),
-            color_index: 0,
-            time_text: "Dec 25 12:53".to_string(),
-            summary: summary.to_string(),
-            amount_text: Some("12.00 EUR".to_string()),
-        }],
-    }
-}
-
-fn entity_id(core: &SharedCore, name: &str) -> Uuid {
-    core.borrow()
-        .view()
-        .entities
-        .iter()
-        .find(|entity| entity.display_name == name)
-        .unwrap()
-        .id
-}
-
-fn share_input(app: &AppWindow, entity_id: &str) -> String {
-    app.get_custom_shares()
-        .iter()
-        .find(|share| share.entity_id == entity_id)
-        .map(|share| share.input.to_string())
-        .unwrap()
-}
-
-fn participant_checked(app: &AppWindow, entity_id: &str) -> bool {
-    app.get_equal_participants()
-        .iter()
-        .find(|participant| participant.id == entity_id)
-        .map(|participant| participant.checked)
-        .unwrap()
-}
-
 #[test]
 fn home_header_height_is_fixed_when_dispute_appears() {
     i_slint_backend_testing::init_no_event_loop();
@@ -1502,1065 +1200,6 @@ fn home_header_height_is_fixed_when_dispute_appears() {
             "{label} escapes the reserved header: y={y}, bottom={header_bottom}"
         );
     }
-}
-
-#[test]
-fn shell_review_maps_all_disputes_and_deleted_pick_flag() {
-    i_slint_backend_testing::init_no_event_loop();
-    let fixture = ShellFixture::new("review-all");
-    let first_id = Uuid::new_v4();
-    let second_id = Uuid::new_v4();
-    let first = manual_dispute_vm(first_id, Uuid::new_v4(), "Lunch");
-    let second = manual_dispute_vm(second_id, Uuid::new_v4(), "Second expense");
-    let mut vm = fixture.core.borrow().view();
-    vm.disputes = vec![first.clone(), second];
-    vm.dispute_review = Some(first);
-    testing::push(&fixture.app, &vm, fixture.context.as_ref());
-    assert_eq!(fixture.app.get_review_disputes().row_count(), 2);
-
-    let mut deleted = manual_dispute_vm(Uuid::new_v4(), Uuid::new_v4(), "Deleted");
-    deleted.picked = Some(deleted.choices[0].version_id);
-    deleted.choices[0].amount_text = None;
-    vm.disputes = vec![deleted];
-    vm.dispute_review = None;
-    testing::push(&fixture.app, &vm, fixture.context.as_ref());
-    assert!(
-        fixture
-            .app
-            .get_review_disputes()
-            .row_data(0)
-            .unwrap()
-            .selected_is_deleted
-    );
-}
-
-#[test]
-fn idle_generic_error_has_no_retry_button() {
-    i_slint_backend_testing::init_no_event_loop();
-    let fixture = ShellFixture::new("save-retry");
-    let mut vm = fixture.core.borrow().view();
-    vm.save_state = SaveState::Idle;
-    vm.recovery_action = None;
-    vm.recovery_message = None;
-    vm.error = Some("Something went wrong. Try again.".into());
-
-    testing::push(&fixture.app, &vm, fixture.context.as_ref());
-    assert_eq!(
-        fixture.app.get_error_text(),
-        "Something went wrong. Try again."
-    );
-    assert!(!fixture.app.get_error_retry_visible());
-    assert!(
-        ElementHandle::find_by_accessible_label(&fixture.app, "Retry save")
-            .next()
-            .is_none()
-    );
-}
-
-#[test]
-fn idle_recovery_message_has_no_retry_banner() {
-    i_slint_backend_testing::init_no_event_loop();
-    let fixture = ShellFixture::new("save-retry");
-    let mut vm = fixture.core.borrow().view();
-    vm.save_state = SaveState::Idle;
-    vm.recovery_action = None;
-    vm.error = None;
-    vm.recovery_message = Some("Saved data changed. Review your changes and try again.".into());
-
-    testing::push(&fixture.app, &vm, fixture.context.as_ref());
-    assert_eq!(fixture.app.get_error_text(), "");
-    assert!(!fixture.app.get_error_retry_visible());
-    assert!(
-        ElementHandle::find_by_accessible_label(&fixture.app, "Retry save")
-            .next()
-            .is_none()
-    );
-    assert_eq!(
-        fixture.app.get_toast(),
-        "Saved data changed. Review your changes and try again."
-    );
-}
-
-#[test]
-fn shell_mode_switch_preserves_selection_text_and_save_semantics() {
-    i_slint_backend_testing::init_no_event_loop();
-    let fixture = ShellFixture::new("mode-switch");
-    fixture.open_editor();
-    fixture.wire();
-    let ana = entity_id(&fixture.core, "Ana");
-    let bo = entity_id(&fixture.core, "Bo");
-    let ana_text = ana.to_string();
-    let bo_text = bo.to_string();
-
-    fixture
-        .app
-        .invoke_participant_toggled(bo_text.clone().into(), false);
-    fixture.app.invoke_change_mode(false);
-    assert_eq!(share_input(&fixture.app, &ana_text), "1/1");
-    assert_eq!(share_input(&fixture.app, &bo_text), "");
-
-    fixture
-        .app
-        .invoke_custom_share_changed(ana_text.clone().into(), "6".into());
-    fixture
-        .app
-        .invoke_custom_share_changed(bo_text.clone().into(), "6".into());
-    fixture.app.invoke_change_mode(true);
-    assert!(participant_checked(&fixture.app, &ana_text));
-    assert!(participant_checked(&fixture.app, &bo_text));
-    assert_eq!(share_input(&fixture.app, &ana_text), "6");
-    assert_eq!(share_input(&fixture.app, &bo_text), "6");
-
-    fixture
-        .app
-        .invoke_participant_toggled(bo_text.clone().into(), false);
-    fixture.app.invoke_change_mode(false);
-    assert_eq!(share_input(&fixture.app, &ana_text), "1/1");
-    assert_eq!(share_input(&fixture.app, &bo_text), "");
-
-    fixture
-        .app
-        .invoke_custom_share_changed(ana_text.clone().into(), "4".into());
-    fixture.app.invoke_change_mode(true);
-    assert!(participant_checked(&fixture.app, &ana_text));
-    assert!(!participant_checked(&fixture.app, &bo_text));
-    fixture.app.invoke_change_mode(false);
-    assert_eq!(
-        share_input(&fixture.app, &ana_text),
-        "4",
-        "matching custom/equal sets keep custom text instead of re-materializing 1/N"
-    );
-
-    fixture
-        .app
-        .invoke_custom_share_changed(ana_text.clone().into(), "".into());
-    assert!(!fixture.app.get_save_enabled());
-    fixture
-        .app
-        .invoke_custom_share_changed(ana_text.clone().into(), "1".into());
-    assert!(fixture.app.get_save_enabled());
-
-    fixture.app.invoke_change_mode(true);
-    fixture
-        .app
-        .invoke_participant_toggled(ana_text.clone().into(), false);
-    assert!(!fixture.app.get_save_enabled());
-}
-
-#[test]
-fn shell_remove_stale_custom_row_callback_and_hint() {
-    i_slint_backend_testing::init_no_event_loop();
-    let app = fixture("editor.json");
-    app.set_equal_split(false);
-    let shares = app.get_custom_shares();
-    let mut stale = shares.row_data(1).unwrap();
-    stale.valid = false;
-    stale.impact = "Bo is no longer in this group. Review the split before saving.".into();
-    stale.remove_label = "Remove Bo from the split.".into();
-    shares.set_row_data(1, stale);
-    app.set_custom_share_hint("Remove stale rows and review the split before saving.".into());
-    assert_label(
-        &app,
-        "Bo is no longer in this group. Review the split before saving.",
-    );
-    assert_label(
-        &app,
-        "Remove stale rows and review the split before saving.",
-    );
-
-    let removed = Rc::new(RefCell::new(String::new()));
-    let removed_clone = removed.clone();
-    app.on_remove_custom_row(move |id| *removed_clone.borrow_mut() = id.to_string());
-    click(&button(&app, "Remove Bo from the split."));
-    assert_eq!(&*removed.borrow(), "20000000-0000-0000-0000-000000000002");
-}
-
-#[test]
-fn shell_onboarding_lock_and_cancel_save_are_wired() {
-    i_slint_backend_testing::init_no_event_loop();
-    let app = fixture("onboarding.json");
-    app.set_identity_inputs_locked(true);
-    assert_eq!(
-        button(&app, "Create member").accessible_enabled(),
-        Some(false)
-    );
-    assert_eq!(button(&app, "Ana").accessible_enabled(), Some(false));
-    app.set_cancel_save_visible(true);
-    let cancels = counter();
-    app.on_cancel_save(bump(&cancels));
-    click(&button(&app, "Cancel"));
-    assert_eq!(cancels.get(), 1);
-}
-
-#[test]
-fn shell_review_back_button_and_platform_back_share_origin() {
-    i_slint_backend_testing::init_no_event_loop();
-    let fixture = ShellFixture::new("review-back-origin");
-    fixture.open_editor();
-    fixture.dispatch(Event::SubmitExpense);
-    let expense_id = fixture.core.borrow().view().group.unwrap().expenses[0].id;
-    fixture.dispatch(Event::InjectTestDispute);
-    fixture.dispatch(Event::Navigate(Screen::GroupSettings));
-    fixture.dispatch(Event::OpenDisputeReview(expense_id));
-    fixture.wire();
-
-    click(&button(&fixture.app, "Back"));
-    assert_eq!(fixture.core.borrow().view().screen, Screen::GroupSettings);
-    fixture.dispatch(Event::OpenDisputeReview(expense_id));
-    assert!(fixture.app.invoke_back_pressed());
-    assert_eq!(fixture.core.borrow().view().screen, Screen::GroupSettings);
-}
-
-#[test]
-fn shell_duplicate_secondary_details_are_visible() {
-    i_slint_backend_testing::init_no_event_loop();
-    let app = fixture("home.json");
-    app.set_sheet("ledger".into());
-    let ledgers = app.get_ledgers();
-    let mut first = ledgers.row_data(0).unwrap();
-    first.name = "Same".into();
-    first.secondary_detail = "Ana · Bo · Creation 1".into();
-    ledgers.set_row_data(0, first);
-    let mut second = ledgers.row_data(1).unwrap();
-    second.name = "Same".into();
-    second.secondary_detail = "Ana · Bo · Creation 2".into();
-    ledgers.set_row_data(1, second);
-    assert_label(&app, "Ana · Bo · Creation 1");
-    assert_label(&app, "Ana · Bo · Creation 2");
-}
-
-#[test]
-fn new_group_fixture_copy_selection_editor_and_callbacks() {
-    i_slint_backend_testing::init_no_event_loop();
-    let app = fixture("new_group.json");
-    assert_label(&app, "New group");
-    assert_label(&app, "Group name");
-    assert_label(&app, "Choose who shares expenses in this group.");
-    assert_label(
-        &app,
-        "Only selected new people are saved when you create the group.",
-    );
-    assert_label(&app, "A group named Lisbon already exists.");
-    let ana = button(&app, "Ana (you)");
-    assert_eq!(ana.accessible_enabled(), Some(false));
-    assert_eq!(ana.accessible_checked(), Some(true));
-    assert_eq!(button(&app, "Bo").accessible_checked(), Some(false));
-    assert_eq!(
-        button(&app, "Create group").accessible_enabled(),
-        Some(true)
-    );
-
-    let opened = Rc::new(RefCell::new(String::new()));
-    let opened_clone = opened.clone();
-    app.on_open_existing_group(move |id| *opened_clone.borrow_mut() = id.to_string());
-    click(&button(&app, "Open existing group"));
-    assert_eq!(&*opened.borrow(), "10000000-0000-0000-0000-000000000009");
-
-    let toggled = Rc::new(RefCell::new(String::new()));
-    let toggled_clone = toggled.clone();
-    app.on_new_group_participant_toggled(move |id, checked| {
-        *toggled_clone.borrow_mut() = format!("{id}:{checked}");
-    });
-    click(&button(&app, "Bo"));
-    assert_eq!(
-        &*toggled.borrow(),
-        "20000000-0000-0000-0000-000000000002:true"
-    );
-
-    click(&button(&app, "Edit name for Cy"));
-    assert!(app.get_new_group_person_editor_open());
-    assert_label(&app, "Name");
-    assert_eq!(button(&app, "Save").accessible_enabled(), Some(true));
-    assert_eq!(
-        button(&app, "Create group").accessible_enabled(),
-        Some(false)
-    );
-    let submitted = Rc::new(RefCell::new(String::new()));
-    let submitted_clone = submitted.clone();
-    app.on_new_group_person_submitted(move |id, name| {
-        *submitted_clone.borrow_mut() = format!("{id}:{name}");
-    });
-    click(&button(&app, "Save"));
-    assert_eq!(
-        &*submitted.borrow(),
-        "50000000-0000-0000-0000-000000000001:Cy"
-    );
-
-    assert!(app.invoke_back_pressed());
-    assert!(!app.get_new_group_person_editor_open());
-    assert_eq!(app.get_page(), "group-new");
-    assert!(
-        app.get_new_group_person_draft_active(),
-        "Back preserves the partial inline editor for this session"
-    );
-    assert_eq!(app.get_new_group_person_name(), "Cy");
-    assert_eq!(
-        button(&app, "Create group").accessible_enabled(),
-        Some(false)
-    );
-    click(&button(&app, "Edit name for Cy"));
-    click(&button(&app, "Cancel"));
-    assert!(!app.get_new_group_person_draft_active());
-    let creates = counter();
-    app.on_create_group_clicked(bump(&creates));
-    click(&button(&app, "Create group"));
-    assert_eq!(creates.get(), 1);
-    app.set_new_group_can_create(false);
-    assert_eq!(
-        button(&app, "Create group").accessible_enabled(),
-        Some(false)
-    );
-    app.set_new_group_can_create(true);
-    app.set_write_locked(true);
-    assert_eq!(
-        button(&app, "Create group").accessible_enabled(),
-        Some(false)
-    );
-    app.set_write_locked(false);
-    for label in [
-        "Enter a group name.",
-        "Select at least one member.",
-        "Enter a name.",
-    ] {
-        match label {
-            "Enter a group name." => app.set_new_group_name_error(label.into()),
-            "Select at least one member." => app.set_new_group_members_error(label.into()),
-            _ => app.set_new_group_person_error(label.into()),
-        }
-        assert_label(&app, label);
-        assert_live_region(&app, label, AccessibleLiveness::Polite);
-    }
-    for label in ["Create group", "Bo", "Edit name for Cy", "New member"] {
-        assert!(
-            button(&app, label).size().height >= 48.0,
-            "{label} must have a 48dp target"
-        );
-    }
-    let self_only = app.get_new_group_participants().row_data(0).unwrap();
-    app.set_new_group_participants(model(vec![self_only]));
-    app.set_staged_people(model(Vec::new()));
-    assert_label(&app, "Add someone now or later.");
-    let scroller = ElementHandle::find_by_element_type_name(&app, "Flickable")
-        .next()
-        .unwrap();
-    let old_height = scroller.size().height;
-    app.set_keyboard_height(300.0);
-    assert!(scroller.size().height < old_height);
-}
-
-#[test]
-fn group_settings_fixture_rename_members_dispute_and_add_row() {
-    i_slint_backend_testing::init_no_event_loop();
-    let app = fixture("group_settings.json");
-    assert_label(&app, "Group settings");
-    assert_label(&app, "Members (2)");
-    assert_label(&app, "Ana (you)");
-    assert_label(&app, "Past members");
-    assert_label(&app, "Removed");
-    assert_label(&app, "Dee Removed");
-    assert_label(&app, "Balances are hidden while a conflict is open");
-
-    click(&button(&app, "Rename"));
-    assert!(app.get_rename_editor_open());
-    assert_eq!(button(&app, "Save").accessible_enabled(), Some(false));
-    app.set_rename_draft_value("Apartment".into());
-    app.set_settings_can_save_rename(true);
-    let renamed = Rc::new(RefCell::new(String::new()));
-    let renamed_clone = renamed.clone();
-    app.on_rename_submitted(move |id, name| {
-        *renamed_clone.borrow_mut() = format!("{id}:{name}");
-    });
-    click(&button(&app, "Save"));
-    assert_eq!(
-        &*renamed.borrow(),
-        "10000000-0000-0000-0000-000000000001:Apartment"
-    );
-
-    click(&button(&app, "Manage Bo"));
-    assert_eq!(app.get_sheet(), "member");
-    assert_label(&app, "This removes Bo from Lisbon only.");
-    assert_label(&app, "Bo is included in an expense in this group.");
-    assert_eq!(
-        button(&app, "Remove Bo from Lisbon").accessible_enabled(),
-        Some(false)
-    );
-    click(&button(&app, "Close"));
-    assert_eq!(app.get_sheet(), "");
-    click(&button(&app, "Manage Ana"));
-    assert!(
-        ElementHandle::find_by_accessible_label(&app, "Remove Ana from Lisbon")
-            .next()
-            .is_none(),
-        "self-removal is omitted rather than disabled"
-    );
-    click(&button(&app, "Close"));
-
-    click(&button(&app, "Add member"));
-    assert_eq!(app.get_sheet(), "add-member");
-    assert_label(&app, "Add someone to Lisbon.");
-    let added = Rc::new(RefCell::new(String::new()));
-    let added_clone = added.clone();
-    app.on_add_existing_person(move |id| *added_clone.borrow_mut() = id.to_string());
-    click(&button(&app, "Add Jo to Lisbon"));
-    assert_eq!(&*added.borrow(), "20000000-0000-0000-0000-000000000003");
-    assert_eq!(
-        app.get_sheet(),
-        "add-member",
-        "the row stays open until the core acknowledges the addition"
-    );
-    click(&last_button(&app, "Close"));
-
-    let reviews = counter();
-    app.on_review_clicked(bump(&reviews));
-    click(&button(&app, "Review conflict"));
-    assert_eq!(reviews.get(), 1);
-}
-
-#[test]
-fn member_sheet_blocked_and_self_states_are_readable() {
-    i_slint_backend_testing::init_no_event_loop();
-    {
-        let app = fixture("member_sheet_blocked.json");
-        assert_label(&app, "Bo");
-        assert_label(&app, "Lisbon");
-        assert_eq!(
-            ElementHandle::find_by_accessible_label(&app, "This removes Bo from Lisbon only.")
-                .count(),
-            1
-        );
-        assert_label(&app, "Bo is included in an expense in this group.");
-        assert_label(&app, "You'll need to update an unfinished expense.");
-        assert_eq!(
-            button(&app, "Remove Bo from Lisbon").accessible_enabled(),
-            Some(false)
-        );
-        assert_eq!(button(&app, "Close").accessible_enabled(), Some(true));
-        let removals = counter();
-        app.on_member_remove_clicked({
-            let removals = removals.clone();
-            move |_| removals.set(removals.get() + 1)
-        });
-        click(&button(&app, "Remove Bo from Lisbon"));
-        assert_eq!(removals.get(), 0);
-    }
-    {
-        let app = fixture("member_sheet_self.json");
-        assert_label(&app, "Ana");
-        assert_label(&app, "This removes Ana from Lisbon only.");
-        assert!(
-            ElementHandle::find_by_accessible_label(&app, "Remove Ana from Lisbon")
-                .next()
-                .is_none()
-        );
-        assert_eq!(button(&app, "Close").accessible_enabled(), Some(true));
-    }
-}
-
-#[test]
-fn add_member_sheet_search_empty_editor_and_ack_gated_callbacks() {
-    i_slint_backend_testing::init_no_event_loop();
-    let app = fixture("add_member_sheet.json");
-    assert_label(&app, "Add member");
-    assert_label(&app, "Add someone to Lisbon.");
-    assert_label(&app, "Search people");
-    let added = Rc::new(RefCell::new(String::new()));
-    let added_clone = added.clone();
-    app.on_add_existing_person(move |id| *added_clone.borrow_mut() = id.to_string());
-    click(&button(&app, "Add Jo to Lisbon"));
-    assert_eq!(&*added.borrow(), "20000000-0000-0000-0000-000000000003");
-    assert_eq!(app.get_sheet(), "add-member");
-
-    click(&button(&app, "New member"));
-    assert!(app.get_add_person_editor_open());
-    assert_label(&app, "Name");
-    assert_label(
-        &app,
-        "This adds a new person to Lisbon. You can add them to other groups later.",
-    );
-    assert_eq!(
-        last_button(&app, "Add member").accessible_enabled(),
-        Some(true),
-        "blank submit remains available so core can surface Enter a name."
-    );
-    app.set_add_person_name("Cy".into());
-    app.set_add_person_can_submit(true);
-    app.set_add_person_consequence(
-        "This adds Cy to Lisbon. You can add them to other groups later.".into(),
-    );
-    assert_label(
-        &app,
-        "This adds Cy to Lisbon. You can add them to other groups later.",
-    );
-    let submitted = Rc::new(RefCell::new(String::new()));
-    let submitted_clone = submitted.clone();
-    app.on_add_person_submitted(move |name| *submitted_clone.borrow_mut() = name.to_string());
-    click(&last_button(&app, "Add member"));
-    assert_eq!(&*submitted.borrow(), "Cy");
-    assert_eq!(app.get_sheet(), "add-member");
-
-    app.set_add_person_editor_open(false);
-    app.set_addable_people(model(Vec::new()));
-    app.set_add_person_search("Zo".into());
-    app.set_add_person_no_match("No people match \"Zo\".".into());
-    assert_label(&app, "No people match \"Zo\".");
-    app.set_add_person_search("".into());
-    app.set_add_person_no_match("".into());
-    app.set_addable_people_count(0);
-    assert_label(&app, "Everyone is already in this group.");
-}
-
-#[test]
-fn groups_sheet_and_empty_home_have_management_actions() {
-    i_slint_backend_testing::init_no_event_loop();
-    {
-        let app = fixture("groups_sheet.json");
-        assert_label(&app, "Groups");
-        assert_label(&app, "Current group: Lisbon");
-        assert_label(&app, "Choose group: Lisbon");
-        assert_label(&app, "Ana · Bo · Dec 26, 2026 · 10:00:00 UTC");
-        assert_label(&app, "Ana · Dee · Dec 26, 2026 · 11:00:00 UTC");
-        let new_groups = counter();
-        app.on_new_group_clicked(bump(&new_groups));
-        click(&button(&app, "Resume new group"));
-        assert_eq!(new_groups.get(), 1);
-        assert_eq!(app.get_sheet(), "");
-        app.set_sheet("ledger".into());
-        let settings = counter();
-        app.on_group_settings_clicked(bump(&settings));
-        click(&button(&app, "Group settings"));
-        assert_eq!(settings.get(), 1);
-        app.set_sheet("ledger".into());
-        let discards = counter();
-        app.on_discard_group_draft(bump(&discards));
-        click(&button(&app, "Discard draft"));
-        assert_eq!(discards.get(), 1);
-    }
-    {
-        let app = fixture("empty_home.json");
-        assert_label(&app, "No groups yet.");
-        assert_label(&app, "Create a group to start sharing expenses.");
-        for absent in ["Balance header", "Expenses", "Add expense"] {
-            assert!(
-                ElementHandle::find_by_accessible_label(&app, absent)
-                    .next()
-                    .is_none(),
-                "empty Home must not show {absent}"
-            );
-        }
-        let new_groups = counter();
-        app.on_new_group_clicked(bump(&new_groups));
-        click(&button(&app, "New group"));
-        assert_eq!(new_groups.get(), 1);
-        app.set_new_group_action_label("Resume new group".into());
-        app.set_has_new_group_draft(true);
-        assert_label(&app, "Resume new group");
-        assert_label(&app, "Discard draft");
-    }
-}
-
-#[test]
-fn recovery_banner_is_persistent_inside_and_outside_sheets() {
-    i_slint_backend_testing::init_no_event_loop();
-    let app = fixture("recovery_banner.json");
-    let message = "Couldn't save locally — the change wasn't saved. Try again.";
-    assert_label(&app, message);
-    assert_live_region(&app, message, AccessibleLiveness::Assertive);
-    let retries = counter();
-    app.on_retry_save(bump(&retries));
-    click(&button(&app, "Retry save"));
-    assert_eq!(retries.get(), 1);
-    let cancels = counter();
-    app.on_cancel_save(bump(&cancels));
-    click(&button(&app, "Cancel"));
-    assert_eq!(cancels.get(), 1);
-
-    app.set_sheet("member".into());
-    assert_eq!(
-        live_region_count(&app, message, AccessibleLiveness::Assertive),
-        1
-    );
-    assert_eq!(
-        ElementHandle::find_by_accessible_label(&app, "Retry save").count(),
-        1,
-        "only the matching modal operation is actionable; background controls are hidden"
-    );
-    click(&button(&app, "Retry save"));
-    assert_eq!(retries.get(), 2);
-    app.set_sheet("".into());
-    assert_label(&app, "Retry save");
-    app.set_save_pending(true);
-    assert_label(&app, "Saving…");
-    assert_live_region(&app, "Saving…", AccessibleLiveness::Polite);
-    app.set_sheet("member".into());
-    assert_eq!(
-        live_region_count(&app, "Saving…", AccessibleLiveness::Polite),
-        1
-    );
-    app.set_sheet("".into());
-    app.set_save_pending(false);
-    app.set_error_text("Checking whether your change was saved…".into());
-    app.set_recovery_retry_label("Retry".into());
-    assert_label(&app, "Checking whether your change was saved…");
-    assert_label(&app, "Retry");
-    app.set_error_text("Saved data changed. Review your changes and try again.".into());
-    assert_label(
-        &app,
-        "Saved data changed. Review your changes and try again.",
-    );
-}
-
-#[test]
-fn shell_group_creation_maps_draft_and_navigates_only_after_ack() {
-    i_slint_backend_testing::init_no_event_loop();
-    let fixture = ShellFixture::new("group-create");
-    fixture.dispatch(Event::Navigate(Screen::GroupNew));
-    assert_eq!(fixture.app.get_page(), "group-new");
-    fixture.dispatch(Event::SetNewGroupName("Third".to_string()));
-    fixture.dispatch(Event::StageNewPerson {
-        name: "Cy".to_string(),
-    });
-    assert_eq!(fixture.app.get_new_group_name(), "Third");
-    assert_eq!(fixture.app.get_staged_people().row_count(), 1);
-    assert_label(
-        &fixture.app,
-        "Only selected new people are saved when you create the group.",
-    );
-    let self_option = fixture
-        .app
-        .get_new_group_participants()
-        .iter()
-        .find(|participant| participant.is_self)
-        .unwrap();
-    assert!(self_option.checked);
-    assert!(self_option.locked);
-
-    fixture.wire();
-    click(&button(&fixture.app, "Create group"));
-    assert_eq!(fixture.app.get_page(), "home");
-    assert_eq!(fixture.core.borrow().view().screen, Screen::GroupDetail);
-    assert_eq!(fixture.app.get_group_title(), "Third");
-    assert_eq!(fixture.app.get_staged_people().row_count(), 0);
-    assert_eq!(fixture.app.get_toast(), "Third was created.");
-    assert_live_region(
-        &fixture.app,
-        "Third was created.",
-        AccessibleLiveness::Polite,
-    );
-    let group = fixture.core.borrow().view().group.unwrap();
-    let names = group
-        .participants
-        .iter()
-        .map(|participant| participant.display_name.as_str())
-        .collect::<Vec<_>>();
-    assert!(names.contains(&"Ana"));
-    assert!(names.contains(&"Cy"));
-}
-
-#[test]
-fn shell_management_inline_inputs_survive_unrelated_renders() {
-    i_slint_backend_testing::init_no_event_loop();
-    let fixture = ShellFixture::new("management-form-context");
-    fixture.wire();
-    fixture.dispatch(Event::Navigate(Screen::GroupNew));
-    fixture.app.set_new_group_person_editor_open(true);
-    fixture.app.set_new_group_person_draft_active(true);
-    fixture
-        .app
-        .invoke_new_group_person_name_changed("Partial".into());
-    fixture.dispatch(Event::SetNewGroupName(String::new()));
-    assert!(fixture.app.get_has_new_group_draft());
-    assert_eq!(fixture.app.get_new_group_action_label(), "Resume new group");
-    fixture.dispatch(Event::Navigate(Screen::GroupDetail));
-    fixture.app.invoke_new_group_clicked();
-    assert_eq!(fixture.core.borrow().view().screen, Screen::GroupNew);
-    fixture.dispatch(Event::SetNewGroupName("Draft".to_string()));
-    assert_eq!(fixture.app.get_new_group_person_name(), "Partial");
-
-    fixture.dispatch(Event::Navigate(Screen::GroupSettings));
-    click(&button(&fixture.app, "Rename"));
-    fixture.app.invoke_rename_value_changed("First".into());
-    assert_eq!(
-        fixture.app.get_settings_duplicate_message(),
-        "A group named First already exists."
-    );
-    assert_eq!(
-        fixture.app.get_settings_duplicate_open_id(),
-        fixture.first_ledger.to_string()
-    );
-    fixture.app.invoke_rename_value_changed("Renamed".into());
-    assert!(fixture.app.get_settings_can_save_rename());
-    fixture.dispatch(Event::SetNewGroupName("Unrelated".to_string()));
-    assert_eq!(fixture.app.get_rename_draft_value(), "Renamed");
-    assert!(fixture.app.get_settings_can_save_rename());
-
-    click(&button(&fixture.app, "Add member"));
-    click(&button(&fixture.app, "New member"));
-    fixture
-        .app
-        .invoke_add_person_name_changed("New person".into());
-    fixture.dispatch(Event::SetNewGroupName("Again".to_string()));
-    assert_eq!(fixture.app.get_add_person_name(), "New person");
-    assert!(fixture.app.get_add_person_can_submit());
-    assert_eq!(
-        fixture.app.get_add_person_consequence(),
-        "This adds New person to Second. You can add them to other groups later."
-    );
-}
-
-#[test]
-fn shell_rename_cancel_preserves_input_and_retry_publishes() {
-    i_slint_backend_testing::init_no_event_loop();
-    let fixture = ShellFixture::new("rename-recovery");
-    fixture.wire();
-    fixture.dispatch(Event::Navigate(Screen::GroupSettings));
-    click(&button(&fixture.app, "Rename"));
-    fixture.app.invoke_rename_value_changed("Renamed".into());
-    let state_path = fixture.state_path();
-    let backup = break_store(&state_path);
-    click(&button(&fixture.app, "Save"));
-    assert!(fixture.app.get_rename_editor_open());
-    assert_eq!(fixture.app.get_rename_draft_value(), "Renamed");
-    assert_eq!(fixture.app.get_settings_group_name(), "Second");
-    assert!(
-        fixture
-            .app
-            .get_error_text()
-            .contains("Couldn't save locally")
-    );
-
-    repair_store(&state_path, &backup);
-    click(&button(&fixture.app, "Cancel"));
-    assert_eq!(
-        fixture
-            .core
-            .borrow()
-            .view()
-            .management_outcome
-            .unwrap()
-            .outcome,
-        ManagementOutcome::Cancelled
-    );
-    assert!(fixture.app.get_rename_editor_open());
-    assert_eq!(fixture.app.get_rename_draft_value(), "Renamed");
-    assert_eq!(fixture.app.get_settings_group_name(), "Second");
-    assert!(!fixture.app.get_write_locked());
-    click(&button(&fixture.app, "Save"));
-    assert!(!fixture.app.get_rename_editor_open());
-    assert_eq!(fixture.app.get_settings_group_name(), "Renamed");
-    assert_eq!(
-        fixture
-            .core
-            .borrow()
-            .view()
-            .management_outcome
-            .unwrap()
-            .outcome,
-        ManagementOutcome::Published
-    );
-
-    click(&button(&fixture.app, "Rename"));
-    fixture.app.invoke_rename_value_changed("Final".into());
-    let backup = break_store(&state_path);
-    click(&button(&fixture.app, "Save"));
-    assert!(fixture.app.get_rename_editor_open());
-    repair_store(&state_path, &backup);
-    click(&button(&fixture.app, "Retry save"));
-    assert!(!fixture.app.get_rename_editor_open());
-    assert_eq!(fixture.app.get_settings_group_name(), "Final");
-    assert_eq!(fixture.app.get_toast(), "Group renamed to Final.");
-}
-
-#[test]
-fn shell_membership_add_and_remove_retry_close_on_verified_ack() {
-    i_slint_backend_testing::init_no_event_loop();
-    let fixture = ShellFixture::new("membership-recovery");
-    fixture.dispatch(Event::AddEntity {
-        display_name: "Cy".to_string(),
-    });
-    let cy = entity_id(&fixture.core, "Cy");
-    fixture.wire();
-    fixture.dispatch(Event::Navigate(Screen::GroupSettings));
-
-    click(&button(&fixture.app, "Add member"));
-    fixture.app.invoke_add_person_search_changed("cY".into());
-    assert_eq!(fixture.app.get_addable_people().row_count(), 1);
-    assert_eq!(
-        fixture.app.get_addable_people().row_data(0).unwrap().name,
-        "Cy"
-    );
-    fixture.app.invoke_add_person_search_changed("zz".into());
-    assert_eq!(fixture.app.get_addable_people().row_count(), 0);
-    assert_eq!(
-        fixture.app.get_add_person_no_match(),
-        "No people match \"zz\"."
-    );
-    fixture.app.invoke_add_person_search_changed("".into());
-    click(&button(&fixture.app, "Add Cy to Second"));
-    assert_eq!(fixture.app.get_sheet(), "");
-    assert_eq!(fixture.app.get_focus_target(), cy.to_string());
-    assert!(
-        fixture
-            .core
-            .borrow()
-            .view()
-            .group_settings
-            .members
-            .iter()
-            .any(|member| member.display_name == "Cy")
-    );
-
-    click(&button(&fixture.app, "Add member"));
-    click(&button(&fixture.app, "New member"));
-    fixture.app.invoke_add_person_name_changed("Dee".into());
-    let state_path = fixture.state_path();
-    let backup = break_store(&state_path);
-    click(&last_button(&fixture.app, "Add member"));
-    assert_eq!(fixture.app.get_sheet(), "add-member");
-    assert!(fixture.app.get_add_person_editor_open());
-    assert!(
-        !fixture
-            .core
-            .borrow()
-            .view()
-            .entities
-            .iter()
-            .any(|entity| entity.display_name == "Dee")
-    );
-    repair_store(&state_path, &backup);
-    click(&last_button(&fixture.app, "Retry save"));
-    assert_eq!(fixture.app.get_sheet(), "");
-    assert!(!fixture.app.get_add_person_editor_open());
-    assert_eq!(
-        fixture.app.get_focus_target(),
-        entity_id(&fixture.core, "Dee").to_string()
-    );
-    assert_eq!(fixture.app.get_toast(), "Dee was added to Second.");
-
-    click(&button(&fixture.app, "Manage Bo"));
-    let backup = break_store(&state_path);
-    click(&button(&fixture.app, "Remove Bo from Second"));
-    assert_eq!(fixture.app.get_sheet(), "member");
-    assert!(
-        fixture
-            .core
-            .borrow()
-            .view()
-            .group_settings
-            .members
-            .iter()
-            .any(|member| member.display_name == "Bo")
-    );
-    repair_store(&state_path, &backup);
-    click(&last_button(&fixture.app, "Retry save"));
-    assert_eq!(fixture.app.get_sheet(), "");
-    assert!(
-        !fixture
-            .core
-            .borrow()
-            .view()
-            .group_settings
-            .members
-            .iter()
-            .any(|member| member.display_name == "Bo")
-    );
-    assert_eq!(fixture.app.get_focus_target(), cy.to_string());
-    assert_eq!(fixture.app.get_toast(), "Bo was removed from Second.");
-}
-
-#[test]
-fn shell_management_form_context_is_scoped_to_group_id() {
-    i_slint_backend_testing::init_no_event_loop();
-    let fixture = ShellFixture::new("management-group-context");
-    fixture.wire();
-    fixture.dispatch(Event::Navigate(Screen::GroupSettings));
-    click(&button(&fixture.app, "Rename"));
-    fixture.app.invoke_rename_value_changed("Renamed".into());
-    click(&button(&fixture.app, "Add member"));
-    click(&button(&fixture.app, "New member"));
-    fixture
-        .app
-        .invoke_add_person_name_changed("New person".into());
-    fixture.app.invoke_add_person_search_changed("New".into());
-
-    fixture.dispatch(Event::SwitchLedger(fixture.first_ledger));
-    assert!(!fixture.app.get_rename_draft_active());
-    assert_eq!(fixture.app.get_add_person_name(), "");
-    assert_eq!(fixture.app.get_add_person_search(), "");
-
-    fixture.dispatch(Event::SwitchLedger(fixture.second_ledger));
-    assert!(fixture.app.get_rename_draft_active());
-    assert_eq!(fixture.app.get_rename_draft_value(), "Renamed");
-    assert_eq!(fixture.app.get_add_person_name(), "New person");
-    assert_eq!(fixture.app.get_add_person_search(), "New");
-    assert!(fixture.app.get_add_person_editor_open());
-
-    fixture.dispatch(Event::Navigate(Screen::GroupSettings));
-    assert!(fixture.app.get_rename_editor_open());
-    click(&button(&fixture.app, "Add member"));
-    assert_eq!(fixture.app.get_sheet(), "add-member");
-    assert_eq!(fixture.app.get_add_person_name(), "New person");
-    assert!(fixture.app.get_add_person_editor_open());
-}
-
-#[test]
-fn rename_back_reopens_the_same_unfinished_draft() {
-    i_slint_backend_testing::init_no_event_loop();
-    let fixture = ShellFixture::new("rename-resume");
-    fixture.wire();
-    fixture.dispatch(Event::Navigate(Screen::GroupSettings));
-    click(&button(&fixture.app, "Rename"));
-    fixture
-        .app
-        .invoke_rename_value_changed("Unfinished name".into());
-
-    assert!(fixture.app.invoke_back_pressed());
-    assert!(!fixture.app.get_rename_editor_open());
-    assert_eq!(fixture.app.get_rename_draft_value(), "Unfinished name");
-    click(&button(&fixture.app, "Rename"));
-    assert!(fixture.app.get_rename_editor_open());
-    assert_eq!(fixture.app.get_rename_draft_value(), "Unfinished name");
-    assert!(fixture.app.get_settings_can_save_rename());
-}
-
-#[test]
-fn add_existing_preserves_an_unrelated_open_new_person_editor() {
-    i_slint_backend_testing::init_no_event_loop();
-    let fixture = ShellFixture::new("add-existing-preserves-editor");
-    fixture.dispatch(Event::AddEntity {
-        display_name: "Cy".to_string(),
-    });
-    fixture.wire();
-    fixture.dispatch(Event::Navigate(Screen::GroupSettings));
-    click(&button(&fixture.app, "Add member"));
-    click(&button(&fixture.app, "New member"));
-    fixture
-        .app
-        .invoke_add_person_name_changed("Unfinished".into());
-
-    click(&button(&fixture.app, "Add Cy to Second"));
-    assert_eq!(fixture.app.get_sheet(), "add-member");
-    assert!(fixture.app.get_add_person_editor_open());
-    assert_eq!(fixture.app.get_add_person_name(), "Unfinished");
-    assert_eq!(fixture.app.get_focus_target(), "add-person-name");
-    assert!(
-        fixture
-            .core
-            .borrow()
-            .view()
-            .group_settings
-            .members
-            .iter()
-            .any(|member| member.display_name == "Cy")
-    );
-}
-
-#[test]
-fn group_switch_checked_row_is_local_and_verified_switch_resets_home() {
-    i_slint_backend_testing::init_no_event_loop();
-    let fixture = ShellFixture::new("switch-reset");
-    fixture.wire();
-    fixture.app.set_tab(2);
-    fixture.app.set_home_scroll_offset(99.0);
-
-    click(&button(&fixture.app, "Choose group: Second"));
-    click(&button(&fixture.app, "Current group: Second"));
-    assert_eq!(fixture.app.get_sheet(), "");
-    assert_eq!(fixture.app.get_tab(), 2);
-    assert_eq!(fixture.app.get_home_scroll_offset(), 99.0);
-    assert_eq!(
-        fixture.core.borrow().view().group.unwrap().id,
-        fixture.second_ledger
-    );
-
-    click(&button(&fixture.app, "Choose group: Second"));
-    click(&button(&fixture.app, "Choose group: First"));
-    assert_eq!(
-        fixture.core.borrow().view().group.unwrap().id,
-        fixture.first_ledger
-    );
-    assert_eq!(fixture.app.get_tab(), 0);
-    assert_eq!(fixture.app.get_home_scroll_offset(), 0.0);
-}
-
-#[test]
-fn recovery_retry_is_scoped_to_the_frozen_member_operation() {
-    i_slint_backend_testing::init_no_event_loop();
-    let fixture = ShellFixture::new("scoped-recovery");
-    fixture.dispatch(Event::AddEntity {
-        display_name: "Cy".to_string(),
-    });
-    let cy = entity_id(&fixture.core, "Cy");
-    fixture.dispatch(Event::AddLedgerParticipant {
-        ledger_id: fixture.second_ledger,
-        entity_id: cy,
-    });
-    fixture.wire();
-    fixture.dispatch(Event::Navigate(Screen::GroupSettings));
-    click(&button(&fixture.app, "Manage Bo"));
-    let state_path = fixture.state_path();
-    let backup = break_store(&state_path);
-    click(&button(&fixture.app, "Remove Bo from Second"));
-    assert!(
-        fixture
-            .app
-            .get_error_text()
-            .contains("Couldn't save locally")
-    );
-
-    click(&button(&fixture.app, "Close"));
-    click(&button(&fixture.app, "Manage Cy"));
-    assert!(
-        ElementHandle::find_by_accessible_label(&fixture.app, "Retry save")
-            .next()
-            .is_none(),
-        "Cy's sheet must not offer Bo's frozen retry"
-    );
-    fixture.app.invoke_retry_save();
-    assert!(
-        fixture
-            .core
-            .borrow()
-            .view()
-            .group_settings
-            .members
-            .iter()
-            .any(|member| member.display_name == "Bo")
-    );
-    assert!(
-        fixture
-            .core
-            .borrow()
-            .view()
-            .group_settings
-            .members
-            .iter()
-            .any(|member| member.display_name == "Cy")
-    );
-
-    click(&button(&fixture.app, "Close"));
-    click(&button(&fixture.app, "Manage Bo"));
-    repair_store(&state_path, &backup);
-    click(&button(&fixture.app, "Retry save"));
-    assert!(
-        !fixture
-            .core
-            .borrow()
-            .view()
-            .group_settings
-            .members
-            .iter()
-            .any(|member| member.display_name == "Bo")
-    );
-    assert!(
-        fixture
-            .core
-            .borrow()
-            .view()
-            .group_settings
-            .members
-            .iter()
-            .any(|member| member.display_name == "Cy")
-    );
 }
 
 #[test]
@@ -2656,566 +1295,444 @@ fn focus_ring_is_shown_for_keyboard_input_only() {
     );
 }
 
-#[test]
-fn duplicate_person_offers_select_existing_in_creation_and_settings() {
-    i_slint_backend_testing::init_no_event_loop();
-    {
-        let fixture = ShellFixture::new("duplicate-create");
-        fixture.wire();
-        fixture.dispatch(Event::Navigate(Screen::GroupNew));
-        click(&button(&fixture.app, "New member"));
-        fixture
-            .app
-            .invoke_new_group_person_name_changed("Bo".into());
-        assert_eq!(fixture.app.get_new_group_person_match_label(), "Select Bo");
-        click(&button(&fixture.app, "Select Bo"));
-        assert!(!fixture.app.get_new_group_person_editor_open());
-        assert!(
-            fixture
-                .core
-                .borrow()
-                .view()
-                .group_new
-                .participants
-                .iter()
-                .any(|participant| participant.display_name == "Bo" && participant.checked)
-        );
-        assert_eq!(fixture.core.borrow().view().entities.len(), 2);
-    }
-    {
-        let fixture = ShellFixture::new("duplicate-settings");
-        fixture.dispatch(Event::AddEntity {
-            display_name: "Cy".to_string(),
-        });
-        fixture.wire();
-        fixture.dispatch(Event::Navigate(Screen::GroupSettings));
-        click(&button(&fixture.app, "Add member"));
-        click(&button(&fixture.app, "New member"));
-        fixture.app.invoke_add_person_name_changed("Cy".into());
-        assert_eq!(fixture.app.get_add_person_match_label(), "Add Cy to Second");
-        click(&button(&fixture.app, "Add Cy to Second"));
-        assert!(fixture.app.get_add_person_editor_open());
-        assert_eq!(fixture.app.get_add_person_name(), "Cy");
-        assert!(
-            fixture
-                .core
-                .borrow()
-                .view()
-                .group_settings
-                .members
-                .iter()
-                .any(|member| member.display_name == "Cy")
-        );
-    }
+// ---------------------------------------------------------------------------
+// Shell-driven tests (core + storage through the real dispatch path)
+// ---------------------------------------------------------------------------
+
+struct ShellFixture {
+    app: AppWindow,
+    core: SharedCore,
+    context: Rc<RefCell<FormContext>>,
+    storage: SharedStorage,
+    root: PathBuf,
+    first_group: Uuid,
+    second_group: Uuid,
 }
 
-#[test]
-fn blank_submits_surface_all_required_validation_copy() {
-    i_slint_backend_testing::init_no_event_loop();
-    let fixture = ShellFixture::new("blank-validation");
-    fixture.wire();
-    fixture.dispatch(Event::Navigate(Screen::GroupNew));
-    fixture.app.invoke_create_group_clicked();
-    assert_label(&fixture.app, "Enter a group name.");
-
-    click(&button(&fixture.app, "New member"));
-    click(&button(&fixture.app, "Add member"));
-    assert_label(&fixture.app, "Enter a name.");
-
-    let mut session = Session::default();
-    session.selected_entity = Some(Uuid::new_v4());
-    session.screen = Screen::GroupNew;
-    let model = Model {
-        session,
-        ..Model::default()
-    };
-    let app = AppWindow::new().unwrap();
-    app.show().unwrap();
-    let core = testing::core_with(model);
-    let context = testing::form_context();
-    let root = std::env::temp_dir().join(format!("borrowchecker-blank-{}", Uuid::new_v4()));
-    fs::create_dir_all(&root).unwrap();
-    let storage = testing::storage(root.join("state.json"));
-    testing::wire(&app, &core, &storage, &context);
-    testing::dispatch(
-        &app,
-        &core,
-        &storage,
-        Event::SetNewGroupName("Named".to_string()),
-        context.as_ref(),
-    );
-    app.invoke_create_group_clicked();
-    assert_label(&app, "Select at least one member.");
-}
-
-#[test]
-fn removal_warning_is_core_projected_for_blank_rows_in_both_modes() {
-    i_slint_backend_testing::init_no_event_loop();
-    for mode in [SplitMode::Equal, SplitMode::Custom] {
-        let fixture = ShellFixture::new("core-draft-warning");
-        fixture.open_editor();
-        let bo = entity_id(&fixture.core, "Bo");
-        if mode == SplitMode::Custom {
-            fixture.dispatch(Event::SetDraftSplitMode(SplitMode::Custom));
-            fixture.dispatch(Event::SetCustomShare {
-                entity_id: bo,
-                input: String::new(),
-            });
+impl ShellFixture {
+    fn new(label: &str) -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "borrowchecker-poc-ui-{}-{}-{}",
+            std::process::id(),
+            label,
+            Uuid::new_v4()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let storage = testing::storage(root.join("state.json"));
+        let app = AppWindow::new().unwrap();
+        app.show().unwrap();
+        let core = testing::core_with(Model::default());
+        let context = testing::form_context();
+        let first_group = Self::add_group(&app, &core, &storage, &context, "First");
+        let second_group = Self::add_group(&app, &core, &storage, &context, "Second");
+        Self {
+            app,
+            core,
+            context,
+            storage,
+            root,
+            first_group,
+            second_group,
         }
-        fixture.dispatch(Event::Navigate(Screen::GroupSettings));
-        let member = fixture
-            .core
+    }
+
+    /// Atomically create a group with creator Ana and staged member Bo
+    /// through the core's creation flow, driven like the shell drives it.
+    fn add_group(
+        app: &AppWindow,
+        core: &SharedCore,
+        storage: &SharedStorage,
+        context: &RefCell<FormContext>,
+        name: &str,
+    ) -> Uuid {
+        testing::dispatch(
+            app,
+            core,
+            storage,
+            Event::SetNewGroupName(name.to_string()),
+            context,
+        );
+        testing::dispatch(
+            app,
+            core,
+            storage,
+            Event::SetCreatorName("Ana".to_string()),
+            context,
+        );
+        testing::dispatch(
+            app,
+            core,
+            storage,
+            Event::StageNewPerson {
+                name: "Bo".to_string(),
+            },
+            context,
+        );
+        testing::dispatch(app, core, storage, Event::CreateGroup, context);
+        core.borrow().view().groups.last().unwrap().id
+    }
+
+    fn dispatch(&self, event: Event) {
+        testing::dispatch(
+            &self.app,
+            &self.core,
+            &self.storage,
+            event,
+            self.context.as_ref(),
+        );
+    }
+
+    fn wire(&self) {
+        testing::wire(&self.app, &self.core, &self.storage, &self.context);
+    }
+
+    fn state_path(&self) -> PathBuf {
+        self.root.join("state.json")
+    }
+
+    fn open_editor(&self) {
+        self.dispatch(Event::OpenExpenseForm(None));
+        self.dispatch(Event::SetDraftAmount("12".to_string()));
+    }
+
+    fn current_group(&self) -> Uuid {
+        self.core
             .borrow()
             .view()
-            .group_settings
-            .members
+            .groups
             .iter()
-            .find(|member| member.id == bo)
+            .find(|group| group.is_current)
             .unwrap()
-            .clone();
-        assert_eq!(
-            member.draft_warning,
-            "You'll need to update an unfinished expense."
-        );
-        let projected = fixture
-            .app
-            .get_settings_members()
-            .iter()
-            .find(|member| member.id == bo.to_string())
-            .unwrap();
-        assert_eq!(projected.draft_warning, member.draft_warning);
+            .id
     }
 }
 
-#[test]
-fn stale_custom_row_remove_refreshes_the_displayed_editor() {
-    i_slint_backend_testing::init_no_event_loop();
-    let fixture = ShellFixture::new("stale-row-refresh");
-    fixture.wire();
-    fixture.open_editor();
-    let bo = entity_id(&fixture.core, "Bo");
-    fixture.dispatch(Event::SetDraftSplitMode(SplitMode::Custom));
-    fixture.dispatch(Event::SetCustomShare {
-        entity_id: bo,
-        input: String::new(),
-    });
-    fixture.dispatch(Event::Navigate(Screen::GroupSettings));
-    fixture.dispatch(Event::RemoveLedgerParticipant {
-        ledger_id: fixture.second_ledger,
-        entity_id: bo,
-    });
-    fixture.dispatch(Event::Navigate(Screen::Editor));
+fn break_store(path: &Path) -> PathBuf {
+    let backup = path.with_extension("backup");
+    fs::rename(path, &backup).unwrap();
+    fs::create_dir_all(path).unwrap();
+    backup
+}
 
-    let stale = fixture
-        .app
-        .get_custom_shares()
+fn repair_store(path: &Path, backup: &Path) {
+    fs::remove_dir_all(path).unwrap();
+    fs::rename(backup, path).unwrap();
+}
+
+fn member_id(core: &SharedCore, name: &str) -> Uuid {
+    core.borrow()
+        .view()
+        .members
         .iter()
-        .find(|share| share.entity_id == bo.to_string())
-        .unwrap();
-    assert!(!stale.valid);
-    assert_eq!(stale.input, "");
-    click(&button(&fixture.app, "Remove Bo from the split."));
+        .find(|member| member.display_name == name)
+        .unwrap()
+        .id
+}
+
+fn manual_dispute_vm(expense_id: Uuid, version_id: Uuid, summary: &str) -> DisputeVm {
+    DisputeVm {
+        expense_id,
+        picked: None,
+        choices: vec![ChoiceVm {
+            version_id,
+            author_name: "Ana".to_string(),
+            color_index: 0,
+            time_text: "Dec 25 12:53".to_string(),
+            summary: summary.to_string(),
+            amount_text: Some("12.00 EUR".to_string()),
+        }],
+    }
+}
+
+fn share_input(app: &AppWindow, member_id: &str) -> String {
+    app.get_custom_shares()
+        .iter()
+        .find(|share| share.entity_id == member_id)
+        .map(|share| share.input.to_string())
+        .unwrap()
+}
+
+fn participant_checked(app: &AppWindow, member_id: &str) -> bool {
+    app.get_equal_participants()
+        .iter()
+        .find(|participant| participant.id == member_id)
+        .map(|participant| participant.checked)
+        .unwrap()
+}
+
+#[test]
+fn shell_save_failure_retries_same_operation_and_preserves_scroll() {
+    i_slint_backend_testing::init_no_event_loop();
+    let fixture = ShellFixture::new("save-retry");
+    fixture.open_editor();
+    fixture.app.set_home_scroll_offset(123.0);
+    let state_path = fixture.state_path();
+    let backup = break_store(&state_path);
+    fixture.dispatch(Event::SubmitExpense);
+    assert_eq!(fixture.app.get_page(), "editor");
     assert!(
         fixture
             .app
-            .get_custom_shares()
-            .iter()
-            .all(|share| share.entity_id != bo.to_string()),
-        "the displayed rows refresh after explicit stale-row removal"
+            .get_error_text()
+            .contains("Couldn't save locally")
     );
+
+    fixture.wire();
+    repair_store(&state_path, &backup);
+    click(&button(&fixture.app, "Retry save"));
+    assert_eq!(fixture.app.get_error_text(), "");
+    assert_eq!(fixture.app.get_page(), "home");
+    assert_eq!(fixture.app.get_home_scroll_offset(), 123.0);
+    assert_eq!(fixture.core.borrow().view().screen, Screen::GroupDetail);
+}
+
+#[test]
+fn shell_group_failure_retries_with_last_good_view() {
+    i_slint_backend_testing::init_no_event_loop();
+    let fixture = ShellFixture::new("group-retry");
+    let state_path = fixture.state_path();
+    let backup = break_store(&state_path);
+    fixture.dispatch(Event::SwitchGroup(fixture.first_group));
+    assert!(!fixture.app.get_loading_ledger());
+    assert_eq!(
+        fixture.app.get_ledger_error_text(),
+        "Couldn't open First. Try again."
+    );
+    assert_eq!(
+        fixture.current_group(),
+        fixture.second_group,
+        "the last good group remains visible after failure"
+    );
+
+    fixture.wire();
+    repair_store(&state_path, &backup);
+    click(&button(&fixture.app, "Retry group load"));
+    assert_eq!(fixture.app.get_ledger_error_text(), "");
+    assert!(!fixture.app.get_loading_ledger());
+    assert_eq!(fixture.current_group(), fixture.first_group);
+}
+
+#[test]
+fn shell_startup_retry_and_back_paths() {
+    i_slint_backend_testing::init_no_event_loop();
+    let fixture = ShellFixture::new("startup-back");
+    let state_path = fixture.state_path();
+    let backup = break_store(&state_path);
+    fixture.dispatch(Event::RetryLoad);
+    assert_eq!(
+        fixture.app.get_load_error_text(),
+        "Something went wrong. Try again."
+    );
+    fixture.wire();
+    repair_store(&state_path, &backup);
+    click(&button(&fixture.app, "Retry load"));
+    assert_eq!(fixture.app.get_load_error_text(), "");
+
+    fixture.app.set_page("editor".into());
+    fixture.app.set_sheet("payer".into());
+    assert!(testing::back(
+        &fixture.app,
+        &fixture.core,
+        &fixture.storage,
+        fixture.context.as_ref()
+    ));
+    assert_eq!(fixture.app.get_sheet(), "");
+    assert!(testing::back(
+        &fixture.app,
+        &fixture.core,
+        &fixture.storage,
+        fixture.context.as_ref()
+    ));
+    assert_eq!(fixture.app.get_page(), "home");
+    assert!(!testing::back(
+        &fixture.app,
+        &fixture.core,
+        &fixture.storage,
+        fixture.context.as_ref()
+    ));
+}
+
+#[test]
+fn shell_successful_save_keeps_scroll_offset() {
+    i_slint_backend_testing::init_no_event_loop();
+    let fixture = ShellFixture::new("scroll-save");
+    fixture.open_editor();
+    fixture.app.set_home_scroll_offset(77.0);
+    fixture.dispatch(Event::SubmitExpense);
+    assert_eq!(fixture.app.get_page(), "home");
+    assert_eq!(fixture.app.get_home_scroll_offset(), 77.0);
+    assert_eq!(fixture.core.borrow().view().screen, Screen::GroupDetail);
+}
+
+#[test]
+fn shell_review_maps_all_disputes_and_deleted_pick_flag() {
+    i_slint_backend_testing::init_no_event_loop();
+    let fixture = ShellFixture::new("review-all");
+    let first_id = Uuid::new_v4();
+    let second_id = Uuid::new_v4();
+    let first = manual_dispute_vm(first_id, Uuid::new_v4(), "Lunch");
+    let second = manual_dispute_vm(second_id, Uuid::new_v4(), "Second expense");
+    let mut vm = fixture.core.borrow().view();
+    vm.disputes = vec![first.clone(), second];
+    vm.dispute_review = Some(first);
+    testing::push(&fixture.app, &vm, fixture.context.as_ref());
+    assert_eq!(fixture.app.get_review_disputes().row_count(), 2);
+
+    let mut deleted = manual_dispute_vm(Uuid::new_v4(), Uuid::new_v4(), "Deleted");
+    deleted.picked = Some(deleted.choices[0].version_id);
+    deleted.choices[0].amount_text = None;
+    vm.disputes = vec![deleted];
+    vm.dispute_review = None;
+    testing::push(&fixture.app, &vm, fixture.context.as_ref());
     assert!(
         fixture
-            .core
-            .borrow()
-            .view()
-            .editor
-            .custom_shares
-            .iter()
-            .all(|share| share.entity_id != bo)
+            .app
+            .get_review_disputes()
+            .row_data(0)
+            .unwrap()
+            .selected_is_deleted
     );
 }
 
 #[test]
-fn initial_loading_modal_sheets_and_ime_back_are_enforced() {
+fn idle_generic_error_has_no_retry_button() {
     i_slint_backend_testing::init_no_event_loop();
-    {
-        let app = fixture("empty_home.json");
-        app.set_initial_loading(true);
-        assert_label(&app, "Loading…");
-        assert!(
-            ElementHandle::find_by_accessible_label(&app, "New group")
-                .next()
-                .is_none(),
-            "empty Home must not flash through the initial loading overlay"
-        );
-        app.set_initial_loading(false);
-        assert_label(&app, "New group");
-    }
-    {
-        let app = fixture("editor.json");
-        app.set_error_text("Couldn't save locally — the change wasn't saved. Try again.".into());
-        app.set_error_retry_visible(true);
-        app.set_cancel_save_visible(true);
-        app.set_save_pending(true);
-        for sheet in ["payer", "mode"] {
-            app.set_sheet(sheet.into());
-            assert!(
-                ElementHandle::find_by_accessible_label(&app, "Retry save")
-                    .next()
-                    .is_none()
-            );
-            assert!(
-                ElementHandle::find_by_accessible_label(&app, "Saving…")
-                    .next()
-                    .is_none()
-            );
-            assert!(
-                ElementHandle::find_by_accessible_label(&app, "Cancel")
-                    .next()
-                    .is_none()
-            );
-        }
-        app.set_sheet("ledger".into());
-        assert!(
-            ElementHandle::find_by_accessible_label(&app, "Sync")
-                .next()
-                .is_none(),
-            "background controls are not actionable while a sheet is open"
-        );
-    }
-    {
-        let app = fixture("member_sheet_blocked.json");
-        app.set_keyboard_height(300.0);
-        let dismissals = counter();
-        app.on_ime_dismiss(bump(&dismissals));
-        assert!(app.invoke_back_pressed());
-        assert_eq!(app.get_sheet(), "member");
-        assert_eq!(app.get_keyboard_height(), 300.0);
-        assert!(app.get_ime_back_consumed());
-        assert_eq!(dismissals.get(), 1);
-        assert!(app.invoke_back_pressed());
-        assert_eq!(app.get_sheet(), "");
-    }
-}
+    let fixture = ShellFixture::new("idle-error");
+    let mut vm = fixture.core.borrow().view();
+    vm.save_state = SaveState::Idle;
+    vm.recovery_action = None;
+    vm.recovery_message = None;
+    vm.error = Some("Something went wrong. Try again.".into());
 
-#[test]
-fn sheet_dismiss_restores_opener_and_narrow_create_falls_below_form() {
-    i_slint_backend_testing::init_no_event_loop();
-    {
-        let app = fixture("home.json");
-        app.set_sheet_opener("group-chooser".into());
-        app.set_sheet("ledger".into());
-        let generation = app.get_focus_generation();
-        app.invoke_close_sheet();
-        assert_eq!(app.get_focus_target(), "group-chooser");
-        assert_eq!(app.get_focus_generation(), generation + 1);
-    }
-    {
-        let app = fixture("new_group.json");
-        app.window().set_size(slint::LogicalSize::new(320.0, 790.0));
-        let create = button(&app, "Create group");
-        let group_name = ElementHandle::find_by_accessible_label(&app, "Group name")
-            .next()
-            .unwrap();
-        assert!(create.absolute_position().y > group_name.absolute_position().y);
-        assert_eq!(
-            ElementHandle::find_by_accessible_label(&app, "Create group")
-                .filter(|element| element.accessible_role() == Some(AccessibleRole::Button))
-                .count(),
-            1
-        );
-        app.window().set_size(slint::LogicalSize::new(420.0, 790.0));
-        let create = button(&app, "Create group");
-        assert!(create.absolute_position().y < group_name.absolute_position().y);
-    }
-}
-
-#[test]
-fn legacy_empty_home_cta_fab_copy_and_missing_group_action_are_consistent() {
-    i_slint_backend_testing::init_no_event_loop();
-    let shell = ShellFixture::new("legacy-empty-home");
-    shell.wire();
-    let mut vm = shell.core.borrow().view();
-    let group = vm.group.as_mut().unwrap();
-    group.participants.clear();
-    group.expenses.clear();
-    testing::push(&shell.app, &vm, shell.context.as_ref());
-    assert!(!shell.app.get_expense_action_enabled());
-    assert_eq!(shell.app.get_empty_expenses_text(), "No expenses yet.");
+    testing::push(&fixture.app, &vm, fixture.context.as_ref());
+    assert_eq!(
+        fixture.app.get_error_text(),
+        "Something went wrong. Try again."
+    );
+    assert!(!fixture.app.get_error_retry_visible());
     assert!(
-        ElementHandle::find_by_accessible_label(&shell.app, "Add expense")
+        ElementHandle::find_by_accessible_label(&fixture.app, "Retry save")
             .next()
             .is_none()
     );
-    click(&button(&shell.app, "Add member"));
-    assert_eq!(shell.app.get_page(), "group-settings");
-    assert_eq!(shell.app.get_sheet(), "add-member");
-
-    let app = fixture("group_settings.json");
-    app.set_settings_group_id("".into());
-    click(&button(&app, "Choose group"));
-    assert_eq!(app.get_sheet(), "ledger");
 }
 
 #[test]
-fn spoken_overflow_self_state_and_single_dispute_action_are_exposed() {
+fn idle_recovery_message_has_no_retry_banner() {
     i_slint_backend_testing::init_no_event_loop();
-    {
-        let fixture = ShellFixture::new("spoken-overflow");
-        let mut vm = fixture.core.borrow().view();
-        for (index, name) in ["Cy", "Dee"].into_iter().enumerate() {
-            vm.group.as_mut().unwrap().participants.push(EntityVm {
-                id: Uuid::new_v4(),
-                display_name: name.to_string(),
-                removed: false,
-                is_selected: false,
-                color_index: index as u8,
-                action_label: String::new(),
-            });
-        }
-        testing::push(&fixture.app, &vm, fixture.context.as_ref());
-        assert_eq!(fixture.app.get_participant_overflow(), "+1");
-        assert_eq!(
-            fixture.app.get_participant_overflow_label(),
-            "1 more member"
-        );
-        vm.group.as_mut().unwrap().participants.push(EntityVm {
-            id: Uuid::new_v4(),
-            display_name: "Eli".to_string(),
-            removed: false,
-            is_selected: false,
-            color_index: 3,
-            action_label: String::new(),
-        });
-        testing::push(&fixture.app, &vm, fixture.context.as_ref());
-        assert_eq!(fixture.app.get_participant_overflow(), "+2");
-        assert_eq!(
-            fixture.app.get_participant_overflow_label(),
-            "2 more members"
-        );
-    }
-    {
-        let app = fixture("group_settings.json");
-        assert_eq!(
-            button(&app, "Manage Ana").accessible_description(),
-            Some("Ana (you)".into())
-        );
-        assert_eq!(
-            ElementHandle::find_by_accessible_label(&app, "Review conflict").count(),
-            1
-        );
-        let self_sheet = fixture("member_sheet_self.json");
-        assert!(
-            ElementHandle::find_by_accessible_label(&self_sheet, "Ana (you)")
-                .any(|element| element.accessible_description() == Some("Ana (you)".into()))
-        );
-    }
-}
-
-#[test]
-fn selection_save_error_is_projected_with_retry() {
-    i_slint_backend_testing::init_no_event_loop();
-    let fixture = ShellFixture::new("selection-error-projection");
+    let fixture = ShellFixture::new("idle-recovery");
     let mut vm = fixture.core.borrow().view();
-    let message = "Opened First, but couldn't save your selection. Try again.";
-    vm.selection_save_error = Some(message.to_string());
-    vm.recovery_message = Some(message.to_string());
-    vm.recovery_action = Some(borrowchecker_core::RecoveryAction::RetrySave);
+    vm.save_state = SaveState::Idle;
+    vm.recovery_action = None;
+    vm.error = None;
+    vm.recovery_message = Some("Saved data changed. Review your changes and try again.".into());
+
     testing::push(&fixture.app, &vm, fixture.context.as_ref());
-    assert_eq!(fixture.app.get_selection_save_error(), message);
-    assert_eq!(fixture.app.get_error_text(), message);
-    assert_label(&fixture.app, "Retry save");
-}
-
-#[test]
-fn create_group_action_exists_at_width_probe_boundaries() {
-    i_slint_backend_testing::init_no_event_loop();
-    let app = fixture("new_group.json");
-    for width in [359.0, 360.0, 375.0, 390.0, 391.0, 430.0] {
-        app.window().set_size(slint::LogicalSize::new(width, 790.0));
-        let create_buttons = ElementHandle::find_by_accessible_label(&app, "Create group")
-            .filter(|element| element.accessible_role() == Some(AccessibleRole::Button))
-            .count();
-        assert_eq!(create_buttons, 1, "Create group missing at width {width}");
-        let create = button(&app, "Create group");
-        let group_name = ElementHandle::find_by_accessible_label(&app, "Group name")
+    assert_eq!(fixture.app.get_error_text(), "");
+    assert!(!fixture.app.get_error_retry_visible());
+    assert!(
+        ElementHandle::find_by_accessible_label(&fixture.app, "Retry save")
             .next()
-            .unwrap();
-        if width < 392.0 {
-            assert!(
-                create.absolute_position().y > group_name.absolute_position().y,
-                "Create group must move below the form at width {width}"
-            );
-        } else {
-            assert!(
-                create.absolute_position().y < group_name.absolute_position().y,
-                "Create group must remain in the header at width {width}"
-            );
-        }
-    }
-}
-
-#[test]
-fn existing_add_preserves_duplicate_select_existing_action() {
-    i_slint_backend_testing::init_no_event_loop();
-    let fixture = ShellFixture::new("preserve-duplicate-action");
-    for name in ["Cy", "Dee"] {
-        fixture.dispatch(Event::AddEntity {
-            display_name: name.to_string(),
-        });
-    }
-    let dee = entity_id(&fixture.core, "Dee");
-    fixture.wire();
-    fixture.dispatch(Event::Navigate(Screen::GroupSettings));
-    click(&button(&fixture.app, "Add member"));
-    click(&button(&fixture.app, "New member"));
-    fixture.app.invoke_add_person_name_changed("Dee".into());
-    assert_eq!(
-        fixture.app.get_add_person_match_label(),
-        "Add Dee to Second"
+            .is_none()
     );
-
-    click(&button(&fixture.app, "Add Cy to Second"));
-    assert!(fixture.app.get_add_person_editor_open());
-    assert_eq!(fixture.app.get_add_person_name(), "Dee");
-    assert_eq!(fixture.app.get_add_person_match_id(), dee.to_string());
     assert_eq!(
-        fixture.app.get_add_person_match_label(),
-        "Add Dee to Second"
+        fixture.app.get_toast(),
+        "Saved data changed. Review your changes and try again."
     );
 }
 
 #[test]
-fn blank_direct_submit_surfaces_validation() {
+fn shell_mode_switch_preserves_selection_text_and_save_semantics() {
     i_slint_backend_testing::init_no_event_loop();
-    let fixture = ShellFixture::new("blank-direct-validation");
+    let fixture = ShellFixture::new("mode-switch");
+    fixture.open_editor();
     fixture.wire();
-    fixture.dispatch(Event::Navigate(Screen::GroupNew));
-    fixture.dispatch(Event::SetNewGroupName(String::new()));
-    assert_eq!(
-        button(&fixture.app, "Create group").accessible_enabled(),
-        Some(false)
-    );
-    fixture.app.invoke_create_group_clicked();
-    assert_label(&fixture.app, "Enter a group name.");
+    let ana = member_id(&fixture.core, "Ana");
+    let bo = member_id(&fixture.core, "Bo");
+    let ana_text = ana.to_string();
+    let bo_text = bo.to_string();
 
-    fixture.dispatch(Event::Navigate(Screen::GroupSettings));
-    click(&button(&fixture.app, "Rename"));
-    fixture.app.invoke_rename_value_changed("".into());
-    assert_eq!(
-        button(&fixture.app, "Save").accessible_enabled(),
-        Some(false)
-    );
     fixture
         .app
-        .invoke_rename_submitted(fixture.second_ledger.to_string().into(), "".into());
-    assert_label(&fixture.app, "Enter a group name.");
+        .invoke_participant_toggled(bo_text.clone().into(), false);
+    fixture.app.invoke_change_mode(false);
+    assert_eq!(share_input(&fixture.app, &ana_text), "1/1");
+    assert_eq!(share_input(&fixture.app, &bo_text), "");
+
+    fixture
+        .app
+        .invoke_custom_share_changed(ana_text.clone().into(), "6".into());
+    fixture
+        .app
+        .invoke_custom_share_changed(bo_text.clone().into(), "6".into());
+    fixture.app.invoke_change_mode(true);
+    assert!(participant_checked(&fixture.app, &ana_text));
+    assert!(participant_checked(&fixture.app, &bo_text));
+    assert_eq!(share_input(&fixture.app, &ana_text), "6");
+    assert_eq!(share_input(&fixture.app, &bo_text), "6");
+
+    fixture
+        .app
+        .invoke_participant_toggled(bo_text.clone().into(), false);
+    fixture.app.invoke_change_mode(false);
+    assert_eq!(share_input(&fixture.app, &ana_text), "1/1");
+    assert_eq!(share_input(&fixture.app, &bo_text), "");
+
+    fixture
+        .app
+        .invoke_custom_share_changed(ana_text.clone().into(), "4".into());
+    fixture.app.invoke_change_mode(true);
+    assert!(participant_checked(&fixture.app, &ana_text));
+    assert!(!participant_checked(&fixture.app, &bo_text));
+    fixture.app.invoke_change_mode(false);
+    assert_eq!(
+        share_input(&fixture.app, &ana_text),
+        "4",
+        "matching custom/equal sets keep custom text instead of re-materializing 1/N"
+    );
+
+    fixture
+        .app
+        .invoke_custom_share_changed(ana_text.clone().into(), "".into());
+    assert!(!fixture.app.get_save_enabled());
+    fixture
+        .app
+        .invoke_custom_share_changed(ana_text.clone().into(), "1".into());
+    assert!(fixture.app.get_save_enabled());
+
+    fixture.app.invoke_change_mode(true);
+    fixture
+        .app
+        .invoke_participant_toggled(ana_text.clone().into(), false);
+    assert!(!fixture.app.get_save_enabled());
 }
 
 #[test]
-fn draft_repairs_in_either_mode_submit_without_deadlock() {
+fn shell_group_creation_maps_draft_and_navigates_only_after_ack() {
     i_slint_backend_testing::init_no_event_loop();
-    {
-        let fixture = ShellFixture::new("equal-mode-repair");
-        fixture.wire();
-        fixture.open_editor();
-        let bo = entity_id(&fixture.core, "Bo");
-        fixture.dispatch(Event::Navigate(Screen::GroupSettings));
-        fixture.dispatch(Event::RemoveLedgerParticipant {
-            ledger_id: fixture.second_ledger,
-            entity_id: bo,
-        });
-        fixture.dispatch(Event::Navigate(Screen::Editor));
-        let impacted = button(&fixture.app, "Bo");
-        assert_eq!(
-            impacted.accessible_description(),
-            Some("Bo is no longer in this group. Review the split before saving.".into())
-        );
-        assert_eq!(impacted.accessible_enabled(), Some(true));
-
-        fixture.app.invoke_change_mode(false);
-        assert!(!fixture.app.get_equal_split());
-        assert!(!fixture.app.get_save_enabled());
-        fixture.app.invoke_change_mode(true);
-        assert!(fixture.app.get_equal_split());
-        assert!(!fixture.app.get_save_enabled());
-        click(&button(&fixture.app, "Bo"));
-        assert!(fixture.core.borrow().view().editor.draft_impacts.is_empty());
-        assert!(fixture.app.get_save_enabled());
-        click(&button(&fixture.app, "Save"));
-        let group = fixture.core.borrow().view().group.unwrap();
-        assert_eq!(group.expenses.len(), 1);
-        assert!(group.expenses[0].meta.contains("Ana paid"));
-    }
-    {
-        let fixture = ShellFixture::new("custom-mode-repair");
-        fixture.wire();
-        fixture.open_editor();
-        let ana = entity_id(&fixture.core, "Ana");
-        let bo = entity_id(&fixture.core, "Bo");
-        fixture.dispatch(Event::SetDraftSplitMode(SplitMode::Custom));
-        fixture.dispatch(Event::SetCustomShare {
-            entity_id: bo,
-            input: String::new(),
-        });
-        fixture.dispatch(Event::Navigate(Screen::GroupSettings));
-        fixture.dispatch(Event::RemoveLedgerParticipant {
-            ledger_id: fixture.second_ledger,
-            entity_id: bo,
-        });
-        fixture.dispatch(Event::Navigate(Screen::Editor));
-        assert!(!fixture.app.get_equal_split());
-        assert!(!fixture.app.get_save_enabled());
-        fixture.app.invoke_change_mode(true);
-        assert!(fixture.app.get_equal_split());
-        assert!(!fixture.app.get_save_enabled());
-        fixture.app.invoke_change_mode(false);
-        assert!(!fixture.app.get_equal_split());
-
-        click(&button(&fixture.app, "Remove Bo from the split."));
-        assert!(fixture.core.borrow().view().editor.draft_impacts.is_empty());
-        fixture
-            .app
-            .invoke_custom_share_changed(ana.to_string().into(), "12".into());
-        assert!(fixture.app.get_save_enabled());
-        click(&button(&fixture.app, "Save"));
-        let group = fixture.core.borrow().view().group.unwrap();
-        assert_eq!(group.expenses.len(), 1);
-        assert!(group.expenses[0].meta.contains("Ana paid"));
-    }
-}
-
-#[test]
-fn shell_keep_own_version_clears_home_conflict_banner() {
-    i_slint_backend_testing::init_no_event_loop();
-    let fixture = ShellFixture::new("keep-own-clears-banner");
-    fixture.open_editor();
-    fixture.dispatch(Event::SubmitExpense);
-    fixture.dispatch(Event::InjectTestDispute);
+    let fixture = ShellFixture::new("group-create");
     fixture.wire();
-    assert_eq!(fixture.app.get_disputes().row_count(), 1);
-    assert!(fixture.app.get_disputed());
-    assert_eq!(fixture.app.get_page(), "review");
+    fixture.dispatch(Event::Navigate(Screen::GroupNew));
+    fixture.app.invoke_new_group_name_changed("Lisbon".into());
+    fixture
+        .app
+        .invoke_new_group_creator_name_changed("Cy".into());
+    assert_eq!(fixture.app.get_page(), "group-new");
+    assert!(fixture.app.get_new_group_can_create());
 
-    // Tap the first choice row (the user's own version), then "Keep this version".
-    let own_label = fixture.app.get_review_disputes().row_data(0).unwrap().choices
-        .row_data(0)
-        .unwrap()
-        .accessible_label;
-    let row = ElementHandle::find_by_accessible_label(&fixture.app, own_label.as_str())
-        .find(|element| element.accessible_role() == Some(AccessibleRole::RadioButton))
-        .expect("own version choice row");
-    click(&row);
-    let selected = fixture.app.get_review_disputes().row_data(0).unwrap().selected;
-    assert!(!selected.is_empty(), "row click must select the version");
-    click(&button(&fixture.app, "Keep this version"));
-
-    // The acknowledged Keep must clear the conflict everywhere on home.
-    let vm = fixture.core.borrow().view();
-    assert!(vm.disputes.is_empty(), "VM disputes must clear after Keep ack");
-    assert_eq!(vm.screen, Screen::GroupDetail);
-    assert!(!fixture.app.get_disputed(), "disputed flag must clear");
-    assert_eq!(fixture.app.get_disputes().row_count(), 0);
+    click(&button(&fixture.app, "Create group"));
+    // The acknowledged creation navigates to the new group's detail.
+    assert_eq!(fixture.core.borrow().view().screen, Screen::GroupDetail);
     assert_eq!(fixture.app.get_page(), "home");
-    assert!(!vm.group.unwrap().disputed, "group must not be flagged disputed");
+    assert_eq!(
+        fixture.core.borrow().view().group.unwrap().display_name,
+        "Lisbon"
+    );
+    let members = &fixture.core.borrow().view().group.unwrap().participants;
+    assert!(
+        members
+            .iter()
+            .any(|member| member.display_name == "Cy" && member.is_selected),
+        "the creator is the selected identity in the new group"
+    );
 }

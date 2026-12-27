@@ -7,10 +7,12 @@
 use std::fs;
 use std::path::PathBuf;
 
+use uuid::Uuid;
+
 use borrowchecker_storage::adapter_ops;
 use borrowchecker_storage::{
-    Change, Document, HistoryEntry, HistoryScope, LookupOutcome, PullResult, PushResult, Reducer,
-    Storage, StorageError, VersionedState,
+    Change, Document, Envelope, HistoryScope, LookupOutcome, Reducer, Storage, StorageError,
+    SyncReport, VersionedState,
 };
 
 /// A [`Storage`] backend persisting the event log to a single JSON file.
@@ -30,16 +32,7 @@ impl JsonFile {
 
     fn read_doc(&self) -> Result<Option<Document>, StorageError> {
         match fs::read(&self.path) {
-            Ok(bytes) => {
-                let value: serde_json::Value = serde_json::from_slice(&bytes)
-                    .map_err(|e| StorageError::Corrupt(e.to_string()))?;
-                // Reject a future envelope before looking at its unknown schema.
-                adapter_ops::validate_format_value(&value)?;
-                let document: Document = serde_json::from_value(value)
-                    .map_err(|e| StorageError::Corrupt(e.to_string()))?;
-                adapter_ops::validate_format(&document)?;
-                Ok(Some(document))
-            }
+            Ok(bytes) => Ok(Some(adapter_ops::decode_local_document(&bytes)?)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(StorageError::Io(e)),
         }
@@ -50,8 +43,7 @@ impl JsonFile {
             fs::create_dir_all(parent)?;
         }
         let tmp = self.path.with_extension("tmp");
-        let bytes =
-            serde_json::to_vec_pretty(doc).map_err(|e| StorageError::Corrupt(e.to_string()))?;
+        let bytes = adapter_ops::encode_local_document(doc)?;
         fs::write(&tmp, bytes)?;
         fs::rename(&tmp, &self.path)?;
         Ok(())
@@ -61,26 +53,19 @@ impl JsonFile {
 impl Storage for JsonFile {
     fn load(&self) -> Result<Option<VersionedState>, StorageError> {
         let doc = self.read_doc()?;
-        if doc.is_none() {
-            return Ok(None);
-        }
-        Ok(Some(VersionedState {
-            version: doc.as_ref().expect("checked").version,
-            state: adapter_ops::materialize(&doc, &self.reducer)?,
-            pending: adapter_ops::no_pending(),
-        }))
+        adapter_ops::versioned_state(&doc, &self.reducer, adapter_ops::no_pending())
     }
 
     fn commit(&self, change: &Change) -> Result<u64, StorageError> {
         let mut doc = self.read_doc()?;
+        // Identical retry: return before creating a temp file or renaming.
         if let Some(document) = doc.as_ref()
             && let Some(existing) = document
                 .changes
                 .iter()
                 .find(|committed| committed.change_id == change.change_id)
-            && existing.content_hash == adapter_ops::hash_content(change)
+            && existing.content_hash == adapter_ops::hash_content(change)?
         {
-            // Identical retry: return before creating a temp file or renaming.
             return Ok(document.version);
         }
         let version = adapter_ops::apply_commit(&mut doc, change)?;
@@ -93,33 +78,41 @@ impl Storage for JsonFile {
         adapter_ops::lookup_change_from(&self.read_doc()?, change)
     }
 
-    fn read_history(&self, scope: HistoryScope) -> Result<Vec<HistoryEntry>, StorageError> {
+    fn read_history(&self, scope: HistoryScope) -> Result<Vec<Envelope>, StorageError> {
         Ok(adapter_ops::read_history_from(&self.read_doc()?, scope))
     }
 
-    fn pull(&self) -> Result<PullResult, StorageError> {
-        // Single-device backend: there is no remote to pull from.
-        Ok(PullResult {
-            remote_changed: false,
-        })
+    fn sync(&self) -> Result<SyncReport, StorageError> {
+        // Single-device backend: there is no remote to sync with.
+        Ok(adapter_ops::local_sync_report())
     }
 
-    fn push(&self) -> Result<PushResult, StorageError> {
-        Ok(PushResult { pushed: false })
+    fn export_group(&self, group_id: Uuid) -> Result<Vec<u8>, StorageError> {
+        adapter_ops::export_group_from(&self.read_doc()?, group_id)
     }
 
-    fn export(&self) -> Result<serde_json::Value, StorageError> {
-        let doc = self.read_doc()?.unwrap_or_else(Document::empty);
-        serde_json::to_value(adapter_ops::exportable(&doc))
-            .map_err(|e| StorageError::Corrupt(e.to_string()))
+    fn import_group(&self, bytes: &[u8], expected_version: u64) -> Result<u64, StorageError> {
+        let mut doc = self.read_doc()?;
+        let version =
+            adapter_ops::import_group_into(&mut doc, bytes, expected_version, &self.reducer)?;
+        if let Some(d) = doc {
+            self.write_doc(&d)?;
+        }
+        Ok(version)
     }
 
-    fn import(&self, data: serde_json::Value) -> Result<(), StorageError> {
-        adapter_ops::validate_format_value(&data)?;
-        let doc: Document =
-            serde_json::from_value(data).map_err(|e| StorageError::Corrupt(e.to_string()))?;
-        adapter_ops::validate_format(&doc)?;
-        self.write_doc(&doc)
+    fn backup_dataset(&self) -> Result<Vec<u8>, StorageError> {
+        adapter_ops::backup_dataset_from(&self.read_doc()?)
+    }
+
+    fn restore_dataset(&self, bytes: &[u8], expected_version: u64) -> Result<u64, StorageError> {
+        let mut doc = self.read_doc()?;
+        let version =
+            adapter_ops::restore_dataset_into(&mut doc, bytes, expected_version, &self.reducer)?;
+        if let Some(d) = doc {
+            self.write_doc(&d)?;
+        }
+        Ok(version)
     }
 
     fn clear(&self) -> Result<(), StorageError> {

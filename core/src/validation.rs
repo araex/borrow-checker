@@ -2,6 +2,9 @@
 //! checked before saving; on failure the error is returned and nothing is
 //! saved. Error strings are the UI copy from `docs/spec/ui-copy.md` — plain
 //! language, say what failed and what to do next.
+//!
+//! Members are group-local and duplicate display names are allowed: identity
+//! is always the member UUID, so name validation only rejects empty names.
 
 use std::collections::BTreeSet;
 use std::str::FromStr;
@@ -14,10 +17,7 @@ use uuid::Uuid;
 
 use crate::Model;
 use crate::accounting::MAX_DECIMAL_SCALE;
-use crate::domain::{
-    CustomShareDraft, Entity, Expense, ExpenseDraft, Ledger, Ratio, Split, SplitKind, SplitMode,
-    StagedPerson,
-};
+use crate::domain::{CustomShareDraft, Expense, ExpenseDraft, Ratio, Split, SplitKind, SplitMode};
 
 /// Why a member cannot be removed from the currently loaded group. The
 /// predicate and the command share this type; frontends never infer eligibility.
@@ -32,17 +32,19 @@ pub enum RemoveBlockReason {
     SettlementReference,
 }
 
-/// Currencies selectable in this milestone (no FX yet).
+/// Currencies selectable in this milestone (no FX entry yet; replay accepts
+/// converted multi-currency histories).
 pub const SUPPORTED_CURRENCIES: &[&str] = &["EUR"];
 /// Largest accepted expense/settlement amount in currency units.
 pub const MAX_AMOUNT: &str = "1000000000000.00";
-fn amount_too_large(amount: &BigDecimal) -> bool {
+
+pub(crate) fn amount_too_large(amount: &BigDecimal) -> bool {
     let (_, scale) = amount.as_bigint_and_scale();
     !(-MAX_DECIMAL_SCALE..=MAX_DECIMAL_SCALE).contains(&scale)
         || amount > &BigDecimal::from_str(MAX_AMOUNT).expect("valid maximum amount")
 }
 
-fn is_whole_payment_unit(amount: &BigDecimal) -> bool {
+pub(crate) fn is_whole_payment_unit(amount: &BigDecimal) -> bool {
     let cents = crate::accounting::exact_decimal(amount) * BigInt::from(100);
     cents.denom() == &BigInt::from(1)
 }
@@ -52,118 +54,14 @@ fn payment_unit_error(currency: &str) -> String {
     format!("The amount must be a whole number of {currency} cents.")
 }
 
-/// Entity display names are non-empty and unique within the group
-/// (tombstones included, so history stays unambiguous).
-pub fn validate_entity_name(
-    entities: &[Entity],
-    name: &str,
-    ignore: Option<Uuid>,
-) -> Result<String, String> {
+/// Member display names are non-empty after trimming. Duplicate names are
+/// allowed — records are distinguished by member UUID, never by name.
+pub fn validate_person_name(name: &str) -> Result<String, String> {
     let name = name.trim();
     if name.is_empty() {
-        return Err("Name must not be empty".to_string());
-    }
-    if entities
-        .iter()
-        .any(|e| Some(e.id) != ignore && e.display_name == name)
-    {
-        return Err(format!("The name '{name}' is already taken"));
+        return Err("Enter a name.".to_string());
     }
     Ok(name.to_string())
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PersonNameError {
-    Empty,
-    Existing(String),
-    Included(String),
-    Staged(String),
-    Reserved(String),
-}
-
-impl PersonNameError {
-    pub fn copy(&self) -> String {
-        match self {
-            PersonNameError::Empty => "Enter a name.".to_string(),
-            PersonNameError::Existing(name) => {
-                format!("{name} already exists. Choose them from the list.")
-            }
-            PersonNameError::Included(name) => {
-                format!("{name} is already in this group.")
-            }
-            PersonNameError::Staged(name) => format!("{name} is already selected."),
-            PersonNameError::Reserved(name) => {
-                format!("{name} belonged to a removed person. Choose another name.")
-            }
-        }
-    }
-}
-
-/// Validate a new person against active people, tombstones and other staged
-/// chips. Matching is trimmed and exact/case-sensitive; case-distinct names
-/// remain valid. `ignore` is the staged chip being edited, never an entity ID.
-pub fn validate_staged_person_name(
-    model: &Model,
-    ledger_id: Option<Uuid>,
-    staged: &[StagedPerson],
-    name: &str,
-    ignore: Option<Uuid>,
-) -> Result<String, PersonNameError> {
-    let name = name.trim();
-    if name.is_empty() {
-        return Err(PersonNameError::Empty);
-    }
-    if let Some(entity) = model
-        .entities
-        .iter()
-        .find(|entity| entity.display_name == name)
-    {
-        if entity.removed {
-            return Err(PersonNameError::Reserved(name.to_string()));
-        }
-        if ledger_id.is_some_and(|ledger_id| {
-            model
-                .ledgers
-                .iter()
-                .find(|ledger| ledger.id == ledger_id)
-                .is_some_and(|ledger| ledger.participants.contains(&entity.id))
-        }) {
-            return Err(PersonNameError::Included(name.to_string()));
-        }
-        return Err(PersonNameError::Existing(name.to_string()));
-    }
-    if staged
-        .iter()
-        .any(|person| Some(person.temp_id) != ignore && person.name == name)
-    {
-        return Err(PersonNameError::Staged(name.to_string()));
-    }
-    Ok(name.to_string())
-}
-
-/// Ledger participants must be existing, non-removed group entities.
-pub fn validate_participants(model: &Model, participants: &[Uuid]) -> Result<(), String> {
-    if participants.is_empty() {
-        return Err("Pick at least one participant".to_string());
-    }
-    for p in participants {
-        let Some(entity) = model.entities.iter().find(|e| e.id == *p) else {
-            return Err("Unknown participant".to_string());
-        };
-        if entity.removed {
-            return Err(format!(
-                "'{}' was removed from the group",
-                entity.display_name
-            ));
-        }
-    }
-    let mut dedup = participants.to_vec();
-    dedup.sort();
-    dedup.dedup();
-    if dedup.len() != participants.len() {
-        return Err("Duplicate participants".to_string());
-    }
-    Ok(())
 }
 
 /// Parse one custom-share input: blank = excluded, "1/2" = ratio, "20" = fixed
@@ -181,7 +79,10 @@ pub(crate) fn parse_share_input(input: &str, currency: &str) -> Result<Option<Sp
         return Ok(Some(SplitKind::Ratio(Ratio::new(num, den)?)));
     }
     let amount = BigDecimal::from_str(t)
-        .map_err(|_| format!("'{t}' is not a valid amount or ratio — use 20 or 1/2"))?;
+        .map_err(|_| format!("'{t}' is not a valid amount or ratio — use 20 or 1/2"))?
+        // User input is normalized to the canonical decimal form (§12):
+        // "12.50" is stored and emitted as "12.5".
+        .normalized();
     if amount <= 0 {
         return Err(format!("'{t}' must be positive"));
     }
@@ -196,14 +97,14 @@ pub(crate) fn parse_share_input(input: &str, currency: &str) -> Result<Option<Sp
 
 /// Build the splits for a draft, validating the exact totals per
 /// docs/spec/accounting.md#allocating-shares and the ui-copy error messages.
+/// `members` are the group's active member IDs.
 fn build_splits(
     draft: &ExpenseDraft,
-    ledger: &Ledger,
+    members: &[Uuid],
     total: &BigDecimal,
 ) -> Result<(Vec<Split>, SplitMode), String> {
     // Payer and split membership are independent: the payer may be outside
     // the split (ui-screen-data invariant).
-    let members: Vec<Uuid> = ledger.participants.clone();
     match draft.split_mode {
         SplitMode::Equal => {
             let picked: Vec<Uuid> = draft
@@ -221,8 +122,8 @@ fn build_splits(
             Ok((
                 picked
                     .into_iter()
-                    .map(|entity_id| Split {
-                        entity_id,
+                    .map(|member_id| Split {
+                        member_id,
                         kind: SplitKind::Ratio(ratio.clone()),
                     })
                     .collect(),
@@ -232,12 +133,12 @@ fn build_splits(
         SplitMode::Custom => {
             let mut splits: Vec<Split> = Vec::new();
             for share in &draft.custom {
-                if !members.contains(&share.entity_id) {
+                if !members.contains(&share.member_id) {
                     continue;
                 }
                 if let Some(kind) = parse_share_input(&share.input, &draft.currency)? {
                     splits.push(Split {
-                        entity_id: share.entity_id,
+                        member_id: share.member_id,
                         kind,
                     });
                 }
@@ -306,62 +207,48 @@ fn build_splits(
 /// block this operation and unloaded groups are never guessed about.
 pub fn remove_block_reason(
     model: &Model,
-    ledger_id: Uuid,
-    entity_id: Uuid,
+    group_id: Uuid,
+    member_id: Uuid,
 ) -> Option<RemoveBlockReason> {
-    let ledger = model.ledgers.iter().find(|ledger| ledger.id == ledger_id);
-    if model.session.current_ledger != Some(ledger_id)
-        || model.session.records_loaded_for != Some(ledger_id)
-        || ledger.is_none()
+    let group = model.group(group_id);
+    if model.session.current_group != Some(group_id)
+        || model.session.records_loaded_for != Some(group_id)
+        || group.is_none()
     {
         return Some(RemoveBlockReason::GroupNotLoaded);
     }
-    let ledger = ledger.expect("checked above");
-    let entity = model.entities.iter().find(|entity| entity.id == entity_id);
-    if !ledger.participants.contains(&entity_id) || entity.is_some_and(|entity| entity.removed) {
+    let group = group.expect("checked above");
+    let member = group.member(member_id);
+    if member.is_none() || member.is_some_and(|member| member.removed) {
         return Some(RemoveBlockReason::NotActiveMember);
     }
-    if entity.is_none() {
-        return Some(RemoveBlockReason::NotActiveMember);
-    }
-    if model.session.selected_entity == Some(entity_id) {
+    if model.session.identities.get(&group_id) == Some(&member_id) {
         return Some(RemoveBlockReason::SelfMember);
     }
-    let active: BTreeSet<Uuid> = ledger
-        .participants
-        .iter()
-        .copied()
-        .filter(|id| {
-            model
-                .entities
-                .iter()
-                .any(|entity| entity.id == *id && !entity.removed)
-        })
-        .collect();
-    if active.len() <= 1 {
+    if group.active_member_ids().len() <= 1 {
         return Some(RemoveBlockReason::LastActiveMember);
     }
     if model
-        .session
         .disputes
         .iter()
-        .any(|dispute| dispute.ledger_id == ledger_id)
+        .chain(model.session.fixture_disputes.iter())
+        .any(|dispute| dispute.group_id == group_id)
     {
         return Some(RemoveBlockReason::OpenDispute);
     }
     if model.expenses.iter().any(|expense| {
-        expense.ledger_id == ledger_id
-            && (expense.paid_by == entity_id
+        expense.group_id == group_id
+            && (expense.paid_by == member_id
                 || expense
                     .splits
                     .iter()
-                    .any(|split| split.entity_id == entity_id))
+                    .any(|split| split.member_id == member_id))
     }) {
         return Some(RemoveBlockReason::ExpenseReference);
     }
     if model.settlements.iter().any(|settlement| {
-        settlement.ledger_id == ledger_id
-            && (settlement.from == entity_id || settlement.to == entity_id)
+        settlement.group_id == group_id
+            && (settlement.from == member_id || settlement.to == member_id)
     }) {
         return Some(RemoveBlockReason::SettlementReference);
     }
@@ -398,29 +285,12 @@ pub fn remove_block_reason_copy(reason: RemoveBlockReason, name: &str) -> String
 /// person or bypass explicit repair.
 pub fn draft_membership_error(
     model: &Model,
-    ledger_id: Uuid,
+    group_id: Uuid,
     draft: &ExpenseDraft,
 ) -> Option<String> {
-    let ledger = model.ledgers.iter().find(|ledger| ledger.id == ledger_id)?;
-    let active: BTreeSet<Uuid> = ledger
-        .participants
-        .iter()
-        .copied()
-        .filter(|id| {
-            model
-                .entities
-                .iter()
-                .any(|entity| entity.id == *id && !entity.removed)
-        })
-        .collect();
-    let name = |id: Uuid| {
-        model
-            .entities
-            .iter()
-            .find(|entity| entity.id == id)
-            .map(|entity| entity.display_name.as_str())
-            .unwrap_or("Unknown member")
-    };
+    let group = model.group(group_id)?;
+    let active: BTreeSet<Uuid> = group.active_member_ids().into_iter().collect();
+    let name = |id: Uuid| model.member_name(id);
     if let Some(payer) = draft.paid_by.filter(|id| !active.contains(id)) {
         return Some(format!(
             "{} is no longer in this group. Choose another payer.",
@@ -441,11 +311,11 @@ pub fn draft_membership_error(
     if let Some(share) = draft
         .custom
         .iter()
-        .find(|share| !active.contains(&share.entity_id))
+        .find(|share| !active.contains(&share.member_id))
     {
         return Some(format!(
             "{} is no longer in this group. Review the split before saving.",
-            name(share.entity_id)
+            name(share.member_id)
         ));
     }
     None
@@ -454,36 +324,29 @@ pub fn draft_membership_error(
 /// Build and validate an expense from the editor draft.
 pub fn build_expense(
     model: &Model,
-    ledger_id: Uuid,
+    group_id: Uuid,
     expense_id: Uuid,
     draft: &ExpenseDraft,
     preserve_datetime: Option<DateTime<Utc>>,
 ) -> Result<Expense, String> {
-    let ledger = model
-        .ledgers
-        .iter()
-        .find(|l| l.id == ledger_id)
+    let group = model
+        .group(group_id)
         .ok_or_else(|| "This group is no longer available. Choose another group.".to_string())?;
+    let members = group.active_member_ids();
 
     let paid_by = draft.paid_by.ok_or_else(|| "Choose who paid".to_string())?;
-    let payer = model.entities.iter().find(|entity| entity.id == paid_by);
-    if !ledger.participants.contains(&paid_by) || payer.is_some_and(|entity| entity.removed) {
-        let name = payer
-            .map(|entity| entity.display_name.as_str())
-            .unwrap_or("Unknown member");
+    if !members.contains(&paid_by) {
+        let name = model.member_name(paid_by);
         return Err(format!(
             "{name} is no longer in this group. Choose another payer."
         ));
-    }
-    if payer.is_none() {
-        return Err("Unknown member is no longer in this group. Choose another payer.".to_string());
     }
 
     // Only the active mode's membership is validated. The inactive mode's
     // inputs are kept so switching modes never discards the user's work.
     let split_participants: Vec<Uuid> = match draft.split_mode {
         SplitMode::Equal => draft.split_among.clone(),
-        SplitMode::Custom => draft.custom.iter().map(|c| c.entity_id).collect(),
+        SplitMode::Custom => draft.custom.iter().map(|c| c.member_id).collect(),
     };
     let mut unique_participants = BTreeSet::new();
     if split_participants
@@ -493,20 +356,11 @@ pub fn build_expense(
         return Err("Duplicate participant in the split.".to_string());
     }
     for p in split_participants {
-        let entity = model.entities.iter().find(|entity| entity.id == p);
-        if !ledger.participants.contains(&p) || entity.is_some_and(|entity| entity.removed) {
-            let name = entity
-                .map(|entity| entity.display_name.as_str())
-                .unwrap_or("Unknown member");
+        if !members.contains(&p) {
+            let name = model.member_name(p);
             return Err(format!(
                 "{name} is no longer in this group. Review the split before saving."
             ));
-        }
-        if entity.is_none() {
-            return Err(
-                "Unknown member is no longer in this group. Review the split before saving."
-                    .to_string(),
-            );
         }
     }
 
@@ -517,7 +371,10 @@ pub fn build_expense(
 
     let amount_text = draft.amount_text.trim();
     let amount = BigDecimal::from_str(amount_text)
-        .map_err(|_| format!("The amount must be a positive number in {currency}."))?;
+        .map_err(|_| format!("The amount must be a positive number in {currency}."))?
+        // User input is normalized to the canonical decimal form (§12):
+        // "12.50" is stored and emitted as "12.5".
+        .normalized();
     if amount <= 0 {
         return Err(format!(
             "The amount must be a positive number in {currency}."
@@ -527,7 +384,7 @@ pub fn build_expense(
         return Err("The amount is too large.".to_string());
     }
 
-    let (splits, split_mode) = build_splits(draft, ledger, &amount)?;
+    let (splits, split_mode) = build_splits(draft, &members, &amount)?;
 
     // Time: the draft's RFC 3339 when valid, else now; an edit without a
     // changed time keeps the original timestamp.
@@ -541,7 +398,7 @@ pub fn build_expense(
 
     Ok(Expense {
         id: expense_id,
-        ledger_id,
+        group_id,
         description: draft.description.trim().to_string(),
         paid_by,
         amount,
@@ -552,36 +409,23 @@ pub fn build_expense(
     })
 }
 
-/// Validate a settlement: payer and receiver are distinct, non-removed
-/// participants of the ledger, and the amount is a positive decimal in the
-/// ledger's currency (same-currency only in this milestone — no FX).
+/// Validate a settlement: payer and receiver are distinct, active members of
+/// the group, and the amount is a positive decimal in the group's currency
+/// (same-currency rate-one entry in this milestone — no FX input yet).
 pub fn validate_settlement(
     model: &Model,
-    ledger: &Ledger,
+    group_id: Uuid,
     from: Uuid,
     to: Uuid,
     amount_text: &str,
 ) -> Result<(BigDecimal, String), String> {
-    if from == to {
-        return Err("Payer and receiver must differ".to_string());
-    }
-    for p in [from, to] {
-        if !ledger.participants.contains(&p) {
-            return Err("Payer and receiver must be participants of the group".to_string());
-        }
-        match model.entities.iter().find(|e| e.id == p) {
-            None => {
-                return Err("Payer and receiver must be existing members".to_string());
-            }
-            Some(e) if e.removed => {
-                return Err("Removed members cannot settle new payments".to_string());
-            }
-            _ => {}
-        }
-    }
-    let currency = ledger_currency(model, ledger.id);
+    validate_settlement_parties(model, group_id, from, to)?;
+    let currency = group_currency(model, group_id);
     let amount = BigDecimal::from_str(amount_text.trim())
-        .map_err(|_| format!("The amount must be a positive number in {currency}."))?;
+        .map_err(|_| format!("The amount must be a positive number in {currency}."))?
+        // User input is normalized to the canonical decimal form (§12):
+        // "12.50" is stored and emitted as "12.5".
+        .normalized();
     if amount <= 0 {
         return Err(format!(
             "The amount must be a positive number in {currency}."
@@ -596,35 +440,45 @@ pub fn validate_settlement(
     Ok((amount, currency))
 }
 
+fn validate_settlement_parties(
+    model: &Model,
+    group_id: Uuid,
+    from: Uuid,
+    to: Uuid,
+) -> Result<(), String> {
+    if from == to {
+        return Err("Payer and receiver must differ".to_string());
+    }
+    let Some(group) = model.group(group_id) else {
+        return Err("This group is no longer available. Choose another group.".to_string());
+    };
+    for p in [from, to] {
+        match group.member(p) {
+            None => {
+                return Err("Payer and receiver must be existing members".to_string());
+            }
+            Some(m) if m.removed => {
+                return Err("Removed members cannot settle new payments".to_string());
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Validate a single transfer from a computed settlement plan. Same rules as
 /// `validate_settlement` but takes pre-parsed values instead of text input.
 /// Used by batch plan recording to ensure every transfer meets the same
 /// membership, removed-member, and amount-limit rules as manual entry.
 pub fn validate_plan_transfer(
     model: &Model,
-    ledger: &Ledger,
+    group_id: Uuid,
     from: Uuid,
     to: Uuid,
     amount: &BigDecimal,
     currency: &str,
 ) -> Result<(), String> {
-    if from == to {
-        return Err("Payer and receiver must differ".to_string());
-    }
-    for p in [from, to] {
-        if !ledger.participants.contains(&p) {
-            return Err("Payer and receiver must be participants of the group".to_string());
-        }
-        match model.entities.iter().find(|e| e.id == p) {
-            None => {
-                return Err("Payer and receiver must be existing members".to_string());
-            }
-            Some(e) if e.removed => {
-                return Err("Removed members cannot settle new payments".to_string());
-            }
-            _ => {}
-        }
-    }
+    validate_settlement_parties(model, group_id, from, to)?;
     if amount <= &BigDecimal::from(0) {
         return Err(format!(
             "The amount must be a positive number in {currency}."
@@ -642,24 +496,22 @@ pub fn validate_plan_transfer(
 /// Validate an existing snapshot with the same rules as editor input. This is
 /// used before applying a conflict version or injecting the e2e fixture.
 pub fn validate_expense(model: &Model, expense: &Expense) -> Result<(), String> {
-    let ledger = model
-        .ledgers
-        .iter()
-        .find(|ledger| ledger.id == expense.ledger_id)
+    let group = model
+        .group(expense.group_id)
         .ok_or_else(|| "This group is no longer available. Choose another group.".to_string())?;
     let mut split_ids = BTreeSet::new();
     if expense
         .splits
         .iter()
-        .any(|split| !split_ids.insert(split.entity_id))
+        .any(|split| !split_ids.insert(split.member_id))
     {
         return Err("Duplicate participant in the split.".to_string());
     }
-    let mut custom: Vec<CustomShareDraft> = ledger
-        .participants
+    let mut custom: Vec<CustomShareDraft> = group
+        .active_member_ids()
         .iter()
-        .map(|entity_id| CustomShareDraft {
-            entity_id: *entity_id,
+        .map(|member_id| CustomShareDraft {
+            member_id: *member_id,
             input: String::new(),
         })
         .collect();
@@ -670,12 +522,12 @@ pub fn validate_expense(model: &Model, expense: &Expense) -> Result<(), String> 
         };
         if let Some(share) = custom
             .iter_mut()
-            .find(|share| share.entity_id == split.entity_id)
+            .find(|share| share.member_id == split.member_id)
         {
             share.input = input;
         } else {
             custom.push(CustomShareDraft {
-                entity_id: split.entity_id,
+                member_id: split.member_id,
                 input,
             });
         }
@@ -687,13 +539,13 @@ pub fn validate_expense(model: &Model, expense: &Expense) -> Result<(), String> 
         datetime_text: expense.datetime.to_rfc3339(),
         paid_by: Some(expense.paid_by),
         split_mode: expense.split_mode,
-        split_among: expense.splits.iter().map(|split| split.entity_id).collect(),
+        split_among: expense.splits.iter().map(|split| split.member_id).collect(),
         custom,
         error: None,
     };
     let rebuilt = build_expense(
         model,
-        expense.ledger_id,
+        expense.group_id,
         expense.id,
         &draft,
         Some(expense.datetime),
@@ -704,12 +556,152 @@ pub fn validate_expense(model: &Model, expense: &Expense) -> Result<(), String> 
     Ok(())
 }
 
-/// The ledger's currency: the first expense's currency, else EUR.
-pub fn ledger_currency(model: &Model, ledger_id: Uuid) -> String {
+/// The group's currency: the first expense's currency, else EUR.
+pub fn group_currency(model: &Model, group_id: Uuid) -> String {
     model
         .expenses
         .iter()
-        .find(|e| e.ledger_id == ledger_id)
+        .find(|e| e.group_id == group_id)
         .map(|e| e.currency.clone())
         .unwrap_or_else(|| "EUR".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::{DomainEvent, Group, Member};
+    use crate::wire;
+
+    fn model_with_group() -> (Model, Uuid, Uuid, Uuid) {
+        let ana = Uuid::new_v4();
+        let bo = Uuid::new_v4();
+        let group_id = Uuid::new_v4();
+        let model = Model {
+            groups: vec![Group {
+                id: group_id,
+                display_name: "Lisbon".to_string(),
+                members: vec![
+                    Member {
+                        id: ana,
+                        display_name: "Ana".to_string(),
+                        removed: false,
+                    },
+                    Member {
+                        id: bo,
+                        display_name: "Bo".to_string(),
+                        removed: false,
+                    },
+                ],
+            }],
+            ..Model::default()
+        };
+        (model, ana, bo, group_id)
+    }
+
+    #[test]
+    fn share_input_normalizes_trailing_zeros_to_the_canonical_form() {
+        // "12.50" is user input, not wire: it is normalized on parse so the
+        // stored and emitted value is canonical (§12).
+        let Some(SplitKind::Fixed(amount)) =
+            parse_share_input("12.50", "EUR").expect("valid input")
+        else {
+            panic!("expected a fixed share");
+        };
+        assert_eq!(amount.to_string(), "12.5");
+        assert_eq!(
+            parse_share_input("12.5", "EUR").expect("valid input"),
+            parse_share_input("12.50", "EUR").expect("valid input")
+        );
+        // Non-amount inputs are unaffected.
+        assert!(matches!(
+            parse_share_input("1/2", "EUR").expect("valid ratio"),
+            Some(SplitKind::Ratio(_))
+        ));
+        assert_eq!(parse_share_input("", "EUR").expect("blank"), None);
+    }
+
+    #[test]
+    fn expense_input_normalizes_and_emits_canonical_decimals() {
+        let (model, ana, bo, group_id) = model_with_group();
+        let draft = ExpenseDraft {
+            description: "Dinner".to_string(),
+            amount_text: "12.50".to_string(),
+            currency: "EUR".to_string(),
+            datetime_text: String::new(),
+            paid_by: Some(ana),
+            split_mode: SplitMode::Equal,
+            split_among: vec![ana, bo],
+            custom: Vec::new(),
+            error: None,
+        };
+        let expense =
+            build_expense(&model, group_id, Uuid::new_v4(), &draft, None).expect("valid draft");
+        // The stored value is canonical…
+        assert_eq!(expense.amount.to_string(), "12.5");
+        // …and the wire emission is canonical (§12), so the receiving
+        // side's strict wire parse accepts our own events.
+        let payload = wire::payload_to_wire(&DomainEvent::ExpenseCreated {
+            expense: expense.clone(),
+        });
+        assert_eq!(payload["expense"]["amount"], serde_json::json!("12.5"));
+        // The emitted payload round-trips through the strict wire parse.
+        wire::payload_from_wire("expense.created", &payload).expect("canonical emission parses");
+
+        // A custom fixed share normalizes the same way.
+        let draft = ExpenseDraft {
+            split_mode: SplitMode::Custom,
+            custom: vec![
+                CustomShareDraft {
+                    member_id: ana,
+                    input: "2.50".to_string(),
+                },
+                CustomShareDraft {
+                    member_id: bo,
+                    input: "10.00".to_string(),
+                },
+            ],
+            ..draft
+        };
+        let expense =
+            build_expense(&model, group_id, Uuid::new_v4(), &draft, None).expect("valid draft");
+        let fixed: Vec<&BigDecimal> = expense
+            .splits
+            .iter()
+            .filter_map(|split| match &split.kind {
+                SplitKind::Fixed(amount) => Some(amount),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            fixed.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
+            vec!["2.5".to_string(), "10".to_string()]
+        );
+    }
+
+    #[test]
+    fn settlement_input_normalizes_to_the_canonical_form() {
+        let (model, ana, bo, group_id) = model_with_group();
+        let (amount, currency) =
+            validate_settlement(&model, group_id, ana, bo, "12.50").expect("valid settlement");
+        assert_eq!(currency, "EUR");
+        assert_eq!(amount.to_string(), "12.5");
+        // The normalized value emits canonically on the wire.
+        let settlement = crate::domain::Settlement::same_currency(
+            Uuid::new_v4(),
+            group_id,
+            ana,
+            bo,
+            amount,
+            currency,
+            Utc::now(),
+        );
+        let payload = wire::payload_to_wire(&DomainEvent::SettlementRecorded { settlement });
+        assert_eq!(payload["settlement"]["amount"], serde_json::json!("12.5"));
+        assert_eq!(
+            payload["settlement"]["obligation_amount"],
+            serde_json::json!("12.5")
+        );
+        wire::payload_from_wire("settlement.recorded", &payload)
+            .expect("canonical emission parses");
+    }
 }

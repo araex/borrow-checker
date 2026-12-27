@@ -1,363 +1,888 @@
-//! Bare-repo layout and the mapping between the event-sourced [`Document`] and
-//! git objects. The repo contains only `changes/<change_id>.json` files — one
-//! commit per change — so git-level merges are conflict-free by construction
-//! (filenames are unique change IDs). Device-local session state lives in a
-//! sidecar file next to the repo and is never committed.
+//! Bare-repo layout, the adapter-side conditional ref update (Git's lock-file
+//! protocol, because puregit 0.0.2 has no compare-and-set ref primitive), tree
+//! building, and validated snapshot reading for the canonical
+//! `events/<type>/<id>.json` layout with the root `borrowchecker.json` dataset
+//! manifest.
+//!
+//! Local refs managed here: `refs/borrow-checker/log` (the local log tip) and
+//! `refs/borrow-checker/remote` (the accepted remote tip of the bound remote).
+//! The remote branch in use is `refs/heads/main`.
 
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 
-use borrowchecker_storage::adapter_ops;
-use borrowchecker_storage::{Change, CommittedChange, Document, HistoryEntry, StorageError};
-use puregit::error::{Error, Result as GitResult};
-use puregit::odb::ObjectDatabase as _;
-use puregit::vfs::Vfs as _;
+use borrowchecker_storage::canonical::CanonicalValue;
+use borrowchecker_storage::envelope::Envelope;
+use borrowchecker_storage::{DatasetManifest, StorageError};
+use puregit::error::Error as GitError;
 use puregit::object::{Commit, FileMode, ObjectType, Signature};
+use puregit::odb::ObjectDatabase as _;
 use puregit::refs::Reference;
 use puregit::tree_builder::write_tree_from_entries;
-use puregit::walk::{RevWalk, flatten_tree};
+use puregit::vfs::Vfs as _;
+use puregit::walk::{RevWalk, flatten_tree, is_ancestor};
 use puregit::{ObjectId, Repository};
-use uuid::Uuid;
 
-pub const CHANGES_DIR: &str = "changes";
-/// Sidecar file inside the repo *directory* (next to the bare git dir contents),
-/// never committed: device-local session state.
-pub const SESSION_FILE: &str = "borrowchecker-session.json";
+/// The local log tip ref.
+pub const LOG_REF: &str = "refs/borrow-checker/log";
+/// The accepted remote tip ref of the bound remote.
+pub const REMOTE_REF: &str = "refs/borrow-checker/remote";
+/// The remote branch in use.
+pub const MAIN_REF: &str = "refs/heads/main";
+/// The only allowed root directory.
+pub const EVENTS_DIR: &str = "events";
+/// The reserved root manifest file.
+pub const MANIFEST_FILE: &str = "borrowchecker.json";
 
-/// What a `changes/<change_id>.json` file stores.
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
-pub struct StoredChange {
-    pub change_id: Uuid,
-    pub events: Vec<HistoryEntry>,
+/// Maps a puregit error on a local repository path to a storage error.
+/// Local ref/object failures are `Io`; absence is handled by the caller.
+pub fn local_error(e: GitError) -> StorageError {
+    StorageError::Io(std::io::Error::other(format!("git: {e}")))
 }
 
-pub fn branch_ref(branch: &str) -> String {
-    format!("refs/heads/{branch}")
+/// Maps a puregit error on a transport path to a storage error, recognizing
+/// authentication and host-key refusals from the library's error text.
+pub fn transport_error(e: GitError) -> StorageError {
+    let text = e.to_string();
+    let lower = text.to_lowercase();
+    if text.contains("ssh: HostKeyRejected") || lower.contains("host key") {
+        StorageError::HostKeyChanged
+    } else if lower.contains("auth")
+        || lower.contains("permission denied")
+        || lower.contains("401")
+        || lower.contains("403")
+    {
+        StorageError::Auth
+    } else if text.contains("tls: ") || lower.contains("certificate") {
+        // HTTPS certificate validation failure: Network with the cause kept.
+        StorageError::Network(text)
+    } else {
+        StorageError::Network(text)
+    }
 }
 
-pub fn tracking_ref(branch: &str) -> String {
-    format!("refs/remotes/origin/{branch}")
+fn invalid(message: impl Into<String>) -> StorageError {
+    StorageError::InvalidData(message.into())
+}
+
+fn io_message(message: impl Into<String>) -> StorageError {
+    StorageError::Io(std::io::Error::other(message.into()))
 }
 
 /// Create a bare repository layout at `path` and open it.
-pub fn init_bare(path: &Path) -> GitResult<Repository> {
+pub fn init_bare(path: &Path) -> Result<Repository, StorageError> {
     let fs = puregit::vfs::StdFs::new(path);
-    fs.create_dir_all("objects/pack")?;
-    fs.create_dir_all("objects/info")?;
-    fs.create_dir_all("refs/heads")?;
-    fs.create_dir_all("refs/tags")?;
+    fs.create_dir_all("objects/pack").map_err(local_error)?;
+    fs.create_dir_all("objects/info").map_err(local_error)?;
+    fs.create_dir_all("refs/heads").map_err(local_error)?;
+    fs.create_dir_all("refs/tags").map_err(local_error)?;
     let mut config = puregit::config::Config::new();
     config.set("core", None, "repositoryformatversion", "0");
     config.set("core", None, "bare", "true");
-    fs.write("config", config.serialize().as_bytes())?;
-    fs.write("HEAD", b"ref: refs/heads/main\n")?;
-    Repository::open(path)
+    fs.write("config", config.serialize().as_bytes())
+        .map_err(local_error)?;
+    fs.write("HEAD", b"ref: refs/heads/main\n")
+        .map_err(local_error)?;
+    Repository::open(path).map_err(local_error)
 }
 
 /// Open the bare repo at `path`, initializing it if empty.
-pub fn open_or_init(path: &Path) -> GitResult<Repository> {
+pub fn open_or_init(path: &Path) -> Result<Repository, StorageError> {
     if path.join("HEAD").is_file() && path.join("objects").is_dir() {
-        Repository::open(path)
+        Repository::open(path).map_err(local_error)
     } else {
-        std::fs::create_dir_all(path).map_err(|e| Error::Io(e.to_string()))?;
+        std::fs::create_dir_all(path)?;
         init_bare(path)
     }
 }
 
-pub fn head(repo: &Repository, branch: &str) -> Option<ObjectId> {
-    repo.refs().resolve(&branch_ref(branch)).ok()
+/// Reads a ref. Absence (`NotFound`) is `Ok(None)`; any other failure,
+/// including an unreadable ref file or a symbolic ref where a direct one is
+/// required, is `Io` — never silently treated as absence.
+pub fn read_ref(repo: &Repository, name: &str) -> Result<Option<ObjectId>, StorageError> {
+    match repo.refs().lookup(name) {
+        Ok(Reference::Direct(id)) => Ok(Some(id)),
+        Ok(Reference::Symbolic(target)) => Err(io_message(format!(
+            "ref {name:?} is symbolic and points to {target:?}; expected a direct ref"
+        ))),
+        Err(GitError::NotFound(_)) => Ok(None),
+        Err(e) => Err(local_error(e)),
+    }
 }
 
-pub fn signature_for(name: &str, email: &str) -> Signature {
-    let time = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+/// The result of a conditional ref update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefUpdate {
+    /// The ref moved (or was deleted) from exactly the expected value.
+    Done,
+    /// The ref was not at the expected value; nothing changed.
+    NotAtExpected,
+}
+
+/// Identity of an exclusively created regular-file lock. The open file is kept
+/// alive by the caller so its inode cannot be reused while the identity is
+/// checked.
+#[derive(Clone, Copy)]
+struct LockIdentity {
+    dev: u64,
+    ino: u64,
+    file_type: std::fs::FileType,
+}
+
+impl LockIdentity {
+    fn capture(file: &File) -> Result<Self, StorageError> {
+        let metadata = file.metadata()?;
+        Ok(LockIdentity {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            file_type: metadata.file_type(),
+        })
+    }
+
+    /// Returns false when the path is gone. A replacement is an error, never
+    /// something the caller may rename over or unlink.
+    fn check(&self, path: &Path, description: &str) -> Result<bool, StorageError> {
+        match std::fs::symlink_metadata(path) {
+            Ok(current)
+                if self.file_type.is_file()
+                    && current.file_type().is_file()
+                    && current.dev() == self.dev
+                    && current.ino() == self.ino =>
+            {
+                Ok(true)
+            }
+            Ok(_) => Err(io_message(format!(
+                "the {description} lock {} changed ownership; the replacement was preserved",
+                path.display()
+            ))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(StorageError::Io(e)),
+        }
+    }
+
+    fn verify(&self, path: &Path, description: &str) -> Result<(), StorageError> {
+        if self.check(path, description)? {
+            Ok(())
+        } else {
+            Err(io_message(format!(
+                "the {description} lock {} disappeared; the ref was preserved",
+                path.display()
+            )))
+        }
+    }
+
+    /// Releases an armed lock: removes the path only while it is still the
+    /// file this process created. A replacement is preserved and reported; a
+    /// lock that disappeared while armed is observed tampering.
+    fn release(&self, path: &Path, description: &str) -> Result<(), StorageError> {
+        if self.check(path, description)? {
+            drop_lock(path)
+        } else {
+            Err(io_message(format!(
+                "the {description} lock {} disappeared while it was armed; tampering was detected",
+                path.display()
+            )))
+        }
+    }
+}
+
+/// Removes a lock file whose identity was just verified. A lock that vanished
+/// between the identity check and the unlink is observed tampering.
+fn drop_lock(lock: &Path) -> Result<(), StorageError> {
+    match std::fs::remove_file(lock) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(io_message(format!(
+            "the lock file {} disappeared between its identity check and removal; tampering was detected",
+            lock.display()
+        ))),
+        Err(e) => Err(StorageError::Io(e)),
+    }
+}
+
+/// An exclusively created `packed-refs.lock`, held for a complete deletion.
+struct PackedRefsLock {
+    path: PathBuf,
+    _file: File,
+    identity: LockIdentity,
+}
+
+impl PackedRefsLock {
+    fn acquire(repo: &Path) -> Result<Self, StorageError> {
+        let path = repo.join("packed-refs.lock");
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|e| io_message(format!("cannot lock packed-refs for deletion: {e}")))?;
+        let identity = LockIdentity::capture(&file)?;
+        Ok(PackedRefsLock {
+            path,
+            _file: file,
+            identity,
+        })
+    }
+
+    fn release(self) -> Result<(), StorageError> {
+        self.identity.release(&self.path, "packed-refs")
+    }
+}
+
+/// Syncs a file and its parent directory so a rename or unlink survives a
+/// power loss where the filesystem supports it.
+fn sync_parent(path: &Path) -> Result<(), StorageError> {
+    if let Some(parent) = path.parent() {
+        File::open(parent)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Moves or deletes a ref only from an expected object ID (expected absence
+/// when `expected` is `None`).
+///
+/// puregit 0.0.2 has no conditional ref update: `RefStore::update` locks,
+/// writes and renames without a comparison. This is Git's own lock-file
+/// protocol, done by the adapter: the lock file is created exclusively, the
+/// ref is read while the lock is held, compared, and only then renamed into
+/// place or removed. Lock identity (device, inode, regular-file type) is
+/// verified immediately before every rename or unlink and again at cleanup;
+/// cleanup never unlinks a replacement lock. Deletion additionally holds
+/// `packed-refs.lock` from before the ref lookup through the packed check,
+/// unlink and directory sync, and fails closed when packed state cannot be
+/// locked. Deleting a ref present in packed-refs is unsupported and preserves
+/// both packed and loose state.
+///
+/// These checks protect the cooperating-Git-writer boundary (writers honor
+/// lock pathnames and never replace a held lock). Arbitrary non-cooperating
+/// pathname swaps cannot be made atomic by check-then-act; post-operation
+/// verification reports observed tampering rather than claiming to close that
+/// race.
+pub fn conditional_ref(
+    repo_dir: &Path,
+    name: &str,
+    new: Option<ObjectId>,
+    expected: Option<ObjectId>,
+) -> Result<RefUpdate, StorageError> {
+    if !puregit::refs::is_valid_ref_name(name) {
+        return Err(invalid(format!("invalid ref name {name:?}")));
+    }
+    let target = repo_dir.join(name);
+    let lock = repo_dir.join(format!("{name}.lock"));
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut lock_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .open(&lock)
+        .map_err(|e| io_message(format!("cannot lock ref {name:?}: {e}")))?;
+    let lock_identity = LockIdentity::capture(&lock_file)?;
+    let mut cleanup_armed = true;
+    let outcome = (|| {
+        // A deletion must not even look up the ref before excluding
+        // `git pack-refs`: lookup itself can read packed-refs.
+        let packed_lock = if new.is_none() {
+            Some(PackedRefsLock::acquire(repo_dir)?)
+        } else {
+            None
+        };
+        let outcome = conditional_ref_locked(
+            repo_dir,
+            name,
+            &target,
+            &lock,
+            &mut lock_file,
+            &lock_identity,
+            packed_lock.as_ref(),
+            new,
+            expected,
+            &mut cleanup_armed,
+        );
+        if let Some(lock) = packed_lock {
+            lock.release()?;
+        }
+        outcome
+    })();
+    if cleanup_armed {
+        lock_identity.release(&lock, "loose ref")?;
+    }
+    outcome
+}
+
+#[allow(clippy::too_many_arguments)]
+fn conditional_ref_locked(
+    repo_dir: &Path,
+    name: &str,
+    target: &Path,
+    lock: &Path,
+    lock_file: &mut File,
+    lock_identity: &LockIdentity,
+    packed_lock: Option<&PackedRefsLock>,
+    new: Option<ObjectId>,
+    expected: Option<ObjectId>,
+    cleanup_armed: &mut bool,
+) -> Result<RefUpdate, StorageError> {
+    let store = Repository::open(repo_dir).map_err(local_error)?;
+    let actual = read_ref(&store, name)?;
+    let matches = match expected {
+        Some(expected) => actual.as_ref() == Some(&expected),
+        None => actual.is_none(),
+    };
+    if !matches {
+        return Ok(RefUpdate::NotAtExpected);
+    }
+    match new {
+        Some(new) => {
+            let mut contents = new.to_hex().into_bytes();
+            contents.push(b'\n');
+            lock_file.write_all(&contents)?;
+            lock_file.sync_all()?;
+            lock_identity.verify(lock, "loose ref")?;
+            std::fs::rename(lock, target)?;
+            // The rename consumed our lock. Never unlink a new lock another
+            // writer may have created at the same path before directory sync.
+            *cleanup_armed = false;
+            sync_parent(target)?;
+        }
+        None => {
+            let packed = store.refs().packed().map_err(local_error)?;
+            if packed.iter().any(|entry| entry.name == name) {
+                return Err(io_message(format!(
+                    "deleting ref {name:?} present in packed-refs is unsupported; the ref was preserved"
+                )));
+            }
+            let packed_lock = packed_lock.ok_or_else(|| {
+                io_message("deletion has no packed-refs lock guard; the ref was preserved")
+            })?;
+            // These checks must remain immediately before the destructive
+            // unlink; release-time checks alone are too late to preserve it.
+            lock_identity.verify(lock, "loose ref")?;
+            packed_lock
+                .identity
+                .verify(&packed_lock.path, "packed-refs")?;
+            match std::fs::remove_file(target) {
+                Ok(()) => sync_parent(target)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    // The ref was verified present and both deletion locks
+                    // were verified immediately before this unlink. Under the
+                    // cooperating-writer boundary nobody else may remove it
+                    // while the locks are held, so its disappearance is
+                    // observed tampering.
+                    return Err(io_message(format!(
+                        "the ref {} disappeared after it was verified present; tampering was detected",
+                        target.display()
+                    )));
+                }
+                Err(e) => return Err(StorageError::Io(e)),
+            }
+            // Report tampering visible after the operation.
+            lock_identity.verify(lock, "loose ref")?;
+            packed_lock
+                .identity
+                .verify(&packed_lock.path, "packed-refs")?;
+        }
+    }
+    Ok(RefUpdate::Done)
+}
+
+/// Parses the commit object at `id`.
+pub fn commit_of(repo: &Repository, id: &ObjectId) -> Result<Commit, StorageError> {
+    let payload = repo
+        .objects()
+        .read_typed(id, ObjectType::Commit)
+        .map_err(local_error)?;
+    Commit::parse(repo.algo(), &payload).map_err(local_error)
+}
+
+/// Whether `ancestor` is an ancestor of `descendant`.
+pub fn is_ancestor_of(
+    repo: &Repository,
+    ancestor: &ObjectId,
+    descendant: &ObjectId,
+) -> Result<bool, StorageError> {
+    is_ancestor(repo.objects(), ancestor, descendant).map_err(local_error)
+}
+
+/// One entry of a walked tree, directories included.
+#[derive(Debug, Clone)]
+pub struct TreeEntry {
+    pub path: Vec<u8>,
+    pub mode: FileMode,
+    pub id: ObjectId,
+}
+
+/// Walks a tree recursively, collecting every entry including directories and
+/// rejecting duplicate names within one tree level (a repeated path in a Git
+/// tree is always `InvalidData`, independent of content equality).
+pub fn walk_tree(repo: &Repository, tree_id: &ObjectId) -> Result<Vec<TreeEntry>, StorageError> {
+    let mut out = Vec::new();
+    walk_into(repo, tree_id, &[], &mut out)?;
+    Ok(out)
+}
+
+fn walk_into(
+    repo: &Repository,
+    tree_id: &ObjectId,
+    prefix: &[u8],
+    out: &mut Vec<TreeEntry>,
+) -> Result<(), StorageError> {
+    let payload = repo
+        .objects()
+        .read_typed(tree_id, ObjectType::Tree)
+        .map_err(local_error)?;
+    let tree = puregit::object::Tree::parse(repo.algo(), &payload).map_err(local_error)?;
+    let mut names: BTreeSet<&[u8]> = BTreeSet::new();
+    for entry in &tree.entries {
+        if !names.insert(&entry.name) {
+            let mut path = prefix.to_vec();
+            if !path.is_empty() {
+                path.push(b'/');
+            }
+            path.extend_from_slice(&entry.name);
+            return Err(invalid(format!(
+                "tree contains the path {:?} twice",
+                String::from_utf8_lossy(&path)
+            )));
+        }
+        let mut path = prefix.to_vec();
+        if !path.is_empty() {
+            path.push(b'/');
+        }
+        path.extend_from_slice(&entry.name);
+        out.push(TreeEntry {
+            path: path.clone(),
+            mode: entry.mode,
+            id: entry.id,
+        });
+        if entry.mode == FileMode::Tree {
+            walk_into(repo, &entry.id, &path, out)?;
+        }
+    }
+    Ok(())
+}
+
+/// A validated snapshot of one commit's tree.
+#[derive(Debug, Clone)]
+pub struct Snapshot {
+    /// The dataset manifest, when the tree carries a valid one.
+    pub manifest: Option<DatasetManifest>,
+    /// Every event of the tree, in path order, with exact canonical bytes.
+    pub events: Vec<Envelope>,
+    /// Allowed root files other than the manifest: (path, blob id). Copied
+    /// unchanged into trees the adapter builds.
+    pub root_files: Vec<(Vec<u8>, ObjectId)>,
+}
+
+/// The wire path of one event file.
+pub fn event_path(envelope: &Envelope) -> Vec<u8> {
+    format!(
+        "{EVENTS_DIR}/{}/{}.json",
+        envelope.event_type(),
+        envelope.id()
+    )
+    .into_bytes()
+}
+
+/// Reads and fully validates the tree of the commit at `tip`: structure
+/// (paths, modes, duplicates), every raw event envelope against its path, and
+/// the dataset manifest. Event-bearing trees without a valid manifest are
+/// `InvalidData`, not empty.
+pub fn read_snapshot(repo: &Repository, tip: &ObjectId) -> Result<Snapshot, StorageError> {
+    let commit = commit_of(repo, tip)?;
+    let entries = walk_tree(repo, &commit.tree)?;
+    validate_tree(repo, &entries)
+}
+
+/// Validates walked tree entries and reads the snapshot they describe.
+fn validate_tree(repo: &Repository, entries: &[TreeEntry]) -> Result<Snapshot, StorageError> {
+    let mut root_files: Vec<(Vec<u8>, ObjectId)> = Vec::new();
+    let mut manifest: Option<DatasetManifest> = None;
+    let mut events: Vec<Envelope> = Vec::new();
+    let mut event_ids: BTreeSet<uuid::Uuid> = BTreeSet::new();
+
+    // Root level: regular files (root files, including the manifest) and at
+    // most the `events` directory. Everything else is refused.
+    for entry in entries.iter().filter(|e| !e.path.contains(&b'/')) {
+        let name = String::from_utf8_lossy(&entry.path).to_string();
+        match entry.mode {
+            FileMode::Regular => {
+                if entry.path == EVENTS_DIR.as_bytes() {
+                    return Err(invalid(format!(
+                        "root entry {EVENTS_DIR:?} must be a directory, not a regular file"
+                    )));
+                }
+                if entry.path == MANIFEST_FILE.as_bytes() {
+                    manifest = Some(parse_manifest(repo, &entry.id)?);
+                } else {
+                    root_files.push((entry.path.clone(), entry.id));
+                }
+            }
+            FileMode::Tree => {
+                if entry.path != EVENTS_DIR.as_bytes() {
+                    return Err(invalid(format!(
+                        "root directory {name:?} is not allowed; only {EVENTS_DIR:?} may be a directory"
+                    )));
+                }
+            }
+            other => {
+                return Err(invalid(format!(
+                    "root entry {name:?} has refused mode {}",
+                    other.as_octal()
+                )));
+            }
+        }
+    }
+
+    // The events directory: only type directories (mode 040000, non-empty),
+    // each holding only regular event files (mode 100644) one level deep.
+    for entry in entries.iter().filter(|e| {
+        e.path.len() > EVENTS_DIR.len()
+            && e.path.starts_with(EVENTS_DIR.as_bytes())
+            && e.path[EVENTS_DIR.len()] == b'/'
+    }) {
+        let rest = &entry.path[EVENTS_DIR.len() + 1..];
+        match rest.iter().position(|&b| b == b'/') {
+            None => {
+                // A type directory directly under events/.
+                if entry.mode != FileMode::Tree {
+                    return Err(invalid(format!(
+                        "entry {:?} directly under {EVENTS_DIR:?} must be a type directory (mode 040000), found mode {}",
+                        String::from_utf8_lossy(&entry.path),
+                        entry.mode.as_octal()
+                    )));
+                }
+                let prefix = format!("{}/", String::from_utf8_lossy(&entry.path));
+                let has_children = entries
+                    .iter()
+                    .any(|e| e.path.starts_with(prefix.as_bytes()) && e.path.len() > prefix.len());
+                if !has_children {
+                    return Err(invalid(format!(
+                        "type directory {:?} is empty",
+                        String::from_utf8_lossy(&entry.path)
+                    )));
+                }
+            }
+            Some(slash) => {
+                // An event file under a type directory; exactly one level deep.
+                if rest[slash + 1..].contains(&b'/') {
+                    return Err(invalid(format!(
+                        "path {:?} is nested too deep under {EVENTS_DIR:?}",
+                        String::from_utf8_lossy(&entry.path)
+                    )));
+                }
+                if entry.mode != FileMode::Regular {
+                    return Err(invalid(format!(
+                        "event file {:?} has refused mode {}; expected 100644",
+                        String::from_utf8_lossy(&entry.path),
+                        entry.mode.as_octal()
+                    )));
+                }
+                let bytes = repo.objects().read(&entry.id).map_err(local_error)?.1;
+                let envelope = Envelope::from_canonical_bytes(&bytes)?;
+                if event_path(&envelope) != entry.path {
+                    return Err(invalid(format!(
+                        "event file {:?} does not match its envelope type {:?} and id {}",
+                        String::from_utf8_lossy(&entry.path),
+                        envelope.event_type(),
+                        envelope.id()
+                    )));
+                }
+                if !event_ids.insert(envelope.id()) {
+                    return Err(invalid(format!(
+                        "event ID {} occurs more than once in the tree",
+                        envelope.id()
+                    )));
+                }
+                events.push(envelope);
+            }
+        }
+    }
+
+    if !events.is_empty() && manifest.is_none() {
+        return Err(invalid(
+            "event-bearing tree has no valid dataset manifest (borrowchecker.json)",
+        ));
+    }
+
+    events.sort_by_key(event_path);
+    Ok(Snapshot {
+        manifest,
+        events,
+        root_files,
+    })
+}
+
+/// Parses and validates the root manifest file's exact canonical bytes.
+pub fn parse_manifest(repo: &Repository, blob: &ObjectId) -> Result<DatasetManifest, StorageError> {
+    let bytes = repo.objects().read(blob).map_err(local_error)?.1;
+    parse_manifest_bytes(&bytes)
+}
+
+/// Parses and validates manifest bytes (canonical JSON, exact schema).
+pub fn parse_manifest_bytes(bytes: &[u8]) -> Result<DatasetManifest, StorageError> {
+    let value = CanonicalValue::from_canonical_bytes(bytes)?;
+    let object = value
+        .view()
+        .as_object()
+        .ok_or_else(|| invalid("dataset manifest must be an object"))?;
+    if object.len() != 3 {
+        return Err(invalid(format!(
+            "dataset manifest must have exactly 3 keys, found {}",
+            object.len()
+        )));
+    }
+    let dataset_id = object
+        .get("dataset_id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| invalid("manifest key \"dataset_id\" must be a string"))?;
+    let dataset_id =
+        borrowchecker_storage::envelope::parse_uuid(dataset_id, "manifest dataset_id")?;
+    let format = object
+        .get("format")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| invalid("manifest key \"format\" must be a string"))?;
+    let version = object
+        .get("version")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| invalid("manifest key \"version\" must be a string"))?;
+    let manifest = DatasetManifest {
+        dataset_id,
+        format: format.to_string(),
+        version: version.to_string(),
+    };
+    manifest.validate()?;
+    Ok(manifest)
+}
+
+/// Encodes a manifest as its exact canonical root-file bytes.
+pub fn manifest_bytes(manifest: &DatasetManifest) -> Result<Vec<u8>, StorageError> {
+    manifest.validate()?;
+    let value = CanonicalValue::object([
+        (
+            "dataset_id",
+            CanonicalValue::string(manifest.dataset_id.to_string()),
+        ),
+        ("format", CanonicalValue::string(manifest.format.clone())),
+        ("version", CanonicalValue::string(manifest.version.clone())),
+    ])?;
+    Ok(value.to_canonical_bytes())
+}
+
+/// The commits reachable from `tip` in deterministic topological order:
+/// parents before children, ties broken by commit ID hex. Every device
+/// computes the identical order from the same commit graph.
+pub fn topo_order(repo: &Repository, tip: &ObjectId) -> Result<Vec<ObjectId>, StorageError> {
+    let mut commits: Vec<(ObjectId, Commit)> = Vec::new();
+    for entry in RevWalk::new(repo.objects(), &[*tip]) {
+        commits.push(entry.map_err(local_error)?);
+    }
+    let by_hex: BTreeMap<String, &(ObjectId, Commit)> = commits
+        .iter()
+        .map(|entry| (entry.0.to_hex(), entry))
+        .collect();
+    let mut emitted: BTreeSet<String> = BTreeSet::new();
+    let mut order: Vec<ObjectId> = Vec::new();
+    while order.len() < commits.len() {
+        let mut progressed = false;
+        for (hex, (_, commit)) in &by_hex {
+            if emitted.contains(hex.as_str()) {
+                continue;
+            }
+            let parents_done = commit
+                .parents
+                .iter()
+                .all(|p| emitted.contains(&p.to_hex()) || !by_hex.contains_key(&p.to_hex()));
+            if parents_done {
+                emitted.insert(hex.clone());
+                order.push(commit_id_of(&by_hex, hex));
+                progressed = true;
+            }
+        }
+        if !progressed {
+            return Err(io_message("commit graph has a cycle"));
+        }
+    }
+    Ok(order)
+}
+
+fn commit_id_of(map: &BTreeMap<String, &(ObjectId, Commit)>, hex: &str) -> ObjectId {
+    map.get(hex).expect("hex present").0
+}
+
+/// Orders a validated tip snapshot's events by the commit that introduced
+/// them (topological order, parents first), then by path within one commit.
+/// Deterministic across devices for the same commit graph.
+pub fn ordered_events(
+    repo: &Repository,
+    tip: &ObjectId,
+    snapshot: &Snapshot,
+) -> Result<Vec<Envelope>, StorageError> {
+    if snapshot.events.is_empty() {
+        return Ok(Vec::new());
+    }
+    let order = topo_order(repo, tip)?;
+    let mut seen: BTreeSet<Vec<u8>> = BTreeSet::new();
+    let mut attributed: Vec<(usize, Vec<u8>)> = Vec::new();
+    for (index, commit_id) in order.iter().enumerate() {
+        let commit = commit_of(repo, commit_id)?;
+        let entries = flatten_tree(repo.objects(), &commit.tree).map_err(local_error)?;
+        for path in entries.keys() {
+            if path.starts_with(b"events/") && seen.insert(path.clone()) {
+                attributed.push((index, path.clone()));
+            }
+        }
+    }
+    let by_path: BTreeMap<Vec<u8>, &Envelope> =
+        snapshot.events.iter().map(|e| (event_path(e), e)).collect();
+    let mut ordered: Vec<Envelope> = Vec::with_capacity(snapshot.events.len());
+    for (_, path) in attributed {
+        if let Some(envelope) = by_path.get(&path) {
+            ordered.push((*envelope).clone());
+        }
+    }
+    // Any event not attributed (cannot happen for a validated tip, whose own
+    // tree is walked last) keeps path order at the end.
+    for envelope in &snapshot.events {
+        if !ordered.iter().any(|e| e.id() == envelope.id()) {
+            ordered.push(envelope.clone());
+        }
+    }
+    Ok(ordered)
+}
+
+/// Converts a validated `YYYY-MM-DDTHH:MM:SSZ` timestamp to whole UTC seconds
+/// since the epoch for a Git commit time. A pinned leap second (`:60`) is
+/// written as the fifty-ninth second, per the protocol.
+pub fn git_time(at: &str) -> Result<i64, StorageError> {
+    let bytes = at.as_bytes();
+    if bytes.len() != 20 {
+        return Err(invalid(format!("timestamp {at:?} has the wrong form")));
+    }
+    let num = |start: usize, width: usize| -> Result<i64, StorageError> {
+        let mut value = 0i64;
+        for byte in &bytes[start..start + width] {
+            if !byte.is_ascii_digit() {
+                return Err(invalid(format!("timestamp {at:?} has non-digit fields")));
+            }
+            value = value * 10 + i64::from(byte - b'0');
+        }
+        Ok(value)
+    };
+    let year = num(0, 4)?;
+    let month = num(5, 2)?;
+    let day = num(8, 2)?;
+    let hour = num(11, 2)?;
+    let minute = num(14, 2)?;
+    let second = num(17, 2)?;
+    // Days from civil (Howard Hinnant's algorithm), epoch 1970-01-01.
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    let second = second.min(59);
+    Ok(days * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+/// The commit author/committer for a change: the shared `by` actor and the
+/// shared `at` time (later of `at` and the epoch), per the protocol.
+pub fn change_signature(by: &str, at: &str) -> Result<Signature, StorageError> {
+    let time = git_time(at)?.max(0);
+    let (name, email) = if by == "unknown" {
+        (
+            "unknown".to_string(),
+            "unknown@events.borrowchecker.invalid".to_string(),
+        )
+    } else {
+        (by.to_string(), format!("{by}@events.borrowchecker.invalid"))
+    };
+    Ok(Signature {
+        name: name.into_bytes(),
+        email: email.into_bytes(),
+        time,
+        tz: b"+0000".to_vec(),
+    })
+}
+
+/// The author/committer of an integration commit.
+pub fn integration_signature(time: i64) -> Signature {
     Signature {
-        name: name.as_bytes().to_vec(),
-        email: email.as_bytes().to_vec(),
+        name: b"BorrowChecker".to_vec(),
+        email: b"sync@events.borrowchecker.invalid".to_vec(),
         time,
         tz: b"+0000".to_vec(),
     }
 }
 
-/// Rebuild the event-sourced document from all change files reachable from
-/// `tip`, in deterministic topological order (parents first, ties broken by
-/// commit ID) so every device computes the identical document from the same
-/// commit graph.
-pub fn rebuild_document(repo: &Repository, tip: Option<ObjectId>) -> GitResult<Document> {
-    let Some(tip) = tip else {
-        return Ok(Document::empty());
-    };
-    let commits: Vec<(ObjectId, Commit)> = RevWalk::new(repo.objects(), &[tip])
-        .collect::<GitResult<Vec<_>>>()?;
-
-    // Deterministic topo order: parents before children, ties by commit hex.
-    let by_id: BTreeMap<String, &(ObjectId, Commit)> = commits
-        .iter()
-        .map(|entry| (entry.0.to_hex(), entry))
-        .collect();
-    let mut emitted: std::collections::BTreeSet<String> = Default::default();
-    let mut order: Vec<&(ObjectId, Commit)> = Vec::new();
-    while order.len() < commits.len() {
-        let mut progressed = false;
-        for (hex, entry) in &by_id {
-            if emitted.contains(hex) {
-                continue;
-            }
-            let parents_done = entry
-                .1
-                .parents
-                .iter()
-                .all(|p| emitted.contains(&p.to_hex()) || !by_id.contains_key(&p.to_hex()));
-            if parents_done {
-                emitted.insert(hex.clone());
-                order.push(entry);
-                progressed = true;
-            }
-        }
-        if !progressed {
-            return Err(Error::Parse("commit graph has a cycle".into()));
-        }
+/// The author/committer of a dataset metadata (initialization) commit.
+pub fn metadata_signature(time: i64) -> Signature {
+    Signature {
+        name: b"BorrowChecker".to_vec(),
+        email: b"dataset@events.borrowchecker.invalid".to_vec(),
+        time,
+        tz: b"+0000".to_vec(),
     }
-
-    // Union of all change files; earliest (topo-first) occurrence wins. Files
-    // are immutable per change ID, so any occurrence has identical content.
-    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    let mut history: Vec<HistoryEntry> = Vec::new();
-    let mut changes: Vec<CommittedChange> = Vec::new();
-    for (_, commit) in &order {
-        let entries = flatten_tree(repo.objects(), &commit.tree)?;
-        for (path, (_mode, blob)) in entries {
-            let name = String::from_utf8_lossy(&path).to_string();
-            let Some(file) = name.strip_prefix(CHANGES_DIR).and_then(|rest| rest.strip_prefix('/'))
-            else {
-                continue;
-            };
-            if files.contains_key(file) {
-                continue;
-            }
-            let payload = repo.objects().read(&blob)?.1;
-            let stored: StoredChange = serde_json::from_slice(&payload)
-                .map_err(|e| Error::Parse(format!("change file {file}: {e}")))?;
-            let change = Change {
-                change_id: stored.change_id,
-                expected_version: 0,
-                events: stored.events.clone(),
-                session: None,
-            };
-            changes.push(CommittedChange {
-                change_id: stored.change_id,
-                content_hash: adapter_ops::hash_content(&change),
-            });
-            history.extend(stored.events);
-            files.insert(file.to_string(), payload);
-        }
-    }
-
-    Ok(Document {
-        format_version: borrowchecker_storage::STORAGE_FORMAT_VERSION,
-        version: changes.len() as u64,
-        changes,
-        history,
-        session: read_session(repo.git_dir()),
-    })
 }
 
-/// Commit one change as `changes/<change_id>.json` in a new commit on `branch`.
-/// Idempotent retries and version checks behave exactly like the shared
-/// `apply_commit` contract; an identical retry performs no write.
-pub fn commit_change(
-    repo: &Repository,
-    branch: &str,
-    change: &Change,
-    author: &Signature,
-) -> std::result::Result<u64, StorageError> {
-    let tip = head(repo, branch);
-    let mut doc = Some(rebuild_document(repo, tip).map_err(network_error)?);
-
-    if matches!(
-        adapter_ops::lookup_change_from(&doc, change)?,
-        Some(borrowchecker_storage::LookupOutcome::CommittedIdentical)
-    ) {
-        return Ok(doc.as_ref().expect("doc").version);
-    }
-    adapter_ops::apply_commit(&mut doc, change)?;
-    force_commit_change(repo, branch, change, author).map_err(network_error)
+/// Whole seconds since the epoch for "now" (integration and metadata commits).
+pub fn now_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
-/// Write one change as a new commit on `branch` without the expected-version
-/// check (used by `import`, which rebuilds history wholesale). Returns the new
-/// version (change-file count).
-pub fn force_commit_change(
+/// The flattened leaf entries of a commit's tree, for tree building.
+pub fn leaf_entries(
     repo: &Repository,
-    branch: &str,
-    change: &Change,
-    author: &Signature,
-) -> GitResult<u64> {
-    let tip = head(repo, branch);
-    let doc = rebuild_document(repo, tip)?;
-    let new_version = doc.version + 1;
+    tip: &ObjectId,
+) -> Result<Vec<(Vec<u8>, FileMode, ObjectId)>, StorageError> {
+    let commit = commit_of(repo, tip)?;
+    Ok(flatten_tree(repo.objects(), &commit.tree)
+        .map_err(local_error)?
+        .into_iter()
+        .map(|(path, (mode, id))| (path, mode, id))
+        .collect())
+}
 
-    // Write the change file as a blob and add it to the tree.
-    let stored = StoredChange {
-        change_id: change.change_id,
-        events: change.events.clone(),
-    };
-    let blob = repo.write_object(
-        ObjectType::Blob,
-        &serde_json::to_vec_pretty(&stored).map_err(|e| Error::Parse(e.to_string()))?,
-    )?;
-    let mut entries: Vec<(Vec<u8>, FileMode, ObjectId)> = match tip {
-        Some(tip) => {
-            let commit_payload = repo.objects().read(&tip)?.1;
-            let commit = Commit::parse(repo.algo(), &commit_payload)?;
-            flatten_tree(repo.objects(), &commit.tree)?
-                .into_iter()
-                .map(|(path, (mode, id))| (path, mode, id))
-                .collect()
-        }
-        None => Vec::new(),
-    };
-    entries.push((
-        format!("{CHANGES_DIR}/{}.json", change.change_id).into_bytes(),
-        FileMode::Regular,
-        blob,
-    ));
-    let tree = write_tree_from_entries(repo.objects(), entries)?;
-
-    let event_types: Vec<&str> = change.events.iter().map(|e| e.event_type.as_str()).collect();
-    let message = format!(
-        "change {}\n\n{}\n",
-        change.change_id,
-        if event_types.is_empty() {
-            "session-only".to_string()
-        } else {
-            event_types.join(", ")
-        }
-    );
+/// Writes one commit object with the given tree, parents, signature and
+/// message, and returns its object ID. Objects are written before any ref
+/// move, per the durability order.
+pub fn write_commit(
+    repo: &Repository,
+    tree: ObjectId,
+    parents: Vec<ObjectId>,
+    signature: &Signature,
+    message: &[u8],
+) -> Result<ObjectId, StorageError> {
     let commit = Commit {
         tree,
-        parents: tip.into_iter().collect(),
-        author: author.clone(),
-        committer: author.clone(),
+        parents,
+        author: signature.clone(),
+        committer: signature.clone(),
         extra_headers: Vec::new(),
-        message: message.into_bytes(),
+        message: message.to_vec(),
     };
-    let commit_id = repo.write_object(ObjectType::Commit, &commit.serialize())?;
-    repo.refs()
-        .update(&branch_ref(branch), &Reference::Direct(commit_id))?;
-
-    if change.session.is_some() {
-        write_session(repo.git_dir(), change.session.clone());
-    }
-    Ok(new_version)
+    repo.write_object(ObjectType::Commit, &commit.serialize())
+        .map_err(local_error)
 }
 
-/// Flattened path set of a commit's tree, cached per commit so merge parents
-/// are walked at most once.
-fn tree_paths(
+/// Builds a tree from leaf entries (paths may be nested; subtrees are
+/// written as needed).
+pub fn build_tree(
     repo: &Repository,
-    commit_id: &ObjectId,
-    cache: &mut std::collections::HashMap<String, std::collections::BTreeSet<Vec<u8>>>,
-) -> GitResult<std::collections::BTreeSet<Vec<u8>>> {
-    let hex = commit_id.to_hex();
-    if let Some(paths) = cache.get(&hex) {
-        return Ok(paths.clone());
-    }
-    let payload = repo.objects().read(commit_id)?.1;
-    let commit = Commit::parse(repo.algo(), &payload)?;
-    let paths: std::collections::BTreeSet<Vec<u8>> =
-        flatten_tree(repo.objects(), &commit.tree)?.into_keys().collect();
-    cache.insert(hex, paths.clone());
-    Ok(paths)
+    entries: Vec<(Vec<u8>, FileMode, ObjectId)>,
+) -> Result<ObjectId, StorageError> {
+    write_tree_from_entries(repo.objects(), entries).map_err(local_error)
 }
 
-/// Change IDs committed on `branch` but not present on the remote-tracking ref.
-/// A change counts as pending only if a *pending commit introduces* its file:
-/// union-merge commits absorb change files from the remote parent, and those
-/// are already synced — walking full trees would wrongly re-report them.
-pub fn pending_change_ids(repo: &Repository, branch: &str) -> GitResult<Vec<Uuid>> {
-    let Some(head_id) = head(repo, branch) else {
-        return Ok(Vec::new());
-    };
-    let tracking = repo.refs().resolve(&tracking_ref(branch)).ok();
-    let head_commits: std::collections::BTreeSet<String> =
-        RevWalk::new(repo.objects(), &[head_id]).map(|r| r.map(|(id, _)| id.to_hex())).collect::<GitResult<_>>()?;
-    let mut pending_commits: Vec<ObjectId> = Vec::new();
-    if let Some(tracking_id) = tracking {
-        let remote_commits: std::collections::BTreeSet<String> =
-            RevWalk::new(repo.objects(), &[tracking_id]).map(|r| r.map(|(id, _)| id.to_hex())).collect::<GitResult<_>>()?;
-        for id in &head_commits {
-            if !remote_commits.contains(id) {
-                pending_commits.push(ObjectId::from_hex(repo.algo(), id.as_str())?);
-            }
-        }
-    } else {
-        pending_commits = head_commits
-            .iter()
-            .map(|hex| ObjectId::from_hex(repo.algo(), hex.as_str()))
-            .collect::<GitResult<_>>()?;
-    }
-    let mut tree_cache = std::collections::HashMap::new();
-    let mut ids = Vec::new();
-    for commit_id in pending_commits {
-        let payload = repo.objects().read(&commit_id)?.1;
-        let commit = Commit::parse(repo.algo(), &payload)?;
-        let own = tree_paths(repo, &commit_id, &mut tree_cache)?;
-        let mut inherited = std::collections::BTreeSet::new();
-        for parent in &commit.parents {
-            inherited.extend(tree_paths(repo, parent, &mut tree_cache)?);
-        }
-        for path in own.difference(&inherited) {
-            let name = String::from_utf8_lossy(path).to_string();
-            if let Some(file) = name
-                .strip_prefix(CHANGES_DIR)
-                .and_then(|rest| rest.strip_prefix('/'))
-                .and_then(|f| f.strip_suffix(".json"))
-                && let Ok(id) = Uuid::parse_str(file)
-            {
-                ids.push(id);
-            }
-        }
-    }
-    ids.sort();
-    ids.dedup();
-    Ok(ids)
-}
-
-pub fn read_session(repo_dir: &Path) -> Option<serde_json::Value> {
-    let path = repo_dir.join(SESSION_FILE);
-    let bytes = std::fs::read(path).ok()?;
-    serde_json::from_slice(&bytes).ok()
-}
-
-pub fn write_session(repo_dir: &Path, session: Option<serde_json::Value>) {
-    let path = repo_dir.join(SESSION_FILE);
-    match session {
-        Some(value) => {
-            if let Ok(bytes) = serde_json::to_vec(&value) {
-                let _ = std::fs::write(&path, bytes);
-            }
-        }
-        None => {
-            let _ = std::fs::remove_file(&path);
-        }
-    }
-}
-
-/// Map a puregit error to a storage error for clone/init/open paths.
-pub fn clone_error(e: Error) -> StorageError {
-    StorageError::Clone(format!("{e}"))
-}
-
-/// Map a puregit error to a storage error for network paths.
-pub fn network_error(e: Error) -> StorageError {
-    let msg = format!("{e}");
-    let lower = msg.to_lowercase();
-    if lower.contains("auth") || lower.contains("permission") || lower.contains("401") || lower.contains("403") {
-        StorageError::Auth
-    } else {
-        StorageError::Network(msg)
-    }
+/// Writes a blob and returns its object ID.
+pub fn write_blob(repo: &Repository, bytes: &[u8]) -> Result<ObjectId, StorageError> {
+    repo.write_object(ObjectType::Blob, bytes)
+        .map_err(local_error)
 }
