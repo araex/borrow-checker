@@ -1452,6 +1452,7 @@ export component AppWindow inherits Window {
     in-out property <int> pending: 0;
     in-out property <string> error-text: "";
     in-out property <bool> error-retry-visible: false;
+    in-out property <bool> remote-recovery-visible: false;
     in-out property <string> load-error-text: "";
     in-out property <string> ledger-error-text: "";
     in-out property <string> ledger-error-id: "";
@@ -1508,8 +1509,10 @@ export component AppWindow inherits Window {
     in-out property <string> sheet-opener: "";
 
     in-out property <string> new-group-name: "";
+    in-out property <string> new-group-creator-name: "";
     in-out property <bool> new-group-can-create: false;
     in-out property <string> new-group-name-error: "";
+    in-out property <string> new-group-creator-error: "";
     in-out property <string> new-group-members-error: "";
     in-out property <string> new-group-person-error: "";
     in-out property <string> new-group-duplicate-message: "";
@@ -1621,6 +1624,7 @@ export component AppWindow inherits Window {
     callback cancel-save();
     callback retry-load();
     callback retry-ledger-load();
+    callback recover-remote-clicked();
     callback open-payer();
     callback open-mode();
     callback open-ledger();
@@ -1644,6 +1648,7 @@ export component AppWindow inherits Window {
     callback new-group-clicked();
     callback group-settings-clicked();
     callback new-group-name-changed(text: string);
+    callback new-group-creator-name-changed(text: string);
     callback new-group-participant-toggled(id: string, checked: bool);
     callback staged-person-toggled(id: string, checked: bool);
     callback new-group-person-name-changed(text: string);
@@ -1940,6 +1945,14 @@ export component AppWindow inherits Window {
                     dismissible: false;
                     retry-accessible-label: root.retry-group-load-label;
                     retry => { root.record-event("retry_ledger_load"); root.retry-ledger-load(); }
+                }
+                if root.remote-recovery-visible: ErrorBanner {
+                    text: "The remote has no dataset yet. Your local data is kept.";
+                    live-region: root.sheet == "" ? AccessibleLiveness.assertive : AccessibleLiveness.off;
+                    retry-visible: true;
+                    dismissible: false;
+                    retry-accessible-label: "Set up remote";
+                    retry => { root.record-event("recover_remote"); root.recover-remote-clicked(); }
                 }
 
             }
@@ -2301,6 +2314,26 @@ export component AppWindow inherits Window {
                                 accessible-label: root.new-group-name-error;
                                 accessible-live-region: AccessibleLiveness.polite;
                             }
+                        }
+                        creator-name-field := TextField {
+                            label: "Your name";
+                            value <=> root.new-group-creator-name;
+                            enabled: !root.write-locked;
+                            focus-id: "creator-name";
+                            requested-focus-id: root.focus-target;
+                            focus-generation: root.focus-generation;
+                            keyboard-height: root.keyboard-height;
+                            scroll-offset <=> root.new-group-scroll-offset;
+                            viewport-height: new-group-scroll.height;
+                            viewport-y: new-group-scroll.absolute-position.y;
+                            edited(text) => { root.record-event("set_creator_name"); root.new-group-creator-name-changed(text); }
+                            accepted => { root.create-group-clicked(); }
+                        }
+                        if root.new-group-creator-error != "": Small {
+                            text: root.new-group-creator-error;
+                            color: Colors.error;
+                            accessible-label: root.new-group-creator-error;
+                            accessible-live-region: AccessibleLiveness.polite;
                         }
                         if root.new-group-duplicate-message != "": VerticalLayout {
                             spacing: Metrics.s2;

@@ -6,6 +6,7 @@ use std::rc::Rc;
 use std::task::{Poll, Waker};
 use std::time::Duration;
 
+use borrowchecker_core::domain::Screen;
 use borrowchecker_core::{Event, Model};
 use borrowchecker_slint::{AppWindow, FormContext, SharedCore, SharedStorage, testing};
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
@@ -64,10 +65,9 @@ struct ManagementApp {
     app: AppWindow,
     core: SharedCore,
     context: Rc<RefCell<FormContext>>,
-    _storage: SharedStorage,
+    storage: SharedStorage,
     second: Uuid,
     bo: Uuid,
-    cy: Uuid,
 }
 
 impl ManagementApp {
@@ -79,63 +79,42 @@ impl ManagementApp {
         app.show().unwrap();
         let core = testing::core_with(Model::default());
         let context = testing::form_context();
-        for name in ["Ana", "Bo", "Cy", "Dee"] {
-            testing::dispatch(
-                &app,
-                &core,
-                &storage,
-                Event::AddEntity {
-                    display_name: name.to_string(),
-                },
-                context.as_ref(),
-            );
+        // Group "Second" with creator Ana and staged member Bo, created
+        // through the core's atomic creation flow.
+        for event in [
+            Event::SetNewGroupName("Second".to_string()),
+            Event::SetCreatorName("Ana".to_string()),
+            Event::StageNewPerson {
+                name: "Bo".to_string(),
+            },
+            Event::CreateGroup,
+        ] {
+            testing::dispatch(&app, &core, &storage, event, context.as_ref());
         }
-        let entity_id = |name: &str| {
-            core.borrow()
-                .view()
-                .entities
-                .iter()
-                .find(|entity| entity.display_name == name)
-                .unwrap()
-                .id
-        };
-        let ana = entity_id("Ana");
-        let bo = entity_id("Bo");
-        let cy = entity_id("Cy");
-        testing::dispatch(
-            &app,
-            &core,
-            &storage,
-            Event::SetNewLedgerName("Second".to_string()),
-            context.as_ref(),
-        );
-        for id in [ana, bo] {
-            testing::dispatch(
-                &app,
-                &core,
-                &storage,
-                Event::ToggleNewLedgerParticipant { id, checked: true },
-                context.as_ref(),
-            );
-        }
-        testing::dispatch(&app, &core, &storage, Event::CreateLedger, context.as_ref());
-        let second = core.borrow().view().ledgers.last().unwrap().id;
+        let second = core.borrow().view().groups.last().unwrap().id;
+        let bo = core
+            .borrow()
+            .view()
+            .members
+            .iter()
+            .find(|member| member.display_name == "Bo")
+            .unwrap()
+            .id;
         testing::wire(&app, &core, &storage, &context);
         testing::dispatch(
             &app,
             &core,
             &storage,
-            Event::Navigate(borrowchecker_core::domain::Screen::GroupSettings),
+            Event::Navigate(Screen::GroupSettings),
             context.as_ref(),
         );
         Self {
             app,
             core,
             context,
-            _storage: storage,
+            storage,
             second,
             bo,
-            cy,
         }
     }
 
@@ -143,7 +122,7 @@ impl ManagementApp {
         testing::dispatch(
             &self.app,
             &self.core,
-            &self._storage,
+            &self.storage,
             event,
             self.context.as_ref(),
         );
@@ -201,16 +180,24 @@ fn keyboard_geometry_focus_and_startup() {
         // focuses the next valid row, which also opens with Return.
         let management = ManagementApp::new();
         management.app.invoke_show_add_member();
-        click(&button(&management.app, "Add Cy to Second"));
+        // Add a new group-local member through the settings add-person flow.
+        management.app.invoke_add_person_name_changed("Cy".into());
+        management.app.invoke_add_person_submitted("Cy".into());
         wait(50).await;
-        assert_eq!(management.app.get_focus_target(), management.cy.to_string());
+        let cy = management
+            .core
+            .borrow()
+            .view()
+            .members
+            .iter()
+            .find(|member| member.display_name == "Cy")
+            .unwrap()
+            .id;
+        assert_eq!(management.app.get_focus_target(), cy.to_string());
         key(&management.app);
         wait(50).await;
         assert_eq!(management.app.get_sheet(), "member");
-        assert_eq!(
-            management.app.get_selected_member().id,
-            management.cy.to_string()
-        );
+        assert_eq!(management.app.get_selected_member().id, cy.to_string());
 
         click(&button(&management.app, "Remove Cy from Second"));
         wait(50).await;
@@ -226,10 +213,9 @@ fn keyboard_geometry_focus_and_startup() {
         // Disabled blank actions are either unreachable or surface validation;
         // direct submission always surfaces the required error.
         management.app.invoke_close_sheet();
-        management.dispatch(Event::Navigate(
-            borrowchecker_core::domain::Screen::GroupNew,
-        ));
+        management.dispatch(Event::Navigate(Screen::GroupNew));
         management.dispatch(Event::SetNewGroupName(String::new()));
+        management.dispatch(Event::SetCreatorName(String::new()));
         wait(50).await;
         management.app.invoke_request_focus("group-name".into());
         management.app.invoke_request_focus("create-group".into());
@@ -243,9 +229,7 @@ fn keyboard_geometry_focus_and_startup() {
         }
         assert_label(&management.app, "Enter a group name.");
 
-        management.dispatch(Event::Navigate(
-            borrowchecker_core::domain::Screen::GroupSettings,
-        ));
+        management.dispatch(Event::Navigate(Screen::GroupSettings));
         click(&button(&management.app, "Rename"));
         management.app.invoke_rename_value_changed("".into());
         wait(50).await;

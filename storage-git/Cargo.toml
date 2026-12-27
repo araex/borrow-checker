@@ -9,6 +9,7 @@ description = "Git storage adapter for BorrowChecker: append-only per-change fil
 borrowchecker-storage = { path = "../storage" }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 uuid.workspace = true
 puregit = { version = "0.0.2", features = ["server", "ssh", "http"] }
 

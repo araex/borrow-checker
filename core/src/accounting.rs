@@ -43,16 +43,16 @@ fn zero() -> Exact {
     Exact::from_integer(BigInt::from(0))
 }
 
-/// One entity's exact share of one expense: fixed allocations first, then
+/// One member's exact share of one expense: fixed allocations first, then
 /// ratios divide the remainder (docs/spec/accounting.md#allocating-shares).
-pub fn share_of(expense: &Expense, entity_id: Uuid) -> Exact {
+pub fn share_of(expense: &Expense, member_id: Uuid) -> Exact {
     // Keep the first split per entity even for a hand-crafted document that
     // bypassed hydration, so fixed sums and shares are never double-counted.
     let mut seen = BTreeSet::new();
     let all_fixed = expense
         .splits
         .iter()
-        .filter(|split| seen.insert(split.entity_id))
+        .filter(|split| seen.insert(split.member_id))
         .fold(zero(), |sum, split| match &split.kind {
             SplitKind::Fixed(amount) => sum + exact_decimal(amount),
             SplitKind::Ratio(_) => sum,
@@ -62,7 +62,7 @@ pub fn share_of(expense: &Expense, entity_id: Uuid) -> Exact {
     let Some(split) = expense
         .splits
         .iter()
-        .find(|split| split.entity_id == entity_id)
+        .find(|split| split.member_id == member_id)
     else {
         return zero();
     };
@@ -74,10 +74,12 @@ pub fn share_of(expense: &Expense, entity_id: Uuid) -> Exact {
     }
 }
 
-/// Exact balances for one ledger: map of (entity, currency) → balance.
-/// Positive means money is owed to that entity; valid balances sum to zero.
+/// Exact balances for one group: map of (member, currency) → balance.
+/// Positive means money is owed to that member; valid balances sum to zero.
+/// Settlements move the converted OBLIGATION (what the payment settles in the
+/// ledger), not the actual amount paid.
 pub fn exact_balances(
-    ledger_id: Uuid,
+    group_id: Uuid,
     expenses: &[Expense],
     settlements: &[Settlement],
 ) -> HashMap<(Uuid, String), Exact> {
@@ -86,27 +88,29 @@ pub fn exact_balances(
     }
 
     let mut balances: HashMap<(Uuid, String), Exact> = HashMap::new();
-    for expense in expenses.iter().filter(|e| e.ledger_id == ledger_id) {
+    for expense in expenses.iter().filter(|e| e.group_id == group_id) {
         let mut seen = BTreeSet::new();
         for split in expense
             .splits
             .iter()
-            .filter(|split| seen.insert(split.entity_id))
+            .filter(|split| seen.insert(split.member_id))
         {
-            let share = share_of(expense, split.entity_id);
-            *entry(&mut balances, (split.entity_id, expense.currency.clone())) -= share;
+            let share = share_of(expense, split.member_id);
+            *entry(&mut balances, (split.member_id, expense.currency.clone())) -= share;
         }
         *entry(&mut balances, (expense.paid_by, expense.currency.clone())) +=
             exact_decimal(&expense.amount);
     }
 
-    for settlement in settlements.iter().filter(|s| s.ledger_id == ledger_id) {
+    for settlement in settlements.iter().filter(|s| s.group_id == group_id) {
         *entry(
             &mut balances,
-            (settlement.from, settlement.currency.clone()),
-        ) += exact_decimal(&settlement.amount);
-        *entry(&mut balances, (settlement.to, settlement.currency.clone())) -=
-            exact_decimal(&settlement.amount);
+            (settlement.from, settlement.obligation_currency.clone()),
+        ) += exact_decimal(&settlement.obligation_amount);
+        *entry(
+            &mut balances,
+            (settlement.to, settlement.obligation_currency.clone()),
+        ) -= exact_decimal(&settlement.obligation_amount);
     }
 
     balances
@@ -133,7 +137,7 @@ pub fn payable_balances(
     let hundred = Exact::from_integer(BigInt::from(100));
     let mut items: Vec<(Uuid, BigInt, Exact)> = Vec::new(); // id, floor, remainder
     let mut floor_sum = BigInt::from(0);
-    for ((entity_id, cur), balance) in exact {
+    for ((member_id, cur), balance) in exact {
         if cur != currency {
             continue;
         }
@@ -141,7 +145,7 @@ pub fn payable_balances(
         let floor = floor_rational(&units);
         let remainder = units - Exact::from_integer(floor.clone());
         floor_sum += &floor;
-        items.push((*entity_id, floor, remainder));
+        items.push((*member_id, floor, remainder));
     }
 
     // Valid domain balances sum to zero, making this nonnegative and smaller
@@ -238,10 +242,10 @@ mod tests {
     use num_traits::Signed;
     use std::str::FromStr;
 
-    fn expense(id: Uuid, ledger: Uuid, paid_by: Uuid, amount: &str, splits: Vec<Split>) -> Expense {
+    fn expense(id: Uuid, group: Uuid, paid_by: Uuid, amount: &str, splits: Vec<Split>) -> Expense {
         Expense {
             id,
-            ledger_id: ledger,
+            group_id: group,
             description: String::new(),
             paid_by,
             amount: BigDecimal::from_str(amount).unwrap(),
@@ -257,7 +261,7 @@ mod tests {
         members
             .iter()
             .map(|id| Split {
-                entity_id: *id,
+                member_id: *id,
                 kind: SplitKind::Ratio(Ratio::equal_share(n).unwrap()),
             })
             .collect()
@@ -266,9 +270,9 @@ mod tests {
     #[test]
     fn a_pays_100_for_three_equally_exact_shares() {
         let (a, b, c) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-        let ledger = Uuid::new_v4();
-        let e = expense(Uuid::new_v4(), ledger, a, "100", equal_splits(&[a, b, c]));
-        let balances = exact_balances(ledger, &[e], &[]);
+        let group = Uuid::new_v4();
+        let e = expense(Uuid::new_v4(), group, a, "100", equal_splits(&[a, b, c]));
+        let balances = exact_balances(group, &[e], &[]);
         let third = Exact::new(BigInt::from(100), BigInt::from(3));
         assert_eq!(
             balances[&(a, "CHF".to_string())],
@@ -281,9 +285,9 @@ mod tests {
     #[test]
     fn payable_balances_sum_to_zero_and_stay_within_a_cent() {
         let (a, b, c) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-        let ledger = Uuid::new_v4();
-        let e = expense(Uuid::new_v4(), ledger, a, "100", equal_splits(&[a, b, c]));
-        let exact = exact_balances(ledger, &[e], &[]);
+        let group = Uuid::new_v4();
+        let e = expense(Uuid::new_v4(), group, a, "100", equal_splits(&[a, b, c]));
+        let exact = exact_balances(group, &[e], &[]);
         let payable = payable_balances(&exact, "CHF");
         let sum: BigInt = payable.iter().map(|(_, cents)| cents.clone()).sum();
         assert_eq!(sum, BigInt::from(0));
@@ -335,9 +339,9 @@ mod tests {
     #[test]
     fn settlement_moves_balance_from_payer_to_receiver() {
         let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
-        let ledger = Uuid::new_v4();
-        let e = expense(Uuid::new_v4(), ledger, a, "12", equal_splits(&[a, b]));
-        let mut balances = exact_balances(ledger, std::slice::from_ref(&e), &[]);
+        let group = Uuid::new_v4();
+        let e = expense(Uuid::new_v4(), group, a, "12", equal_splits(&[a, b]));
+        let mut balances = exact_balances(group, std::slice::from_ref(&e), &[]);
         assert_eq!(
             balances[&(a, "CHF".to_string())],
             Exact::from_integer(6.into())
@@ -347,16 +351,16 @@ mod tests {
             Exact::from_integer((-6).into())
         );
 
-        let settlement = Settlement {
-            id: Uuid::new_v4(),
-            ledger_id: ledger,
-            from: b,
-            to: a,
-            amount: BigDecimal::from(6),
-            currency: "CHF".to_string(),
-            datetime: Utc::now(),
-        };
-        balances = exact_balances(ledger, &[e], &[settlement]);
+        let settlement = Settlement::same_currency(
+            Uuid::new_v4(),
+            group,
+            b,
+            a,
+            BigDecimal::from(6),
+            "CHF".to_string(),
+            Utc::now(),
+        );
+        balances = exact_balances(group, &[e], &[settlement]);
         assert_eq!(balances[&(a, "CHF".to_string())], zero());
         assert_eq!(balances[&(b, "CHF".to_string())], zero());
     }
@@ -364,22 +368,22 @@ mod tests {
     #[test]
     fn fixed_shares_come_first_then_ratios_divide_the_rest() {
         let (alice, bob, charlie) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-        let ledger = Uuid::new_v4();
+        let group = Uuid::new_v4();
         let splits = vec![
             Split {
-                entity_id: alice,
+                member_id: alice,
                 kind: SplitKind::Fixed(BigDecimal::from(20)),
             },
             Split {
-                entity_id: bob,
+                member_id: bob,
                 kind: SplitKind::Ratio(Ratio::new(1.into(), 2.into()).unwrap()),
             },
             Split {
-                entity_id: charlie,
+                member_id: charlie,
                 kind: SplitKind::Ratio(Ratio::new(1.into(), 2.into()).unwrap()),
             },
         ];
-        let e = expense(Uuid::new_v4(), ledger, alice, "100", splits);
+        let e = expense(Uuid::new_v4(), group, alice, "100", splits);
         assert_eq!(share_of(&e, alice), Exact::from_integer(20.into()));
         assert_eq!(share_of(&e, bob), Exact::from_integer(40.into()));
         assert_eq!(share_of(&e, charlie), Exact::from_integer(40.into()));
@@ -416,8 +420,8 @@ mod tests {
     #[test]
     fn ratio_share_rounds_once_without_pre_rounding() {
         let (a, b, c) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
-        let ledger = Uuid::new_v4();
-        let e = expense(Uuid::new_v4(), ledger, a, "0.045", equal_splits(&[a, b, c]));
+        let group = Uuid::new_v4();
+        let e = expense(Uuid::new_v4(), group, a, "0.045", equal_splits(&[a, b, c]));
         let share = share_of(&e, b);
         assert_eq!(share, Exact::new(BigInt::from(3), BigInt::from(200)));
         assert_eq!(
@@ -431,9 +435,9 @@ mod tests {
         let mut ids = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
         ids.sort();
         let (a, b, c) = (ids[0], ids[1], ids[2]);
-        let ledger = Uuid::new_v4();
-        let e = expense(Uuid::new_v4(), ledger, a, "100", equal_splits(&[a, b, c]));
-        let exact = exact_balances(ledger, &[e], &[]);
+        let group = Uuid::new_v4();
+        let e = expense(Uuid::new_v4(), group, a, "100", equal_splits(&[a, b, c]));
+        let exact = exact_balances(group, &[e], &[]);
         let mut payable = payable_balances(&exact, "CHF");
         payable.sort_by_key(|(id, _)| *id);
         assert_eq!(
@@ -449,18 +453,18 @@ mod tests {
     #[test]
     fn large_allowed_payable_amount_formats_with_bigint_cents() {
         let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
-        let ledger = Uuid::new_v4();
+        let group = Uuid::new_v4();
         let e = expense(
             Uuid::new_v4(),
-            ledger,
+            group,
             a,
             "1000000000000.00",
             vec![Split {
-                entity_id: b,
+                member_id: b,
                 kind: SplitKind::Ratio(Ratio::equal_share(1).unwrap()),
             }],
         );
-        let exact = exact_balances(ledger, &[e], &[]);
+        let exact = exact_balances(group, &[e], &[]);
         let payable = payable_balances(&exact, "CHF");
         let a_cents = &payable.iter().find(|(id, _)| *id == a).unwrap().1;
         assert_eq!(format_cents_bigint(a_cents), "1000000000000.00");
@@ -489,31 +493,31 @@ mod tests {
     #[test]
     fn duplicate_split_ids_are_counted_once() {
         let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
-        let ledger = Uuid::new_v4();
+        let group = Uuid::new_v4();
         let half = Ratio::equal_share(2).unwrap();
         let e = expense(
             Uuid::new_v4(),
-            ledger,
+            group,
             a,
             "12",
             vec![
                 Split {
-                    entity_id: a,
+                    member_id: a,
                     kind: SplitKind::Ratio(half.clone()),
                 },
                 Split {
-                    entity_id: a,
+                    member_id: a,
                     kind: SplitKind::Ratio(half.clone()),
                 },
                 Split {
-                    entity_id: b,
+                    member_id: b,
                     kind: SplitKind::Ratio(half),
                 },
             ],
         );
 
         assert_eq!(share_of(&e, a), Exact::from_integer(6.into()));
-        let balances = exact_balances(ledger, &[e], &[]);
+        let balances = exact_balances(group, &[e], &[]);
         assert_eq!(
             balances[&(a, "CHF".to_string())],
             Exact::from_integer(6.into())

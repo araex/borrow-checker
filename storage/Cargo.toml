@@ -12,6 +12,7 @@ testkit = []
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 uuid.workspace = true
 
 # The crate's own tests exercise the contract suite, so enable testkit for them.

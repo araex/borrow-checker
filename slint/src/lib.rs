@@ -6,7 +6,7 @@
 
 slint::include_modules!();
 
-mod config;
+pub mod config;
 mod persist;
 
 use std::cell::RefCell;
@@ -16,8 +16,8 @@ use std::sync::Arc;
 
 use borrowchecker_core::domain::{Screen, SplitMode};
 use borrowchecker_core::{
-    BalanceDirection, BorrowChecker, Effect, EntityVm, Event, GroupSettingsMemberVm, HeaderKind,
-    ManagementOperationKind, ManagementOutcome, ManagementOutcomeVm, ParticipantOptionVm,
+    BalanceDirection, BorrowChecker, Effect, Event, GroupSettingsMemberVm, GroupSummaryVm,
+    HeaderKind, ManagementOperationKind, ManagementOutcome, ManagementOutcomeVm, MemberVm,
     RecoveryAction, SaveFailure, SaveOutcome, SaveState, StagedPersonVm, ViewModel, YourShareKind,
 };
 use borrowchecker_storage::{LookupOutcome, Storage, StorageError};
@@ -47,11 +47,14 @@ pub struct FormContext {
     editing: String,
     equal_split: bool,
     recovery_toast: Option<String>,
+    /// Shell-side flag: a sync failed with `RemoteUninitialized` on an
+    /// established store, so the in-app recovery action (the explicit
+    /// dataset initializer) is offered in the UI.
+    remote_recovery: bool,
     management: HashMap<String, ManagementFormState>,
     group_id: String,
     custom_rows: Vec<String>,
     handled_management_outcome: Option<Uuid>,
-    last_remote_changed: bool,
 }
 
 impl FormContext {
@@ -61,11 +64,11 @@ impl FormContext {
             editing: String::new(),
             equal_split: true,
             recovery_toast: None,
+            remote_recovery: false,
             management: HashMap::new(),
             group_id: String::new(),
             custom_rows: Vec::new(),
             handled_management_outcome: None,
-            last_remote_changed: false,
         }
     }
 }
@@ -87,11 +90,9 @@ fn page_for_screen(screen: Screen) -> &'static str {
 fn management_kind_name(kind: ManagementOperationKind) -> &'static str {
     match kind {
         ManagementOperationKind::SelectIdentity => "SelectIdentity",
-        ManagementOperationKind::CreateIdentity => "CreateIdentity",
         ManagementOperationKind::CreateGroup => "CreateGroup",
         ManagementOperationKind::RenameGroup => "RenameGroup",
         ManagementOperationKind::AddMember => "AddMember",
-        ManagementOperationKind::AddPersonToGroup => "AddPersonToGroup",
         ManagementOperationKind::RemoveMember => "RemoveMember",
     }
 }
@@ -142,7 +143,7 @@ fn avatar_color(index: u8) -> slint::Color {
     slint::Color::from_rgb_u8(red, green, blue)
 }
 
-fn entity_item(entity: &EntityVm) -> EntityItem {
+fn entity_item(entity: &MemberVm) -> EntityItem {
     let display_label = if entity.removed {
         format!("{} (removed)", entity.display_name)
     } else {
@@ -171,19 +172,6 @@ fn participant_item(id: Uuid, name: &str, checked: bool, color_index: u8) -> Par
         accessible_label: ss(name),
         valid: true,
         impact: ss(""),
-    }
-}
-
-fn new_group_participant_item(participant: &ParticipantOptionVm) -> NewGroupParticipantItem {
-    NewGroupParticipantItem {
-        id: ss(participant.id.to_string()),
-        name: ss(participant.display_name.clone()),
-        label: ss(participant.label.clone()),
-        initial: initial(&participant.display_name),
-        avatar_color: avatar_color(participant.color_index),
-        checked: participant.checked,
-        locked: participant.locked,
-        is_self: participant.is_self,
     }
 }
 
@@ -221,14 +209,14 @@ fn settings_member_item(vm: &ViewModel, member: &GroupSettingsMemberVm) -> Setti
     }
 }
 
-fn ledger_item(ledger: &borrowchecker_core::LedgerSummaryVm) -> LedgerItem {
+fn ledger_item(group: &GroupSummaryVm) -> LedgerItem {
     LedgerItem {
-        id: ss(ledger.id.to_string()),
-        name: ss(ledger.display_name.clone()),
-        current: ledger.is_current,
-        accessible_label: ss(ledger.accessible_label.clone()),
-        detail_label: ss(ledger.detail_label.clone()),
-        secondary_detail: ss(ledger.secondary_detail.clone()),
+        id: ss(group.id.to_string()),
+        name: ss(group.display_name.clone()),
+        current: group.is_current,
+        accessible_label: ss(group.accessible_label.clone()),
+        detail_label: ss(group.detail_label.clone()),
+        secondary_detail: ss(group.secondary_detail.clone()),
     }
 }
 
@@ -334,7 +322,7 @@ fn dispute_item(dispute: &borrowchecker_core::DisputeVm) -> DisputeItem {
 
 fn custom_share_item(share: &borrowchecker_core::CustomShareVm) -> CustomShareItem {
     CustomShareItem {
-        entity_id: ss(share.entity_id.to_string()),
+        entity_id: ss(share.member_id.to_string()),
         name: ss(share.name.clone()),
         initial: initial(&share.name),
         avatar_color: avatar_color(share.color_index),
@@ -595,7 +583,8 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
     ui.set_error_text(ss(error_text.unwrap_or_default()));
     ui.set_error_retry_visible(vm.recovery_action.is_some());
     ui.set_save_pending(matches!(vm.save_state, SaveState::Saving { .. }));
-    ui.set_write_locked(vm.save_state != SaveState::Idle || vm.loading_ledger);
+    ui.set_write_locked(vm.save_state != SaveState::Idle || vm.loading_group);
+    ui.set_remote_recovery_visible(last_form_context.borrow().remote_recovery);
     ui.set_recovery_retry_label(ss(match vm.recovery_action {
         Some(RecoveryAction::RetrySave) => "Retry save",
         Some(RecoveryAction::CheckSaveOutcome) | Some(RecoveryAction::ReloadModel) | None => {
@@ -610,7 +599,7 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
         .map(|operation| operation.target_id.to_string())
         .unwrap_or_default()));
     ui.set_recovery_entity_id(ss(operation
-        .and_then(|operation| operation.entity_id)
+        .and_then(|operation| operation.member_id)
         .map(|id| id.to_string())
         .unwrap_or_default()));
     ui.set_recovery_change_id(ss(operation
@@ -641,31 +630,27 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
     }
     ui.set_load_error_text(ss(vm.load_error.clone().unwrap_or_default()));
     ui.set_ledger_error_text(ss(vm
-        .ledger_load_error
+        .group_load_error
         .as_ref()
         .map(|error| error.message.clone())
         .unwrap_or_default()));
     ui.set_ledger_error_id(ss(vm
-        .ledger_load_error
+        .group_load_error
         .as_ref()
-        .map(|error| error.ledger_id.to_string())
+        .map(|error| error.group_id.to_string())
         .unwrap_or_default()));
-    ui.set_loading_ledger(vm.loading_ledger);
+    ui.set_loading_ledger(vm.loading_group);
     ui.set_loading_group_label(ss(vm.loading_group_label.clone()));
     ui.set_retry_group_load_label(ss(vm.retry_group_load_label.clone()));
     ui.set_groups_sheet_title(ss(vm.groups_sheet_title.clone()));
     ui.set_group_chooser_label(ss(vm.group_chooser_label.clone()));
     ui.set_group_settings_label(ss(vm.group_settings_label.clone()));
-    ui.set_identity_inputs_locked(vm.identity_inputs_locked);
+    ui.set_identity_inputs_locked(vm.identity_save_pending);
     ui.set_cancel_save_visible(vm.can_cancel_save);
     ui.set_debug(cfg!(debug_assertions));
-    ui.set_has_groups(!vm.ledgers.is_empty());
+    ui.set_has_groups(!vm.groups.is_empty());
     let has_new_group_draft = has_new_group_draft(ui, vm);
-    ui.set_new_group_action_label(ss(if has_new_group_draft {
-        "Resume new group"
-    } else {
-        "New group"
-    }));
+    ui.set_new_group_action_label(ss(vm.group_new.action_label.clone()));
     ui.set_has_new_group_draft(has_new_group_draft);
 
     let group = vm.group.as_ref();
@@ -751,15 +736,21 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
     } else {
         format!("{dispute_count} expenses need review")
     }));
-    ui.set_entities(mrc(vm.entities.iter().map(entity_item).collect()));
-    ui.set_selected_entity_name(ss(vm.selected_entity_name.clone()));
-    ui.set_ledgers(mrc(vm.ledgers.iter().map(ledger_item).collect()));
+    // The Group-only model has no global person directory: the onboarding
+    // list is the current group's member records.
+    ui.set_entities(mrc(vm.members.iter().map(entity_item).collect()));
+    ui.set_selected_entity_name(ss(vm.selected_member_name.clone()));
+    ui.set_ledgers(mrc(vm.groups.iter().map(ledger_item).collect()));
 
     let new_group = &vm.group_new;
     ui.set_new_group_name(ss(new_group.name.clone()));
+    ui.set_new_group_creator_name(ss(new_group.creator_name.clone()));
     ui.set_new_group_can_create(new_group.can_create);
     ui.set_new_group_name_error(ss(new_group.name_error.clone().unwrap_or_default()));
-    ui.set_new_group_members_error(ss(new_group.members_error.clone().unwrap_or_default()));
+    ui.set_new_group_creator_error(ss(new_group.creator_error.clone().unwrap_or_default()));
+    // No separate members error exists in the Group-only model; member
+    // problems surface through the creator/person errors.
+    ui.set_new_group_members_error(ss(""));
     ui.set_new_group_person_error(ss(new_group.person_error.clone().unwrap_or_default()));
     if !ui.get_new_group_person_editor_open() {
         ui.set_new_group_person_match_id(ss(""));
@@ -767,11 +758,9 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
     }
     ui.set_new_group_members_hint(ss(new_group.members_hint.clone()));
     ui.set_new_group_selection_hint(ss(new_group.selection_hint.clone()));
-    ui.set_new_group_participants(mrc(new_group
-        .participants
-        .iter()
-        .map(new_group_participant_item)
-        .collect()));
+    // There is no global person directory to offer as creation chips; the
+    // creator name and staged people carry the new-group form.
+    ui.set_new_group_participants(mrc(Vec::new()));
     ui.set_staged_people(mrc(new_group
         .staged_people
         .iter()
@@ -860,29 +849,16 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
         })
         .collect::<Vec<_>>()));
 
+    // Membership is group-local: there is no directory of existing people to
+    // add, so the add-existing list stays empty and only new names submit.
     let query = ui.get_add_person_search();
-    let normalized_query = query.trim().to_lowercase();
-    let addable = settings
-        .addable_people
-        .iter()
-        .filter(|entity| {
-            normalized_query.is_empty()
-                || entity
-                    .display_name
-                    .to_lowercase()
-                    .contains(&normalized_query)
-        })
-        .map(entity_item)
-        .collect::<Vec<_>>();
-    ui.set_addable_people_count(i32::try_from(settings.addable_people.len()).unwrap_or(i32::MAX));
-    ui.set_addable_people(mrc(addable));
-    ui.set_add_person_no_match(ss(
-        if query.is_empty() || ui.get_addable_people().row_count() > 0 {
-            String::new()
-        } else {
-            format!("No people match \"{query}\".")
-        },
-    ));
+    ui.set_addable_people_count(0);
+    ui.set_addable_people(mrc(Vec::new()));
+    ui.set_add_person_no_match(ss(if query.is_empty() {
+        String::new()
+    } else {
+        format!("No people match \"{query}\".")
+    }));
     ui.set_add_person_empty(ss("Everyone is already in this group."));
     ui.set_add_person_error(ss(settings.new_person_error.clone().unwrap_or_default()));
     if !ui.get_add_person_editor_open() {
@@ -906,7 +882,7 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
         .editor
         .custom_shares
         .iter()
-        .map(|share| share.entity_id.to_string())
+        .map(|share| share.member_id.to_string())
         .collect::<Vec<_>>();
     let form_changed = {
         let context = last_form_context.borrow();
@@ -926,7 +902,7 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
         // This also covers non-text mode actions: the stored previous mode is
         // compared, not the already-updated local control, so materialized
         // shares and rebuilt selection cannot be hidden by raw preservation.
-        ui.set_new_member_name(ss(vm.identity_name.clone()));
+        ui.set_new_member_name(ss(""));
         set_raw_editor(ui, vm);
     }
     // Preview/selection/error fields always refresh. Ordinary raw text and
@@ -965,22 +941,6 @@ fn complete_management_ui(ui: &AppWindow, completion: &ManagementOutcomeVm) -> O
         ManagementOperationKind::AddMember
             if settings_target && ui.get_sheet().as_str() == "add-member" =>
         {
-            if ui.get_add_person_editor_open() {
-                // An existing-person addition is independent of unfinished new-person input.
-                Some("add-person-name".to_string())
-            } else {
-                ui.set_sheet(ss(""));
-                Some(
-                    completion
-                        .entity_id
-                        .map(|id| id.to_string())
-                        .unwrap_or_else(|| "add-member".to_string()),
-                )
-            }
-        }
-        ManagementOperationKind::AddPersonToGroup
-            if ui.get_add_person_group_id().as_str() == target_id =>
-        {
             ui.set_add_person_editor_open(false);
             ui.set_add_person_name(ss(""));
             ui.set_add_person_can_submit(false);
@@ -989,18 +949,14 @@ fn complete_management_ui(ui: &AppWindow, completion: &ManagementOutcomeVm) -> O
             ui.set_add_person_no_match(ss(""));
             ui.set_add_person_match_id(ss(""));
             ui.set_add_person_match_label(ss(""));
-            if settings_target && ui.get_sheet().as_str() == "add-member" {
-                ui.set_sheet(ss(""));
-                completion.entity_id.map(|id| id.to_string())
-            } else {
-                None
-            }
+            ui.set_sheet(ss(""));
+            completion.member_id.map(|id| id.to_string())
         }
         ManagementOperationKind::RemoveMember
             if settings_target
                 && ui.get_sheet().as_str() == "member"
                 && completion
-                    .entity_id
+                    .member_id
                     .is_some_and(|id| ui.get_selected_member().id.as_str() == id.to_string()) =>
         {
             let members = ui.get_settings_members();
@@ -1009,7 +965,7 @@ fn complete_management_ui(ui: &AppWindow, completion: &ManagementOutcomeVm) -> O
                 .map(|member| member.id.to_string())
                 .collect::<Vec<_>>();
             let removed_id = completion
-                .entity_id
+                .member_id
                 .map(|id| id.to_string())
                 .unwrap_or_default();
             let position = ids.iter().position(|id| id == &removed_id);
@@ -1029,10 +985,8 @@ fn complete_management_ui(ui: &AppWindow, completion: &ManagementOutcomeVm) -> O
             Some(next)
         }
         ManagementOperationKind::SelectIdentity
-        | ManagementOperationKind::CreateIdentity
         | ManagementOperationKind::RenameGroup
         | ManagementOperationKind::AddMember
-        | ManagementOperationKind::AddPersonToGroup
         | ManagementOperationKind::RemoveMember => None,
     }
 }
@@ -1051,7 +1005,13 @@ fn dispatch(
         let effects = core.borrow_mut().process_event(event);
         for effect in effects {
             if let Effect::OpenBackend(request) = effect {
-                handle_open_backend(ui, core, storage, request.operation.config, last_form_context);
+                handle_open_backend(
+                    ui,
+                    core,
+                    storage,
+                    request.operation.config,
+                    last_form_context,
+                );
             }
         }
         return;
@@ -1059,8 +1019,16 @@ fn dispatch(
     dispatch_backend(ui, core, &*backend, storage, event, last_form_context);
 }
 
-/// Open (or switch to) the backend named by the setup screen: migrate data via
-/// export/import when switching, write the app-state, swap the storage slot.
+/// Open (or switch to) the backend named by the setup screen.
+///
+/// The switch is staged: the destination is opened (bound, and initialized
+/// when fresh) and validate-loaded BEFORE the current handle is replaced, so
+/// a failed switch retains the old backend and core untouched. Opening
+/// another backend never transfers the current dataset implicitly, and
+/// credentials never carry over to a different endpoint. On success the core
+/// is rebuilt on the destination dataset — revision, history, selection and
+/// every in-flight attempt are dataset-specific and reset — and the shell's
+/// form context is reset with it.
 fn handle_open_backend(
     ui: &AppWindow,
     core: &SharedCore,
@@ -1068,7 +1036,24 @@ fn handle_open_backend(
     config_value: serde_json::Value,
     last_form_context: &RefCell<FormContext>,
 ) {
-    let result: Result<Arc<dyn Storage>, String> = (|| {
+    // Block switching while a save is unresolved: the frozen operation
+    // belongs to the current backend.
+    if core.borrow().view().save_state != SaveState::Idle {
+        dispatch(
+            ui,
+            core,
+            shared,
+            Event::BackendOpened {
+                ok: false,
+                error: Some(
+                    "Wait for the current save to finish before switching backends.".to_string(),
+                ),
+            },
+            last_form_context,
+        );
+        return;
+    }
+    let result: Result<(Arc<dyn Storage>, Option<borrowchecker_core::Model>), String> = (|| {
         let backend_kind = config_value
             .get("backend")
             .and_then(|v| v.as_str())
@@ -1078,47 +1063,39 @@ fn handle_open_backend(
             .cloned()
             .unwrap_or(serde_json::json!({}));
         let mut parsed = config::backend_config_from_setup(backend_kind, &raw_backend_config)?;
-        // Keep existing credentials when the setup form's secret was left empty
-        // (the secret field is never prefilled), so re-saving settings doesn't
-        // wipe the stored PAT/key.
+        // Keep existing credentials only when the endpoint is unchanged (the
+        // secret field is never prefilled, so re-saving settings doesn't wipe
+        // the stored PAT/key). Credentials never carry to a different endpoint.
         if let config::BackendConfig::Git(new_git) = &mut parsed
             && new_git.credentials.is_empty()
             && let Some(config::BackendConfig::Git(old)) = config::read_app_state()
+            && old.remote_url == new_git.remote_url
         {
             new_git.credentials = old.credentials.clone();
         }
-        // Switching backends: carry all data over via export/import.
-        if let Some(old) = shared.borrow().clone() {
-            let exported = old.export().map_err(|e| e.to_string())?;
-            let new = config::open_storage(&parsed, persist::reducer()).map_err(|e| e.to_string())?;
-            new.import(exported).map_err(|e| e.to_string())?;
-            config::write_app_state(&parsed).map_err(|e| e.to_string())?;
-            return Ok(Arc::from(new));
-        }
+        // Stage: open (binds; initializes a fresh remote's dataset) and
+        // validate-load the destination BEFORE replacing the current handle.
+        let backend =
+            config::open_storage(&parsed, persist::reducer()).map_err(|e| e.to_string())?;
+        let loaded = persist::load_strict(&*backend).map_err(|e| {
+            eprintln!("destination load failed: {e}");
+            persist::load_error_message(&e).to_string()
+        })?;
         config::write_app_state(&parsed).map_err(|e| e.to_string())?;
-        let backend = config::open_storage(&parsed, persist::reducer()).map_err(|e| e.to_string())?;
-        Ok(Arc::from(backend))
+        Ok((Arc::from(backend), loaded))
     })();
     match result {
-        Ok(backend) => {
-            *shared.borrow_mut() = Some(backend.clone());
-            dispatch(
-                ui,
-                core,
-                shared,
-                Event::BackendOpened {
-                    ok: true,
-                    error: None,
-                },
-                last_form_context,
-            );
-            let event = match persist::load_strict(&*backend) {
-                Ok(model) => Event::ModelLoaded(Box::new(model.unwrap_or_default())),
-                Err(error) => Event::LoadFailed(persist::load_error_message(&error).to_string()),
-            };
-            dispatch(ui, core, shared, event, last_form_context);
+        Ok((backend, loaded)) => {
+            *shared.borrow_mut() = Some(backend);
+            // Fresh core on the destination dataset. Callbacks see it through
+            // the shared slot; stale in-flight responses cannot match the new
+            // core's fresh attempt sequence.
+            *core.borrow_mut() = Core::new_with(BorrowChecker, loaded.unwrap_or_default());
+            *last_form_context.borrow_mut() = FormContext::initial();
+            dispatch(ui, core, shared, Event::LoadHistory, last_form_context);
         }
         Err(error) => {
+            // The old handle and core are retained untouched.
             eprintln!("failed to open backend: {error}");
             dispatch(
                 ui,
@@ -1154,7 +1131,7 @@ fn dispatch_backend(
         return;
     }
     let effects = core.borrow().process_event(event);
-    // Emit an in-flight ledger read before executing its effect. Storage is
+    // Emit an in-flight group read before executing its effect. Storage is
     // synchronous in this MVP, but the UI still receives the loading state
     // rather than only the completed success/failure state.
     let in_flight = core.borrow().view();
@@ -1165,77 +1142,84 @@ fn dispatch_backend(
         match effect {
             Effect::Render(_) => {}
             Effect::OpenBackend(request) => {
-                handle_open_backend(ui, core, shared, request.operation.config, last_form_context);
+                // The switch replaces the core; any remaining effects from the
+                // old core are stale and must not run against the new state.
+                handle_open_backend(
+                    ui,
+                    core,
+                    shared,
+                    request.operation.config,
+                    last_form_context,
+                );
+                return;
             }
-            Effect::SyncPull(request) => {
+            Effect::Sync(request) => {
                 let attempt_id = request.operation.attempt_id;
-                let (remote_changed, version, pending, model, error) = match backend.pull() {
-                    Ok(res) => match persist::load_reconciliation(backend) {
-                        Ok(model) => {
-                            let vs = backend.load().ok().flatten();
-                            (
-                                res.remote_changed,
-                                vs.as_ref().map(|v| v.version).unwrap_or(0),
-                                vs.map(|v| v.pending).unwrap_or_default(),
-                                model,
-                                None,
-                            )
+                let (integrated, pushed, pending, failure) = match backend.sync() {
+                    Ok(report) => (
+                        report.integrated,
+                        report.pushed,
+                        report.pending,
+                        report.failure,
+                    ),
+                    Err(error) => {
+                        let pending = backend
+                            .load()
+                            .ok()
+                            .flatten()
+                            .map(|state| state.pending)
+                            .unwrap_or_default();
+                        (0, false, pending, Some(error))
+                    }
+                };
+                // Hydrate whenever the sync integrated remote events — even
+                // when a failure followed the retained integration (the
+                // contract requires hydration on failed publication too).
+                let model = if integrated > 0 {
+                    match persist::load_reconciliation(backend) {
+                        Ok(model) => model,
+                        Err(error) => {
+                            eprintln!("failed to reload after sync: {error}");
+                            None
                         }
-                        Err(error) => (false, 0, Vec::new(), None, Some(error.to_string())),
-                    },
-                    Err(error) => (false, 0, Vec::new(), None, Some(error.to_string())),
+                    }
+                } else {
+                    None
                 };
-                last_form_context.borrow_mut().last_remote_changed = remote_changed;
+                let version = backend.current_version().unwrap_or(0);
+                // Offer the in-app recovery path when the remote is
+                // authoritatively uninitialized but the local store is
+                // established (protocol section 7): the explicit initializer
+                // publishes the manifest alone and the sync can be retried.
+                // Any other sync outcome clears the offer.
+                let remote_recovery = match &failure {
+                    Some(StorageError::RemoteUninitialized) => backend
+                        .load()
+                        .ok()
+                        .flatten()
+                        .is_some_and(|state| state.manifest.is_some()),
+                    _ => false,
+                };
+                last_form_context.borrow_mut().remote_recovery = remote_recovery;
+                // The core hydrates the integrated model BEFORE recording any
+                // error, so the real SyncReport failure passes through: core
+                // records session.sync_error and notifies (surfaced as the
+                // toast) instead of the shell masking the failure.
                 dispatch(
                     ui,
                     core,
                     shared,
-                    Event::SyncPulled {
+                    Event::Synced {
                         attempt_id,
-                        remote_changed,
-                        version,
-                        pending,
-                        model: model.map(Box::new),
-                        error,
-                    },
-                    last_form_context,
-                );
-            }
-            Effect::SyncPush(request) => {
-                let attempt_id = request.operation.attempt_id;
-                let (pushed, rejected, error) = match backend.push() {
-                    Ok(res) => (res.pushed, false, None),
-                    Err(StorageError::PushRejected) => (false, true, None),
-                    Err(error) => (false, false, Some(error.to_string())),
-                };
-                // Re-read the queue after the push so the pending count clears.
-                let pending = backend.load().ok().flatten().map(|v| v.pending).unwrap_or_default();
-                let remote_changed = last_form_context.borrow().last_remote_changed;
-                dispatch(
-                    ui,
-                    core,
-                    shared,
-                    Event::SyncPushed {
-                        attempt_id,
+                        integrated,
                         pushed,
-                        rejected,
                         pending,
-                        error: error.clone(),
+                        version,
+                        model: model.map(Box::new),
+                        error: failure.map(|error| persist::sync_error_message(&error)),
                     },
                     last_form_context,
                 );
-                if error.is_none() {
-                    dispatch(
-                        ui,
-                        core,
-                        shared,
-                        Event::DataSynced {
-                            remote_changed,
-                            pushed,
-                        },
-                        last_form_context,
-                    );
-                }
             }
             Effect::Persist(request) => {
                 let original = request.operation;
@@ -1244,6 +1228,7 @@ fn dispatch_backend(
                     Err(error) => {
                         eprintln!("failed to prepare state: {error}");
                         let attempt_id = original.attempt_id;
+                        let change_id = original.change_id;
                         dispatch(
                             ui,
                             core,
@@ -1251,7 +1236,7 @@ fn dispatch_backend(
                             Event::SaveFailed {
                                 attempt_id,
                                 operation: original,
-                                failure: persist::save_failure(&error),
+                                failure: persist::save_failure(&error, change_id),
                             },
                             last_form_context,
                         );
@@ -1270,10 +1255,11 @@ fn dispatch_backend(
                         },
                         last_form_context,
                     ),
-                    Err(StorageError::Io(error)) => {
-                        // The commit may have reached disk before the error.
-                        // Check its durable ID; never blindly retry the write.
-                        eprintln!("save outcome is unknown after I/O error: {error}");
+                    Err(error) if persist::outcome_unknown(&error) => {
+                        // The commit may have reached durable storage before
+                        // the error. Check its durable ID; never blindly
+                        // retry the write.
+                        eprintln!("save outcome is unknown after error: {error}");
                         let change_id = op.change_id;
                         let attempt_id = op.attempt_id;
                         dispatch(
@@ -1296,6 +1282,7 @@ fn dispatch_backend(
                     }
                     Err(error) => {
                         eprintln!("failed to persist state: {error}");
+                        let change_id = op.change_id;
                         dispatch(
                             ui,
                             core,
@@ -1303,7 +1290,7 @@ fn dispatch_backend(
                             Event::SaveFailed {
                                 attempt_id: op.attempt_id,
                                 operation: op,
-                                failure: persist::save_failure(&error),
+                                failure: persist::save_failure(&error, change_id),
                             },
                             last_form_context,
                         );
@@ -1414,28 +1401,28 @@ fn dispatch_backend(
                     }
                 }
             }
-            Effect::ReadLedger(request) => {
+            Effect::ReadGroup(request) => {
                 let op = request.operation;
-                match persist::read_ledger(backend, op.ledger_id) {
+                match persist::read_group(backend, op.group_id) {
                     Some(data) => dispatch(
                         ui,
                         core,
                         shared,
-                        Event::LedgerLoaded {
-                            ledger_id: op.ledger_id,
+                        Event::GroupLoaded {
+                            group_id: op.group_id,
                             generation: op.generation,
                             data,
                         },
                         last_form_context,
                     ),
                     None => {
-                        eprintln!("failed to load ledger {}", op.ledger_id);
+                        eprintln!("failed to load group {}", op.group_id);
                         dispatch(
                             ui,
                             core,
                             shared,
-                            Event::LedgerLoadFailed {
-                                ledger_id: op.ledger_id,
+                            Event::GroupLoadFailed {
+                                group_id: op.group_id,
                                 generation: op.generation,
                             },
                             last_form_context,
@@ -1582,25 +1569,13 @@ fn set_participant_local(ui: &AppWindow, entity_id: &str, checked: bool) {
     }
 }
 
-fn update_new_group_person_name(ui: &AppWindow, vm: &ViewModel, text: &str) {
+fn update_new_group_person_name(ui: &AppWindow, text: &str) {
     ui.set_new_group_person_name(ss(text));
-    ui.set_new_group_person_can_submit(!ui.get_write_locked());
-    let trimmed = text.trim();
-    let existing = vm.entities.iter().find(|entity| {
-        !entity.removed
-            && entity.display_name == trimmed
-            && !vm
-                .group_new
-                .participants
-                .iter()
-                .any(|participant| participant.id == entity.id && participant.checked)
-    });
-    ui.set_new_group_person_match_id(ss(existing
-        .map(|entity| entity.id.to_string())
-        .unwrap_or_default()));
-    ui.set_new_group_person_match_label(ss(existing
-        .map(|entity| format!("Select {}", entity.display_name))
-        .unwrap_or_default()));
+    ui.set_new_group_person_can_submit(!ui.get_write_locked() && !text.trim().is_empty());
+    // There is no global person directory to match against; staged people are
+    // always new group-local member records.
+    ui.set_new_group_person_match_id(ss(""));
+    ui.set_new_group_person_match_label(ss(""));
 }
 
 fn update_rename_local(ui: &AppWindow, vm: &ViewModel, text: &str) {
@@ -1612,10 +1587,11 @@ fn update_rename_local(ui: &AppWindow, vm: &ViewModel, text: &str) {
         !trimmed.is_empty() && trimmed != group_name && vm.group_settings.can_rename,
     );
     let matches = vm
-        .ledgers
+        .groups
         .iter()
-        .filter(|ledger| {
-            Some(ledger.id) != group.map(|group| group.id) && ledger.display_name == trimmed
+        .filter(|group| {
+            Some(group.id) != vm.group_settings.group.as_ref().map(|g| g.id)
+                && group.display_name == trimmed
         })
         .collect::<Vec<_>>();
     ui.set_settings_duplicate_message(ss(if trimmed.is_empty() || matches.is_empty() {
@@ -1643,58 +1619,32 @@ fn update_add_person_name(ui: &AppWindow, vm: &ViewModel, text: &str) {
     ui.set_add_person_can_submit(
         !group_name.is_empty() && vm.group_settings.can_rename && !ui.get_write_locked(),
     );
-    let existing = vm
-        .group_settings
-        .addable_people
-        .iter()
-        .find(|entity| entity.display_name == trimmed);
-    ui.set_add_person_match_id(ss(existing
-        .map(|entity| entity.id.to_string())
-        .unwrap_or_default()));
-    ui.set_add_person_match_label(ss(existing
-        .map(|entity| {
-            if entity.action_label.is_empty() {
-                format!("Add {} to {}", entity.display_name, group_name)
-            } else {
-                entity.action_label.clone()
-            }
-        })
-        .unwrap_or_default()));
+    // Membership is group-local: no existing-person match is offered.
+    ui.set_add_person_match_id(ss(""));
+    ui.set_add_person_match_label(ss(""));
     ui.set_add_person_consequence(ss(if group_name.is_empty() {
         String::new()
     } else if trimmed.is_empty() {
-        format!("This adds a new person to {group_name}. You can add them to other groups later.")
+        format!("This adds a new member to {group_name}. Membership is local to this group.")
     } else {
-        format!("This adds {trimmed} to {group_name}. You can add them to other groups later.")
+        format!("This adds {trimmed} to {group_name}. Membership is local to this group.")
     }));
 }
 
-fn update_add_person_search(ui: &AppWindow, vm: &ViewModel, text: &str) {
+fn update_add_person_search(ui: &AppWindow, text: &str) {
     ui.set_add_person_search(ss(text));
-    let normalized = text.trim().to_lowercase();
-    let filtered = vm
-        .group_settings
-        .addable_people
-        .iter()
-        .filter(|entity| {
-            normalized.is_empty() || entity.display_name.to_lowercase().contains(&normalized)
-        })
-        .map(entity_item)
-        .collect::<Vec<_>>();
-    let no_match = !text.is_empty() && filtered.is_empty();
-    ui.set_addable_people_count(
-        i32::try_from(vm.group_settings.addable_people.len()).unwrap_or(i32::MAX),
-    );
-    ui.set_addable_people(mrc(filtered));
-    ui.set_add_person_no_match(ss(if no_match {
-        format!("No people match \"{text}\".")
-    } else {
+    // No directory of existing people exists in the Group-only model.
+    ui.set_addable_people_count(0);
+    ui.set_addable_people(mrc(Vec::new()));
+    ui.set_add_person_no_match(ss(if text.is_empty() {
         String::new()
+    } else {
+        format!("No people match \"{text}\".")
     }));
 }
 
 fn projects_in_flight_view(vm: &ViewModel) -> bool {
-    vm.loading_ledger || matches!(vm.save_state, SaveState::Saving { .. })
+    vm.loading_group || matches!(vm.save_state, SaveState::Saving { .. })
 }
 
 fn recovery_matches_ui(ui: &AppWindow, vm: &ViewModel) -> bool {
@@ -1712,19 +1662,10 @@ fn recovery_matches_ui(ui: &AppWindow, vm: &ViewModel) -> bool {
             operation.kind == ManagementOperationKind::RemoveMember
                 && target_matches
                 && operation
-                    .entity_id
+                    .member_id
                     .is_some_and(|id| ui.get_selected_member().id.as_str() == id.to_string())
         }
-        "add-member" => {
-            target_matches
-                && match operation.kind {
-                    ManagementOperationKind::AddMember => true,
-                    ManagementOperationKind::AddPersonToGroup => {
-                        ui.get_add_person_group_id().as_str() == operation.target_id.to_string()
-                    }
-                    _ => false,
-                }
-        }
+        "add-member" => target_matches && operation.kind == ManagementOperationKind::AddMember,
         _ => false,
     }
 }
@@ -1741,6 +1682,16 @@ fn recovery_event(vm: &ViewModel) -> Option<Event> {
         Some(RecoveryAction::ReloadModel) => Some(Event::RetrySave),
         None => None,
     }
+}
+
+/// The current group the shell acts on for member-scoped callbacks.
+fn current_group_id(vm: &ViewModel) -> Option<Uuid> {
+    vm.group.as_ref().map(|group| group.id).or_else(|| {
+        vm.groups
+            .iter()
+            .find(|group| group.is_current)
+            .map(|group| group.id)
+    })
 }
 
 fn wire_callbacks(
@@ -1765,10 +1716,61 @@ fn wire_callbacks(
     }
 
     wire!(on_sync_clicked, (), { Event::Sync });
-    wire!(on_setup_backend_changed, (kind), { Event::SetSetupBackendKind(kind.to_string()) });
-    wire!(on_setup_remote_url_changed, (text), { Event::SetSetupRemoteUrl(text.to_string()) });
-    wire!(on_setup_secret_changed, (text), { Event::SetSetupSecret(text.to_string()) });
-    wire!(on_setup_passphrase_changed, (text), { Event::SetSetupPassphrase(text.to_string()) });
+    wire!(on_setup_backend_changed, (kind), {
+        Event::SetSetupBackendKind(kind.to_string())
+    });
+    wire!(on_setup_remote_url_changed, (text), {
+        Event::SetSetupRemoteUrl(text.to_string())
+    });
+    // The secret field takes an https access token or an SSH key file path.
+    // A picked key file is read here and its CONTENTS pass through the setup
+    // secret, so core emits the key bytes in storage-git's native shape and
+    // the credentials round-trip with no file bridge. An unreadable key file
+    // keeps the typed text and surfaces the error on the setup screen.
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_setup_secret_changed(move |text| {
+            let Some(ui) = ui_handle.upgrade() else {
+                return;
+            };
+            let text = text.to_string();
+            let remote_url = core.borrow().view().setup.remote_url.clone();
+            match config::resolve_setup_secret(&remote_url, &text) {
+                Ok(secret) => dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::SetSetupSecret(secret),
+                    last_form_context.as_ref(),
+                ),
+                Err(error) => {
+                    dispatch(
+                        &ui,
+                        &core,
+                        &storage,
+                        Event::SetSetupSecret(text),
+                        last_form_context.as_ref(),
+                    );
+                    dispatch(
+                        &ui,
+                        &core,
+                        &storage,
+                        Event::BackendOpened {
+                            ok: false,
+                            error: Some(error),
+                        },
+                        last_form_context.as_ref(),
+                    );
+                }
+            }
+        });
+    }
+    wire!(on_setup_passphrase_changed, (text), {
+        Event::SetSetupPassphrase(text.to_string())
+    });
     wire!(on_submit_backend_setup, (), { Event::SubmitBackendSetup });
     // Storage settings: reopen the setup screen, prefilled from the app-state
     // (the secret itself is never prefilled — re-enter it to change it).
@@ -1778,19 +1780,38 @@ fn wire_callbacks(
         let storage = storage.clone();
         let last_form_context = last_form_context.clone();
         ui.on_storage_clicked(move || {
-            let Some(ui) = ui_handle.upgrade() else { return };
+            let Some(ui) = ui_handle.upgrade() else {
+                return;
+            };
             if let Some(cfg) = config::read_app_state() {
                 let (kind, remote_url) = match &cfg {
-                    config::BackendConfig::Git(g) => (
-                        "git",
-                        g.remote_url.clone().unwrap_or_default(),
-                    ),
+                    config::BackendConfig::Git(g) => {
+                        ("git", g.remote_url.clone().unwrap_or_default())
+                    }
                     config::BackendConfig::Json(_) => ("json", String::new()),
                 };
-                dispatch(&ui, &core, &storage, Event::SetSetupBackendKind(kind.to_string()), last_form_context.as_ref());
-                dispatch(&ui, &core, &storage, Event::SetSetupRemoteUrl(remote_url), last_form_context.as_ref());
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::SetSetupBackendKind(kind.to_string()),
+                    last_form_context.as_ref(),
+                );
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::SetSetupRemoteUrl(remote_url),
+                    last_form_context.as_ref(),
+                );
             }
-            dispatch(&ui, &core, &storage, Event::EnterBackendSetup, last_form_context.as_ref());
+            dispatch(
+                &ui,
+                &core,
+                &storage,
+                Event::EnterBackendSetup,
+                last_form_context.as_ref(),
+            );
         });
     }
     wire!(on_resume_draft_clicked, (), { Event::ResumeDraft });
@@ -1835,19 +1856,88 @@ fn wire_callbacks(
         });
     }
     wire!(on_retry_load, (), { Event::RetryLoad });
-    wire!(on_retry_ledger_load, (), { Event::RetryLedgerLoad });
+    wire!(on_retry_ledger_load, (), { Event::RetryGroupLoad });
+    {
+        // In-app recovery for a RemoteUninitialized sync failure on an
+        // established store (protocol section 7): re-open the configured
+        // backend, run the explicit dataset initializer (which publishes the
+        // manifest alone), replace the storage handle, and retry the sync.
+        // A failed recovery leaves the offer in place so the user can retry.
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_recover_remote_clicked(move || {
+            let Some(ui) = ui_handle.upgrade() else {
+                return;
+            };
+            let recovered = config::read_app_state().and_then(|app_state| {
+                config::recover_uninitialized_remote(&app_state, persist::reducer()).ok()
+            });
+            let Some(backend) = recovered else {
+                eprintln!("remote recovery failed; the recovery action stays available");
+                return;
+            };
+            *storage.borrow_mut() = Some(Arc::from(backend));
+            last_form_context.borrow_mut().remote_recovery = false;
+            dispatch(
+                &ui,
+                &core,
+                &storage,
+                Event::Sync,
+                last_form_context.as_ref(),
+            );
+        });
+    }
     wire!(on_inject_test_dispute, (), { Event::InjectTestDispute });
-    wire!(on_select_entity, (id), {
-        let Some(id) = parse_id(&id) else {
-            return;
-        };
-        Event::SelectEntity(id)
-    });
-    wire!(on_add_entity, (name), {
-        Event::AddEntity {
-            display_name: name.to_string(),
-        }
-    });
+    {
+        // Onboarding identity gate: pick who you are in the current group.
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_select_entity(move |id| {
+            if let Some(ui) = ui_handle.upgrade() {
+                let vm = core.borrow().view();
+                let (Some(group_id), Some(member_id)) = (current_group_id(&vm), parse_id(&id))
+                else {
+                    return;
+                };
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::SelectIdentity {
+                        group_id,
+                        member_id,
+                    },
+                    last_form_context.as_ref(),
+                );
+            }
+        });
+    }
+    {
+        // "Create member" on onboarding: with a current group this adds a
+        // group-local member record; on first run (no group yet) the way to
+        // establish an identity is creating a group with its creator name.
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_add_entity(move |name| {
+            if let Some(ui) = ui_handle.upgrade() {
+                let vm = core.borrow().view();
+                let event = match current_group_id(&vm) {
+                    Some(group_id) => Event::AddMember {
+                        group_id,
+                        name: name.to_string(),
+                    },
+                    None => Event::Navigate(Screen::GroupNew),
+                };
+                dispatch(&ui, &core, &storage, event, last_form_context.as_ref());
+            }
+        });
+    }
     {
         let ui_handle = ui.as_weak();
         let core = core.clone();
@@ -1865,7 +1955,7 @@ fn wire_callbacks(
                     &ui,
                     &core,
                     &storage,
-                    Event::SwitchLedger(id),
+                    Event::SwitchGroup(id),
                     last_form_context.as_ref(),
                 );
             }
@@ -1897,11 +1987,8 @@ fn wire_callbacks(
     wire!(on_new_group_name_changed, (text), {
         Event::SetNewGroupName(text.to_string())
     });
-    wire!(on_new_group_participant_toggled, (id, checked), {
-        let Some(id) = parse_id(&id) else {
-            return;
-        };
-        Event::ToggleNewGroupMember { id, checked }
+    wire!(on_new_group_creator_name_changed, (text), {
+        Event::SetCreatorName(text.to_string())
     });
     wire!(on_staged_person_toggled, (id, checked), {
         let Some(temp_id) = parse_id(&id) else {
@@ -1916,7 +2003,7 @@ fn wire_callbacks(
         let Some(id) = parse_id(&id) else {
             return;
         };
-        Event::SwitchLedger(id)
+        Event::SwitchGroup(id)
     });
     wire!(on_choice_selected, (expense_id, version_id), {
         let (Some(expense_id), Some(version_id)) = (parse_id(&expense_id), parse_id(&version_id))
@@ -2015,11 +2102,9 @@ fn wire_callbacks(
     }
     {
         let ui_handle = ui.as_weak();
-        let core = core.clone();
         ui.on_new_group_person_name_changed(move |text| {
             if let Some(ui) = ui_handle.upgrade() {
-                let vm = core.borrow().view();
-                update_new_group_person_name(&ui, &vm, text.as_str());
+                update_new_group_person_name(&ui, text.as_str());
             }
         });
     }
@@ -2099,15 +2184,15 @@ fn wire_callbacks(
                 if !name.trim().is_empty() && !ui.get_settings_can_save_rename() {
                     return;
                 }
-                let Some(ledger_id) = parse_id(&id) else {
+                let Some(group_id) = parse_id(&id) else {
                     return;
                 };
                 dispatch(
                     &ui,
                     &core,
                     &storage,
-                    Event::RenameLedger {
-                        ledger_id,
+                    Event::RenameGroup {
+                        group_id,
                         new_display_name: name.to_string(),
                     },
                     last_form_context.as_ref(),
@@ -2125,7 +2210,7 @@ fn wire_callbacks(
                 if ui.get_write_locked() {
                     return;
                 }
-                let (Some(ledger_id), Some(entity_id)) =
+                let (Some(group_id), Some(member_id)) =
                     (parse_id(&ui.get_settings_group_id()), parse_id(&id))
                 else {
                     return;
@@ -2134,100 +2219,9 @@ fn wire_callbacks(
                     &ui,
                     &core,
                     &storage,
-                    Event::RemoveLedgerParticipant {
-                        ledger_id,
-                        entity_id,
-                    },
-                    last_form_context.as_ref(),
-                );
-            }
-        });
-    }
-    {
-        let ui_handle = ui.as_weak();
-        let core = core.clone();
-        let storage = storage.clone();
-        let last_form_context = last_form_context.clone();
-        ui.on_add_existing_person(move |id| {
-            if let Some(ui) = ui_handle.upgrade() {
-                if ui.get_write_locked() {
-                    return;
-                }
-                let (Some(ledger_id), Some(entity_id)) =
-                    (parse_id(&ui.get_settings_group_id()), parse_id(&id))
-                else {
-                    return;
-                };
-                dispatch(
-                    &ui,
-                    &core,
-                    &storage,
-                    Event::AddLedgerParticipant {
-                        ledger_id,
-                        entity_id,
-                    },
-                    last_form_context.as_ref(),
-                );
-            }
-        });
-    }
-    {
-        let ui_handle = ui.as_weak();
-        let core = core.clone();
-        let storage = storage.clone();
-        let last_form_context = last_form_context.clone();
-        ui.on_new_group_person_match_selected(move |id| {
-            if let Some(ui) = ui_handle.upgrade() {
-                let Some(id) = parse_id(&id) else {
-                    return;
-                };
-                dispatch(
-                    &ui,
-                    &core,
-                    &storage,
-                    Event::ToggleNewGroupMember { id, checked: true },
-                    last_form_context.as_ref(),
-                );
-                dispatch(
-                    &ui,
-                    &core,
-                    &storage,
-                    Event::CancelInlineEditor,
-                    last_form_context.as_ref(),
-                );
-                ui.set_new_group_person_editor_open(false);
-                ui.set_new_group_person_draft_active(false);
-                ui.set_new_group_person_editing_id(ss(""));
-                ui.set_new_group_person_name(ss(""));
-                ui.set_new_group_person_error(ss(""));
-                ui.set_new_group_person_can_submit(false);
-                ui.set_new_group_person_match_id(ss(""));
-                ui.set_new_group_person_match_label(ss(""));
-            }
-        });
-    }
-    {
-        let ui_handle = ui.as_weak();
-        let core = core.clone();
-        let storage = storage.clone();
-        let last_form_context = last_form_context.clone();
-        ui.on_add_person_match_selected(move |id| {
-            if let Some(ui) = ui_handle.upgrade() {
-                if ui.get_write_locked() {
-                    return;
-                }
-                let (Some(ledger_id), Some(entity_id)) =
-                    (parse_id(&ui.get_settings_group_id()), parse_id(&id))
-                else {
-                    return;
-                };
-                dispatch(
-                    &ui,
-                    &core,
-                    &storage,
-                    Event::AddLedgerParticipant {
-                        ledger_id,
-                        entity_id,
+                    Event::RemoveMember {
+                        group_id,
+                        member_id,
                     },
                     last_form_context.as_ref(),
                 );
@@ -2246,11 +2240,9 @@ fn wire_callbacks(
     }
     {
         let ui_handle = ui.as_weak();
-        let core = core.clone();
         ui.on_add_person_search_changed(move |text| {
             if let Some(ui) = ui_handle.upgrade() {
-                let vm = core.borrow().view();
-                update_add_person_search(&ui, &vm, text.as_str());
+                update_add_person_search(&ui, text.as_str());
             }
         });
     }
@@ -2264,15 +2256,15 @@ fn wire_callbacks(
                 if ui.get_write_locked() {
                     return;
                 }
-                let Some(ledger_id) = parse_id(&ui.get_settings_group_id()) else {
+                let Some(group_id) = parse_id(&ui.get_settings_group_id()) else {
                     return;
                 };
                 dispatch(
                     &ui,
                     &core,
                     &storage,
-                    Event::AddPersonToGroup {
-                        ledger_id,
+                    Event::AddMember {
+                        group_id,
                         name: name.to_string(),
                     },
                     last_form_context.as_ref(),
@@ -2536,13 +2528,13 @@ fn wire_callbacks(
         let last_form_context = last_form_context.clone();
         ui.on_remove_custom_row(move |id| {
             if let Some(ui) = ui_handle.upgrade()
-                && let Some(entity_id) = parse_id(&id)
+                && let Some(member_id) = parse_id(&id)
             {
                 dispatch(
                     &ui,
                     &core,
                     &storage,
-                    Event::RemoveDraftCustomRow { entity_id },
+                    Event::RemoveDraftCustomRow { member_id },
                     last_form_context.as_ref(),
                 );
             }
@@ -2593,14 +2585,14 @@ fn wire_callbacks(
         ui.on_custom_share_changed(move |id, text| {
             if let Some(ui) = ui_handle.upgrade() {
                 set_custom_share_local(&ui, &id, &text);
-                let entity_id = parse_id(&id);
-                if let Some(entity_id) = entity_id {
+                let member_id = parse_id(&id);
+                if let Some(member_id) = member_id {
                     dispatch(
                         &ui,
                         &core,
                         &storage,
                         Event::SetCustomShare {
-                            entity_id,
+                            member_id,
                             input: text.to_string(),
                         },
                         last_form_context.as_ref(),
@@ -2645,6 +2637,12 @@ fn clear_loading_after_first_render(ui: &AppWindow) {
 
 /// Create the window, wire it to a fresh (or restored) core, and run Slint.
 pub fn run() {
+    // Once at startup, before any worker or connection: the app-owned
+    // credential home (known_hosts, temporary key files) that GitConfig
+    // home_dir points at.
+    if let Err(error) = config::initialize_credential_home() {
+        eprintln!("failed to initialize the credential home: {error}");
+    }
     let ui = AppWindow::new().expect("failed to create the Slint window");
     ui.set_initial_loading(true);
     // Backend selection from the local app-state; missing → setup screen.
@@ -2736,8 +2734,8 @@ fn android_main(app: slint::android::AndroidApp) {
     run();
 }
 
-/// Debug-only hooks used by slint/tests/ui_fixture.rs for shell-level
-/// regression tests. They are excluded from release builds.
+/// Debug-only hooks used by slint/tests for shell-level regression tests.
+/// They are excluded from release builds.
 #[cfg(debug_assertions)]
 #[doc(hidden)]
 pub mod testing {
@@ -2752,9 +2750,20 @@ pub mod testing {
         core_with(Default::default())
     }
 
-    /// The app's storage reducer (folds history through the core apply path).
+    /// The app's storage reducer (rebuilds the model from the complete
+    /// candidate through the core's full-candidate validator).
     pub fn reducer() -> borrowchecker_storage::Reducer {
         persist::reducer()
+    }
+
+    /// Hydrate a model from materialized storage state exactly like the
+    /// shell's load path: replayed model fields plus the device-local session
+    /// from the `local_session` overlay key.
+    pub fn hydrate_model(
+        version: u64,
+        state: serde_json::Value,
+    ) -> Result<borrowchecker_core::Model, String> {
+        persist::hydrate_model(version, state)
     }
 
     pub fn form_context() -> Rc<RefCell<FormContext>> {
@@ -2803,6 +2812,44 @@ pub mod testing {
         context: &RefCell<FormContext>,
     ) -> bool {
         super::back_action(ui, core, storage, context)
+    }
+
+    fn backend(storage: &SharedStorage) -> Result<Arc<dyn Storage>, String> {
+        storage
+            .borrow()
+            .clone()
+            .ok_or_else(|| "no backend is open".to_string())
+    }
+
+    /// UI-level transfer hooks: they operate on the shell's shared storage
+    /// slot, the same handle every dispatch uses. There is deliberately no
+    /// multi-connection or Group-transfer UI beyond these minimal hooks.
+    pub fn export_group(storage: &SharedStorage, group_id: Uuid) -> Result<Vec<u8>, String> {
+        backend(storage)?
+            .export_group(group_id)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn import_group(storage: &SharedStorage, bytes: &[u8]) -> Result<u64, String> {
+        let backend = backend(storage)?;
+        let version = backend.current_version().map_err(|e| e.to_string())?;
+        backend
+            .import_group(bytes, version)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn backup_dataset(storage: &SharedStorage) -> Result<Vec<u8>, String> {
+        backend(storage)?
+            .backup_dataset()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn restore_dataset(storage: &SharedStorage, bytes: &[u8]) -> Result<u64, String> {
+        let backend = backend(storage)?;
+        let version = backend.current_version().map_err(|e| e.to_string())?;
+        backend
+            .restore_dataset(bytes, version)
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -2865,7 +2912,7 @@ mod tests {
         };
         assert!(projects_in_flight_view(&vm));
         vm.save_state = SaveState::Idle;
-        vm.loading_ledger = true;
+        vm.loading_group = true;
         assert!(projects_in_flight_view(&vm));
     }
 }

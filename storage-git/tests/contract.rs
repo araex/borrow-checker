@@ -1,92 +1,86 @@
-//! The git adapter must satisfy the shared storage contract unchanged.
+//! The git adapter must satisfy the shared storage contract unchanged,
+//! including the multi-group conformance matrix.
+
+mod common;
 
 use borrowchecker_storage::testing;
-use borrowchecker_storage::Storage;
-use borrowchecker_storage_git::{open, GitConfig};
+use borrowchecker_storage::{LookupOutcome, Storage};
+use common::*;
 use uuid::Uuid;
 
-fn temp_dir(tag: &str) -> std::path::PathBuf {
-    std::env::temp_dir().join(format!("borrowchecker-storage-git-{tag}-{}", Uuid::new_v4()))
-}
-
-fn git_adapter(dir: &std::path::Path) -> borrowchecker_storage_git::GitStorage {
-    open(
-        GitConfig {
-            repo_dir: dir.to_path_buf(),
-            remote_url: None,
-            branch: "main".to_string(),
-            author_name: "Test".to_string(),
-            author_email: "test@localhost".to_string(),
-            credentials: Default::default(),
-        },
-        testing::dummy_reducer(),
-    )
-    .unwrap()
-}
-
 #[test]
-fn git_adapter_satisfies_contract() {
+fn git_adapter_satisfies_shared_contract() {
     let dir = temp_dir("contract");
-    testing::exercise_contract(&git_adapter(&dir.join("a")));
-    testing::exercise_lookup_contract(&git_adapter(&dir.join("b")));
-    testing::exercise_export_import(
-        || git_adapter(&dir.join("c")),
-        || git_adapter(&dir.join("d")),
-    );
-    testing::exercise_session_contract(
-        || git_adapter(&dir.join("e")),
-        || git_adapter(&dir.join("f")),
-    );
-
-    // Without a remote, every committed change is pending.
-    let s = git_adapter(&dir.join("g"));
-    let c = testing::change(Uuid::new_v4(), 0, vec![testing::entry(Uuid::new_v4(), "expense.created", None)]);
-    s.commit(&c).unwrap();
-    assert_eq!(s.load().unwrap().unwrap().pending, vec![c.change_id]);
-
-    let _ = std::fs::remove_dir_all(&dir);
+    // Each factory call gets its own fresh directory: the suite may call a
+    // factory more than once and expects a pristine adapter every time.
+    let counter = std::sync::atomic::AtomicUsize::new(0);
+    let fresh = || {
+        let n = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        local_adapter(&dir.join(format!("s{n}")))
+    };
+    testing::exercise_contract(&fresh());
+    testing::exercise_lookup_contract(&fresh());
+    testing::exercise_multi_group_contract(&fresh());
+    testing::exercise_session_contract(fresh, fresh);
+    testing::exercise_group_transfer_contract(fresh, fresh);
+    testing::exercise_dataset_transfer_contract(fresh, fresh);
+    testing::exercise_append_identity_cases(&fresh());
+    testing::exercise_import_identity_cases(fresh, fresh);
+    testing::exercise_backup_empty_cases(fresh);
+    cleanup(&dir);
 }
 
 #[test]
-fn git_lookup_contract_survives_reopen() {
-    let dir = temp_dir("lookup");
+fn committed_state_and_receipts_survive_reopen() {
+    let dir = temp_dir("reopen");
     let repo = dir.join("repo");
-    let storage = git_adapter(&repo);
-    let (original, session_only) = testing::exercise_lookup_contract(&storage);
+    let storage = local_adapter(&repo);
+    let group_id = Uuid::new_v4();
+    let creator = Uuid::new_v4();
+    let original = testing::create_group_change(Uuid::new_v4(), group_id, creator, 0);
+    let session_only = testing::change(Uuid::new_v4(), 1, vec![]);
+    assert_eq!(storage.commit(&original).unwrap(), 1);
+    assert_eq!(storage.commit(&session_only).unwrap(), 2);
 
-    let reopened = git_adapter(&repo);
+    let reopened = local_adapter(&repo);
     assert_eq!(reopened.current_version().unwrap(), 2);
+    let loaded = reopened.load().unwrap().expect("state after reopen");
+    assert_eq!(loaded.version, 2);
+    assert_eq!(
+        loaded.state,
+        serde_json::json!({ "events": original.events.len() as u64 })
+    );
+    assert!(loaded.manifest.is_some());
     assert_eq!(
         reopened.lookup_change(&original).unwrap(),
-        Some(borrowchecker_storage::LookupOutcome::CommittedIdentical)
+        Some(LookupOutcome::CommittedIdentical)
     );
     assert_eq!(
         reopened.lookup_change(&session_only).unwrap(),
-        Some(borrowchecker_storage::LookupOutcome::CommittedIdentical)
+        Some(LookupOutcome::CommittedIdentical)
     );
+    // Idempotent retry after reopen: no version bump.
     assert_eq!(reopened.commit(&original).unwrap(), 2);
-
-    let _ = std::fs::remove_dir_all(&dir);
+    cleanup(&dir);
 }
 
 #[test]
-fn version_mismatch_and_duplicate_are_typed() {
-    use borrowchecker_storage::StorageError;
-    let dir = temp_dir("errors");
-    let storage = git_adapter(&dir.join("repo"));
-    let a = testing::change(Uuid::new_v4(), 0, vec![testing::entry(Uuid::new_v4(), "expense.created", None)]);
-    storage.commit(&a).unwrap();
-    // stale version
-    let b = testing::change(Uuid::new_v4(), 5, vec![]);
-    assert!(matches!(
-        storage.commit(&b).unwrap_err(),
-        StorageError::VersionMismatch { expected: 5, actual: 1 }
-    ));
-    // same id, different content
-    let a2 = testing::change(a.change_id, 1, vec![]);
-    assert!(matches!(
-        storage.commit(&a2).unwrap_err(),
-        StorageError::DuplicateChange { differing_content: true, .. }
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
+fn session_only_first_commit_initializes_manifest_locally() {
+    let dir = temp_dir("session-first");
+    let storage = local_adapter(&dir.join("repo"));
+    let session_only = testing::change_with_session(
+        Uuid::new_v4(),
+        0,
+        vec![],
+        serde_json::json!({ "screen": "Home" }),
+    );
+    assert_eq!(storage.commit(&session_only).unwrap(), 1);
+    let loaded = storage.load().unwrap().expect("state");
+    assert!(loaded.manifest.is_some(), "manifest initialized");
+    assert_eq!(loaded.state["local_session"]["screen"], "Home");
+    assert!(
+        loaded.pending.is_empty(),
+        "local-only storage has no pending"
+    );
+    cleanup(&dir);
 }
