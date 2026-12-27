@@ -5,6 +5,6 @@ Comment=No server needed — use any git server to sync the ledger
 Exec=borrowchecker
 Icon=io.github.araex.BorrowChecker
 Terminal=false
-Categories=Office;Utility;Finance;
+Categories=Utility;Finance;
 Keywords=expense;expenses;split;bills;ledger;balance;settle;group;shared;trip;flat;git;
 StartupNotify=true

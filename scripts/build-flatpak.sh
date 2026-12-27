@@ -27,10 +27,12 @@ else
     BUILDER=(flatpak run org.flatpak.Builder)
     flatpak install --user -y flathub org.flatpak.Builder
 fi
-flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+flatpak remotes --user | grep -qx flathub || \
+    flatpak remote-add --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo
 flatpak install --user -y flathub \
     "org.freedesktop.Sdk//$RUNTIME_VERSION" \
-    "org.freedesktop.Platform//$RUNTIME_VERSION"
+    "org.freedesktop.Platform//$RUNTIME_VERSION" \
+    "org.freedesktop.Sdk.Extension.rust-stable//$RUNTIME_VERSION"
 
 # --- local manifest variant: file:// source at HEAD -------------------------
 SHA=$(git rev-parse HEAD)

@@ -11,6 +11,9 @@ app-id: io.github.araex.BorrowChecker
 runtime: org.freedesktop.Platform
 runtime-version: "26.08"
 sdk: org.freedesktop.Sdk
+# The Freedesktop SDK ships no Rust toolchain; use the official rust extension.
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
 command: borrowchecker
 branch: stable
 
@@ -27,7 +30,9 @@ modules:
   - name: borrowchecker
     buildsystem: simple
     build-options:
+      append-path: /usr/lib/sdk/rust-stable/bin
       env:
+        RUSTUP_HOME: /usr/lib/sdk/rust-stable
         CARGO_HOME: /run/build/borrowchecker/cargo
     build-commands:
       - cargo build --release --locked --offline --package borrowchecker-slint --bin borrowchecker
