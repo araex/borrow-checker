@@ -10,7 +10,15 @@ pub const EVENT_A: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 pub const EVENT_B: &str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
 pub const EVENT_C: &str = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
 pub const EVENT_D: &str = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
-pub const UNKNOWN_PREVIOUS: &str = "99999999-9999-4999-8999-999999999999";
+pub const EVENT_E: &str = "55555555-5555-4555-8555-555555555555";
+pub const EVENT_F: &str = "66666666-6666-4666-8666-666666666666";
+pub const EVENT_G: &str = "77777777-7777-4777-8777-777777777777";
+pub const EVENT_H: &str = "88888888-8888-4888-8888-888888888888";
+pub const EVENT_I: &str = "99999999-9999-4999-8999-999999999999";
+pub const EVENT_J: &str = "aaaaaaaa-0000-4000-8000-00000000000a";
+pub const EVENT_K: &str = "bbbbbbbb-0000-4000-8000-00000000000b";
+pub const EVENT_L: &str = "cccccccc-0000-4000-8000-00000000000c";
+pub const UNKNOWN_PREVIOUS: &str = "99999999-9999-4999-8999-999999999998";
 
 fn json_string(value: &str) -> String {
     format!("\"{value}\"")
@@ -105,4 +113,32 @@ pub fn event_with_string_payload(
 
 pub fn group_created(id: &str, group_id: &str) -> Envelope {
     event_with_string_payload(id, "group.created", "group_id", group_id, &[])
+}
+
+pub fn raw_bytes(events: &[Envelope]) -> Vec<Vec<u8>> {
+    events
+        .iter()
+        .map(|event| event.canonical_bytes().to_vec())
+        .collect()
+}
+
+pub fn byte_map(events: &[Envelope]) -> std::collections::BTreeMap<String, Vec<u8>> {
+    events
+        .iter()
+        .map(|event| (event.id().to_owned(), event.canonical_bytes().to_vec()))
+        .collect()
+}
+
+pub fn full_event(
+    actor: &str,
+    at: &str,
+    id: &str,
+    event_type: &str,
+    fields: &[(String, String)],
+    previous: &[&str],
+    corrects: Option<&str>,
+) -> Envelope {
+    let raw = raw_event_full(actor, at, id, event_type, fields, previous, corrects);
+    Envelope::from_canonical_bytes(raw.as_bytes())
+        .unwrap_or_else(|error| panic!("invalid full test event {id}: {error}\n{raw}"))
 }

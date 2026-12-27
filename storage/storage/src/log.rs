@@ -24,7 +24,7 @@ impl fmt::Debug for LogRevision {
 }
 
 /// Events, pending event IDs, and their revision, read at one point in time.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LogSnapshot<R = LogRevision> {
     pub events: Vec<Envelope>,
     pub pending_ids: Vec<String>,
