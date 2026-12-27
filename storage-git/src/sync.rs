@@ -5,7 +5,6 @@
 
 use borrowchecker_storage::{PullResult, PushResult, StorageError};
 use puregit::client;
-use puregit::error::Result as GitResult;
 use puregit::object::{Commit, FileMode, ObjectType, Signature};
 use puregit::transport::Service;
 use puregit::refs::Reference;
@@ -15,7 +14,7 @@ use puregit::walk::{flatten_tree, is_ancestor};
 use puregit::Repository;
 
 use crate::creds::RemoteCredentials;
-use crate::repo::{branch_ref, head, rebuild_document, tracking_ref};
+use crate::repo::{branch_ref, head, tracking_ref};
 use crate::transport::{with_transport, Remote};
 
 /// Pull remote changes into `branch`. Returns whether the remote had anything

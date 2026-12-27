@@ -129,11 +129,6 @@ pub fn backend_config_from_setup(backend: &str, remote_url: &str) -> Result<Back
     }
 }
 
-/// True when no usable app-state exists (first run).
-pub fn needs_setup() -> bool {
-    !app_state_path().exists()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

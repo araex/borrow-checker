@@ -5,7 +5,7 @@
 //! sidecar file next to the repo and is never committed.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use borrowchecker_storage::adapter_ops;
 use borrowchecker_storage::{Change, CommittedChange, Document, HistoryEntry, StorageError};
