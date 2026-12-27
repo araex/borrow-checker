@@ -2583,6 +2583,43 @@ fn toast_is_below_navigation_and_hidden_during_sheets() {
 }
 
 #[test]
+fn group_chooser_is_content_sized_and_clears_sync() {
+    i_slint_backend_testing::init_no_event_loop();
+    let app = fixture("home.json");
+    app.set_group_title("Lisbon 2026".into());
+    let chooser = |app: &AppWindow| button(app, "Choose group: Home group");
+    let sync_left = button(&app, "Sync").absolute_position().x;
+
+    // Element handles are live: read each measurement right after its change.
+    let (short_x, short_width) = {
+        let short = chooser(&app);
+        (short.absolute_position().x, short.size().width)
+    };
+    let short_height = chooser(&app).size().height;
+    assert!(
+        short_x + short_width + 48.0 <= sync_left,
+        "group chooser stretches across the app bar"
+    );
+    assert!(short_height >= 48.0, "touch target shrank");
+
+    app.set_group_title(
+        "A group name so long that it would otherwise stretch across the entire app bar"
+            .repeat(2)
+            .into(),
+    );
+    let (long_x, long_width) = {
+        let long = chooser(&app);
+        (long.absolute_position().x, long.size().width)
+    };
+    let long_right = long_x + long_width;
+    assert!(long_width > short_width, "long name did not grow");
+    assert!(
+        long_right <= sync_left && long_right >= sync_left - 24.0,
+        "long name must elide just before Sync: right {long_right}, sync at {sync_left}"
+    );
+}
+
+#[test]
 fn duplicate_person_offers_select_existing_in_creation_and_settings() {
     i_slint_backend_testing::init_no_event_loop();
     {

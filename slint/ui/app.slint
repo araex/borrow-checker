@@ -43,6 +43,7 @@ component Icon inherits Path {
         root.kind == "caret" ? "M 6 9 L 18 9 L 12 16 Z" :
         root.kind == "check" ? "M 4 12 L 9 17 L 20 6" :
         root.kind == "chevron" ? "M 9 5 L 16 12 L 9 19" :
+        root.kind == "chevron-down" ? "M 5 9 L 12 16 L 19 9" :
         root.kind == "x" ? "M 6 6 L 18 18 M 18 6 L 6 18" :
         root.kind == "warn" ? "M 12 3 L 22 20 L 2 20 Z M 12 9 L 12 14 M 12 16 L 12 17" :
         root.kind == "plus" ? "M 12 5 L 12 19 M 5 12 L 19 12" :
@@ -268,7 +269,8 @@ component AppBar inherits Rectangle {
     callback inject-clicked();
     height: 64px;
     HorizontalLayout {
-        padding-left: Metrics.s1;
+        // Home: the group chooser's edge lines up with the cards below it.
+        padding-left: root.page == "home" ? 0px : Metrics.s1;
         padding-right: Metrics.s1;
         spacing: Metrics.s2;
         height: 64px;
@@ -282,29 +284,57 @@ component AppBar inherits Rectangle {
             focus-generation: root.focus-generation;
             clicked => { root.back-clicked(); }
         }
-        if root.page == "home": Target {
+        // Content-sized so the control, its feedback and its focus ring stay one
+        // compact button; long names elide before they reach the sync action.
+        if root.page == "home": group-chooser := Target {
             horizontal-stretch: 1;
+            preferred-width: chooser-content.preferred-width + 56px;
+            max-width: min(chooser-content.preferred-width + 56px,
+                parent.width - parent.padding-left - parent.padding-right - Metrics.touch
+                    - (root.debug ? Metrics.touch + parent.spacing : 0px) - parent.spacing);
             accessible-label: root.group-chooser-label;
             focus-id: "group-chooser";
             requested-focus-id: root.requested-focus-id;
             focus-generation: root.focus-generation;
             clicked => { root.ledger-clicked(); }
-            HorizontalLayout {
-                spacing: Metrics.s1;
-                Heading {
+            Rectangle {
+                x: 2px;
+                y: (parent.height - self.height) / 2;
+                width: parent.width - 4px;
+                height: 44px;
+                border-radius: 22px;
+                border-width: 1px;
+                border-color: Colors.outline;
+                background: Colors.card;
+                accessible-role: none;
+                Rectangle {
+                    border-radius: parent.border-radius;
+                    background: Colors.ink.with-alpha(group-chooser.pressed ? 0.15 : group-chooser.hovered ? 0.08 : 0);
+                }
+            }
+            chooser-content := HorizontalLayout {
+                x: 18px;
+                width: parent.width - 56px;
+                height: parent.height;
+                chooser-title := Heading {
                     text: root.title;
                     horizontal-stretch: 1;
                     vertical-alignment: center;
                     overflow: elide;
                 }
-                Icon {
-                    kind: "caret";
-                    color: Colors.ink;
-                    width: 14px;
-                    height: 14px;
-                    vertical-stretch: 0;
-                }
             }
+            Icon {
+                x: parent.width - 30px;
+                y: (parent.height - self.height) / 2;
+                kind: "chevron-down";
+                color: Colors.muted;
+                width: 16px;
+                height: 16px;
+            }
+        }
+        if root.page == "home": Rectangle {
+            horizontal-stretch: 1;
+            accessible-role: none;
         }
         if root.page != "home": Heading {
             text: root.title;
