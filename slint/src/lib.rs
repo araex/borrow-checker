@@ -1077,7 +1077,16 @@ fn handle_open_backend(
             .get("backend_config")
             .cloned()
             .unwrap_or(serde_json::json!({}));
-        let parsed = config::backend_config_from_setup(backend_kind, &raw_backend_config)?;
+        let mut parsed = config::backend_config_from_setup(backend_kind, &raw_backend_config)?;
+        // Keep existing credentials when the setup form's secret was left empty
+        // (the secret field is never prefilled), so re-saving settings doesn't
+        // wipe the stored PAT/key.
+        if let config::BackendConfig::Git(new_git) = &mut parsed
+            && new_git.credentials.is_empty()
+            && let Some(config::BackendConfig::Git(old)) = config::read_app_state()
+        {
+            new_git.credentials = old.credentials.clone();
+        }
         // Switching backends: carry all data over via export/import.
         if let Some(old) = shared.borrow().clone() {
             let exported = old.export().map_err(|e| e.to_string())?;
@@ -1761,6 +1770,29 @@ fn wire_callbacks(
     wire!(on_setup_secret_changed, (text), { Event::SetSetupSecret(text.to_string()) });
     wire!(on_setup_passphrase_changed, (text), { Event::SetSetupPassphrase(text.to_string()) });
     wire!(on_submit_backend_setup, (), { Event::SubmitBackendSetup });
+    // Storage settings: reopen the setup screen, prefilled from the app-state
+    // (the secret itself is never prefilled — re-enter it to change it).
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_storage_clicked(move || {
+            let Some(ui) = ui_handle.upgrade() else { return };
+            if let Some(cfg) = config::read_app_state() {
+                let (kind, remote_url) = match &cfg {
+                    config::BackendConfig::Git(g) => (
+                        "git",
+                        g.remote_url.clone().unwrap_or_default(),
+                    ),
+                    config::BackendConfig::Json(_) => ("json", String::new()),
+                };
+                dispatch(&ui, &core, &storage, Event::SetSetupBackendKind(kind.to_string()), last_form_context.as_ref());
+                dispatch(&ui, &core, &storage, Event::SetSetupRemoteUrl(remote_url), last_form_context.as_ref());
+            }
+            dispatch(&ui, &core, &storage, Event::EnterBackendSetup, last_form_context.as_ref());
+        });
+    }
     wire!(on_resume_draft_clicked, (), { Event::ResumeDraft });
     wire!(on_save_clicked, (), { Event::SubmitExpense });
     wire!(on_dismiss_error, (), { Event::DismissError });
