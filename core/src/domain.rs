@@ -276,6 +276,8 @@ pub enum Screen {
     #[default]
     #[serde(alias = "Identity")]
     Onboarding,
+    /// First-run backend configuration (no app-state yet).
+    BackendSetup,
     #[serde(alias = "Ledgers")]
     Groups,
     #[serde(alias = "LedgerDetail")]
@@ -304,7 +306,7 @@ pub enum NavTab {
 impl Screen {
     pub fn nav_tab(self) -> Option<NavTab> {
         match self {
-            Screen::Onboarding => None,
+            Screen::Onboarding | Screen::BackendSetup => None,
             Screen::Groups
             | Screen::GroupDetail
             | Screen::GroupNew
