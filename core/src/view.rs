@@ -373,6 +373,26 @@ pub struct SettleVm {
     pub blocked: bool,
 }
 
+/// One transfer in a proposed settlement plan, with display names resolved.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlannedTransferVm {
+    pub from_name: String,
+    pub to_name: String,
+    /// Formatted amount, e.g. "6.00".
+    pub amount_text: String,
+    pub currency: String,
+}
+
+/// A proposed settlement plan for one currency.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SettlementPlanVm {
+    pub currency: String,
+    pub transfers: Vec<PlannedTransferVm>,
+    /// True when the exact search proved this is the fewest possible
+    /// transfers. False when the heuristic fallback produced the plan.
+    pub proven: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RecoveryAction {
     RetrySave,
@@ -443,6 +463,10 @@ pub struct ViewModel {
     #[serde(default)]
     pub dispute_return_screen: Option<Screen>,
     pub settle: SettleVm,
+    /// Proposed settlement plans from `Event::ProposeSettlementPlan`, one per
+    /// currency with nonzero balances. Empty when no plan has been requested.
+    #[serde(default)]
+    pub settlement_plans: Vec<SettlementPlanVm>,
     /// Group-wide history for the Activity nav tab. `group.activity` is the
     /// same stable, newest-first data scoped to the open ledger.
     pub activity: Vec<ActivityVm>,
@@ -1351,6 +1375,28 @@ fn build_settle(model: &Model) -> SettleVm {
     }
 }
 
+fn build_settlement_plans(model: &Model) -> Vec<SettlementPlanVm> {
+    model
+        .session
+        .settlement_plans
+        .iter()
+        .map(|plan| SettlementPlanVm {
+            currency: plan.currency.clone(),
+            transfers: plan
+                .transfers
+                .iter()
+                .map(|transfer| PlannedTransferVm {
+                    from_name: name_of(model, transfer.from),
+                    to_name: name_of(model, transfer.to),
+                    amount_text: crate::accounting::format_cents(transfer.amount_cents),
+                    currency: plan.currency.clone(),
+                })
+                .collect(),
+            proven: plan.proven,
+        })
+        .collect()
+}
+
 fn duplicate_group(
     model: &Model,
     name: &str,
@@ -1813,6 +1859,7 @@ pub fn build(model: &Model) -> ViewModel {
         dispute_review,
         dispute_return_screen: model.session.dispute_return_screen,
         settle: build_settle(model),
+        settlement_plans: build_settlement_plans(model),
         activity: located_activity
             .into_iter()
             .map(|entry| entry.row)

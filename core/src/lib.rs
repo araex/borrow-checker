@@ -13,6 +13,7 @@ pub mod accounting;
 pub mod domain;
 #[cfg(test)]
 mod management_tests;
+pub mod settlement;
 mod validation;
 mod view;
 
@@ -21,6 +22,7 @@ pub use view::*;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use bigdecimal::BigDecimal;
 use chrono::Utc;
 use crux_core::{
     App, Command,
@@ -28,6 +30,7 @@ use crux_core::{
     macros::effect,
     render::{self, RenderOperation},
 };
+use num_bigint::BigInt;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -356,6 +359,11 @@ pub struct Session {
     pub editing_expense: Option<Uuid>,
     pub draft: ExpenseDraft,
     pub settle: SettleDraft,
+    /// Proposed settlement plans from `Event::ProposeSettlementPlan`, one per
+    /// currency with nonzero balances. Transient: holds the computed plans
+    /// until the user confirms or dismisses them.
+    #[serde(skip)]
+    pub settlement_plans: Vec<settlement::SettlementPlan>,
     /// Entire management draft is transient, including staged people and IDs.
     #[serde(skip)]
     pub new_ledger: NewLedgerDraft,
@@ -647,6 +655,14 @@ pub enum Event {
     SetSettleTo(Option<Uuid>),
     SetSettleAmount(String),
     RecordSettlement,
+    /// Compute a proven-minimum (or heuristic fallback) settlement plan for
+    /// the current ledger, across all currencies with nonzero balances.
+    ProposeSettlementPlan,
+    /// Persist every transfer in the proposed plan as Settlement records in
+    /// one atomic batch.
+    RecordSettlementPlan,
+    /// Clear the proposed plan without recording anything.
+    DismissSettlementPlan,
     // Disputes (transient e2e fixture; durable resolution comes with sync)
     InjectTestDispute,
     OpenDisputeReview(Uuid),
@@ -1020,6 +1036,7 @@ fn event_would_persist(event: &Event) -> bool {
             | Event::SubmitExpense
             | Event::DeleteExpense(_)
             | Event::RecordSettlement
+            | Event::RecordSettlementPlan
             | Event::ResolveKeepVersion { .. }
             | Event::ResolveDeleteExpense { .. }
     )
@@ -3489,6 +3506,114 @@ impl App for BorrowChecker {
                 }
             }
 
+            Event::ProposeSettlementPlan => {
+                let Some(ledger_id) = model.session.current_ledger else {
+                    return notify("Choose a group to see its expenses.".to_string());
+                };
+                if ledger_has_dispute(model) {
+                    model.session.error =
+                        Some("Resolve the open conflict before settling up.".to_string());
+                    return render::render();
+                }
+                let exact =
+                    accounting::exact_balances(ledger_id, &model.expenses, &model.settlements);
+                // Collect all currencies that have at least one nonzero balance.
+                let mut currencies: Vec<String> = exact
+                    .keys()
+                    .map(|(_, currency)| currency.clone())
+                    .collect::<std::collections::HashSet<_>>()
+                    .into_iter()
+                    .collect();
+                currencies.sort();
+
+                let mut plans = Vec::new();
+                for currency in &currencies {
+                    let payable = accounting::payable_balances(&exact, currency);
+                    let has_nonzero = payable.iter().any(|(_, cents)| *cents != BigInt::from(0));
+                    if !has_nonzero {
+                        continue;
+                    }
+                    match settlement::propose_plan(
+                        &payable,
+                        currency,
+                        settlement::DEFAULT_EXACT_BUDGET,
+                    ) {
+                        Ok(plan) => plans.push(plan),
+                        Err(settlement::PlanError::AmountOverflow) => {
+                            model.session.error = Some(format!(
+                                "Amounts in {currency} are too large to compute a settlement plan."
+                            ));
+                            return render::render();
+                        }
+                        Err(settlement::PlanError::SumNotZero) => {
+                            model.session.error = Some(format!(
+                                "Balances in {currency} do not sum to zero. This is a bug — please report it."
+                            ));
+                            return render::render();
+                        }
+                    }
+                }
+                model.session.settlement_plans = plans;
+                render::render()
+            }
+
+            Event::RecordSettlementPlan => {
+                let Some(ledger_id) = model.session.current_ledger else {
+                    return notify("Choose a group to see its expenses.".to_string());
+                };
+                if ledger_has_dispute(model) {
+                    model.session.error =
+                        Some("Resolve the open conflict before settling up.".to_string());
+                    return render::render();
+                }
+                if model.session.settlement_plans.is_empty() {
+                    model.session.error = Some("No settlement plan to record.".to_string());
+                    return render::render();
+                }
+
+                let plans = model.session.settlement_plans.clone();
+                let mut payloads = Vec::new();
+                let mut settlements = Vec::new();
+                for plan in &plans {
+                    for transfer in &plan.transfers {
+                        // Convert cents (i64) to BigDecimal for the Settlement record.
+                        let amount =
+                            BigDecimal::from(transfer.amount_cents) / BigDecimal::from(100);
+                        let settlement = Settlement {
+                            id: Uuid::new_v4(),
+                            ledger_id,
+                            from: transfer.from,
+                            to: transfer.to,
+                            amount,
+                            currency: plan.currency.clone(),
+                            datetime: Utc::now(),
+                        };
+                        payloads.push(DomainEvent::SettlementRecorded {
+                            settlement: settlement.clone(),
+                        });
+                        settlements.push(settlement);
+                    }
+                }
+
+                model.session.screen = Screen::GroupDetail;
+                domain_change_with_id(
+                    model,
+                    payloads,
+                    move |m| {
+                        m.settlements.extend(settlements);
+                        m.session.settlement_plans.clear();
+                        m.session.settle = SettleDraft::default();
+                    },
+                    Some(DeferredAction::Settlement),
+                )
+                .0
+            }
+
+            Event::DismissSettlementPlan => {
+                model.session.settlement_plans.clear();
+                render::render()
+            }
+
             // E2E FIXTURE ONLY: this dispute is transient session state, is
             // never persisted, and exists only because this build has no sync.
             Event::InjectTestDispute => {
@@ -5766,6 +5891,124 @@ mod tests {
         assert_eq!(
             core.view().settle.error.as_deref(),
             Some("Payer and receiver must differ")
+        );
+    }
+
+    #[test]
+    fn propose_settlement_plan_computes_and_shows_plan() {
+        let core = setup_two_entities();
+        // Ana pays 12, split equally: Ana +6, Bo -6.
+        add_expense(&core, "12");
+        core.process_event(Event::ProposeSettlementPlan);
+        let vm = core.view();
+        assert_eq!(vm.settlement_plans.len(), 1);
+        let plan = &vm.settlement_plans[0];
+        assert_eq!(plan.currency, "EUR");
+        assert!(plan.proven);
+        assert_eq!(plan.transfers.len(), 1);
+        assert_eq!(plan.transfers[0].from_name, "Bo");
+        assert_eq!(plan.transfers[0].to_name, "Ana");
+        assert_eq!(plan.transfers[0].amount_text, "6.00");
+    }
+
+    #[test]
+    fn propose_settlement_plan_with_no_balances_shows_nothing() {
+        let core = setup_two_entities();
+        // No expenses — all balances are zero.
+        core.process_event(Event::ProposeSettlementPlan);
+        assert!(core.view().settlement_plans.is_empty());
+    }
+
+    #[test]
+    fn propose_settlement_plan_blocked_by_dispute() {
+        let core = setup_two_entities();
+        add_expense(&core, "12");
+        core.process_event(Event::InjectTestDispute);
+        core.process_event(Event::ProposeSettlementPlan);
+        assert!(core.view().settlement_plans.is_empty());
+        assert_eq!(
+            core.view().error.as_deref(),
+            Some("Resolve the open conflict before settling up.")
+        );
+    }
+
+    #[test]
+    fn record_settlement_plan_persists_all_transfers() {
+        let core = setup_three_entities();
+        let ana = entity_id(&core, "Ana");
+        // Ana pays 30, split three ways: Ana +20, Bo -10, Cleo -10.
+        // Plan: Bo->Ana 10, Cleo->Ana 10 (2 transfers, proven).
+        core.process_event(Event::OpenExpenseForm(None));
+        let mut draft = draft_from_vm(&core.view().editor);
+        draft.amount_text = "30".to_string();
+        draft.paid_by = Some(ana);
+        core.process_event(Event::UpdateDraft(draft));
+        persist_effects(&core, Event::SubmitExpense);
+
+        core.process_event(Event::ProposeSettlementPlan);
+        let vm = core.view();
+        assert_eq!(vm.settlement_plans.len(), 1);
+        assert_eq!(vm.settlement_plans[0].transfers.len(), 2);
+        assert!(vm.settlement_plans[0].proven);
+
+        let persists = persist_effects(&core, Event::RecordSettlementPlan);
+        assert_eq!(persists.len(), 1);
+        assert_eq!(persists[0].events.len(), 2);
+        assert!(
+            persists[0]
+                .events
+                .iter()
+                .all(|e| e.event_type == "settlement.recorded")
+        );
+        assert_eq!(persists[0].model.settlements.len(), 2);
+
+        // After recording, balances should be zero.
+        let operation = &persists[0];
+        let core2 = TestCore(Core::new_with(BorrowChecker, operation.model.clone()));
+        assert!(
+            core2
+                .view()
+                .group
+                .unwrap()
+                .balances
+                .iter()
+                .all(|b| b.amount_text == "0.00 EUR")
+        );
+    }
+
+    #[test]
+    fn record_settlement_plan_with_no_plan_shows_error() {
+        let core = setup_two_entities();
+        let effects = core.process_event(Event::RecordSettlementPlan);
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Persist(_))));
+        assert_eq!(
+            core.view().error.as_deref(),
+            Some("No settlement plan to record.")
+        );
+    }
+
+    #[test]
+    fn dismiss_settlement_plan_clears_it() {
+        let core = setup_two_entities();
+        add_expense(&core, "12");
+        core.process_event(Event::ProposeSettlementPlan);
+        assert_eq!(core.view().settlement_plans.len(), 1);
+        core.process_event(Event::DismissSettlementPlan);
+        assert!(core.view().settlement_plans.is_empty());
+    }
+
+    #[test]
+    fn record_settlement_plan_blocked_by_dispute() {
+        let core = setup_two_entities();
+        add_expense(&core, "12");
+        core.process_event(Event::ProposeSettlementPlan);
+        assert_eq!(core.view().settlement_plans.len(), 1);
+        core.process_event(Event::InjectTestDispute);
+        let effects = core.process_event(Event::RecordSettlementPlan);
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Persist(_))));
+        assert_eq!(
+            core.view().error.as_deref(),
+            Some("Resolve the open conflict before settling up.")
         );
     }
 
