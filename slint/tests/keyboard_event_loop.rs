@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use borrowchecker_core::{Event, Model};
 use borrowchecker_slint::{AppWindow, FormContext, SharedCore, testing};
-use borrowchecker_storage::JsonFile;
+use borrowchecker_storage_json::JsonFile;
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
 use slint::ComponentHandle as _;
 use slint::platform::PointerEventButton;

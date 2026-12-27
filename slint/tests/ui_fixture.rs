@@ -17,7 +17,7 @@ use borrowchecker_slint::{
     ExpenseItem, FormContext, LedgerItem, NewGroupParticipantItem, ParticipantItem,
     SettingsMemberItem, SharedCore, SplitSegment, StagedPersonItem,
 };
-use borrowchecker_storage::JsonFile;
+use borrowchecker_storage_json::JsonFile;
 use i_slint_backend_testing::{AccessibleLiveness, AccessibleRole, ElementHandle};
 use serde_json::Value;
 use slint::{ComponentHandle as _, Model as _, ModelRc, SharedString, VecModel};
@@ -3183,4 +3183,39 @@ fn draft_repairs_in_either_mode_submit_without_deadlock() {
         assert_eq!(group.expenses.len(), 1);
         assert!(group.expenses[0].meta.contains("Ana paid"));
     }
+}
+
+#[test]
+fn shell_keep_own_version_clears_home_conflict_banner() {
+    i_slint_backend_testing::init_no_event_loop();
+    let fixture = ShellFixture::new("keep-own-clears-banner");
+    fixture.open_editor();
+    fixture.dispatch(Event::SubmitExpense);
+    fixture.dispatch(Event::InjectTestDispute);
+    fixture.wire();
+    assert_eq!(fixture.app.get_disputes().row_count(), 1);
+    assert!(fixture.app.get_disputed());
+    assert_eq!(fixture.app.get_page(), "review");
+
+    // Tap the first choice row (the user's own version), then "Keep this version".
+    let own_label = fixture.app.get_review_disputes().row_data(0).unwrap().choices
+        .row_data(0)
+        .unwrap()
+        .accessible_label;
+    let row = ElementHandle::find_by_accessible_label(&fixture.app, own_label.as_str())
+        .find(|element| element.accessible_role() == Some(AccessibleRole::RadioButton))
+        .expect("own version choice row");
+    click(&row);
+    let selected = fixture.app.get_review_disputes().row_data(0).unwrap().selected;
+    assert!(!selected.is_empty(), "row click must select the version");
+    click(&button(&fixture.app, "Keep this version"));
+
+    // The acknowledged Keep must clear the conflict everywhere on home.
+    let vm = fixture.core.borrow().view();
+    assert!(vm.disputes.is_empty(), "VM disputes must clear after Keep ack");
+    assert_eq!(vm.screen, Screen::GroupDetail);
+    assert!(!fixture.app.get_disputed(), "disputed flag must clear");
+    assert_eq!(fixture.app.get_disputes().row_count(), 0);
+    assert_eq!(fixture.app.get_page(), "home");
+    assert!(!vm.group.unwrap().disputed, "group must not be flagged disputed");
 }

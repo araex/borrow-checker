@@ -13,6 +13,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 borrowchecker-core = { path = "../core" }
 borrowchecker-storage = { path = "../storage" }
+borrowchecker-storage-json = { path = "../storage-json" }
 chrono.workspace = true
 crux_core.workspace = true
 serde_json.workspace = true

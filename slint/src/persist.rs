@@ -1,32 +1,72 @@
-//! Glue between the Crux core and the `borrowchecker-storage` backend.
+//! Glue between the Crux core and the storage backends.
 //!
-//! The MVP backend is a [`JsonFile`] in `$XDG_RUNTIME_DIR/borrowchecker/state.json`
-//! (falls back to the system temp dir when `XDG_RUNTIME_DIR` is unset).
 //! The core stays storage-agnostic: it hands the shell a [`PersistOperation`]
-//! and this module translates it into a storage [`Change`].
+//! and this module translates it into a storage [`Change`] (events only — the
+//! event-sourced document carries no state snapshot). State is materialized by
+//! the adapter from the history through [`reducer`], which folds events into a
+//! [`Model`] via the core's single apply path.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use borrowchecker_core::domain::{DomainEvent, EventEnvelope};
 use borrowchecker_core::{LedgerData, Model, PersistOperation, SaveFailure};
 use borrowchecker_storage::{
-    Change, HistoryEntry, HistoryScope, JsonFile, LookupOutcome, Storage, StorageError,
+    Change, HistoryEntry, HistoryScope, LookupOutcome, Reducer, Storage, StorageError,
     VersionedState,
 };
+use borrowchecker_storage_json::JsonFile;
 #[cfg(test)]
 use uuid::Uuid;
 
-/// The JSON-file backend used by the app.
+/// The reducer every adapter uses to materialize state from the event log:
+/// fold the history through the core's `apply_envelopes` (the same apply path
+/// live events use, so replay cannot drift from live processing).
+pub fn reducer() -> Reducer {
+    Arc::new(|state, entries| {
+        let mut model: Model = if state.is_null() {
+            Model::default()
+        } else {
+            serde_json::from_value(state).map_err(|e| e.to_string())?
+        };
+        let envelopes = entries
+            .iter()
+            .map(envelope_from_entry)
+            .collect::<Result<Vec<_>, _>>()?;
+        borrowchecker_core::apply_envelopes(&mut model, &envelopes);
+        serde_json::to_value(model).map_err(|e| e.to_string())
+    })
+}
+
+/// Map a storage history entry back into a core envelope.
+pub fn envelope_from_entry(e: &HistoryEntry) -> Result<EventEnvelope, String> {
+    Ok(EventEnvelope {
+        id: e.id,
+        event_type: e.event_type.clone(),
+        payload: serde_json::from_value::<DomainEvent>(e.payload.clone())
+            .map_err(|err| err.to_string())?,
+        at: chrono::DateTime::parse_from_rfc3339(&e.at)
+            .map_err(|err| err.to_string())?
+            .with_timezone(&chrono::Utc),
+        by: e.by,
+        previous: e.previous.clone(),
+        corrects: None,
+    })
+}
+
+/// The default local backend used by the app: a [`JsonFile`] in
+/// `$XDG_RUNTIME_DIR/borrowchecker/state.json` (falls back to the system temp
+/// dir when `XDG_RUNTIME_DIR` is unset).
 pub fn storage() -> JsonFile {
     let base = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    JsonFile::new(base.join("borrowchecker").join("state.json"))
+    JsonFile::open(base.join("borrowchecker").join("state.json"), reducer())
 }
 
-/// Load the full persisted model from disk (lenient: any problem → `None`).
-fn load_full(storage: &JsonFile) -> Option<Model> {
-    let VersionedState { version, state } = storage.load().ok()??;
+/// Load the full persisted model from the backend (lenient: any problem → `None`).
+fn load_full(storage: &dyn Storage) -> Option<Model> {
+    let VersionedState { version, state, .. } = storage.load().ok()??;
     serde_json::from_value(state).ok().map(|mut model: Model| {
         model.set_authoritative_version(version);
         model
@@ -35,9 +75,9 @@ fn load_full(storage: &JsonFile) -> Option<Model> {
 
 /// Like `load_full`, but reports corruption instead of silently treating the
 /// document as absent — a commit must never overwrite a damaged document.
-fn load_full_strict(storage: &JsonFile) -> Result<Option<Model>, StorageError> {
+fn load_full_strict(storage: &dyn Storage) -> Result<Option<Model>, StorageError> {
     match storage.load()? {
-        Some(VersionedState { version, state }) => serde_json::from_value(state)
+        Some(VersionedState { version, state, .. }) => serde_json::from_value(state)
             .map(|mut model: Model| {
                 model.set_authoritative_version(version);
                 Some(model)
@@ -49,14 +89,14 @@ fn load_full_strict(storage: &JsonFile) -> Result<Option<Model>, StorageError> {
 
 /// Load the complete persisted model for reconciliation. The core restricts
 /// records after it has preserved the live selection and editable intent.
-pub fn load_reconciliation(storage: &JsonFile) -> Result<Option<Model>, StorageError> {
+pub fn load_reconciliation(storage: &dyn Storage) -> Result<Option<Model>, StorageError> {
     load_full_strict(storage)
 }
 
 /// Load the persisted model, keeping only the current ledger's records in
 /// memory — the rest stays on disk and is loaded on demand. Corruption and I/O
 /// failures are returned so the shell can expose a typed Retry state.
-pub fn load_strict(storage: &JsonFile) -> Result<Option<Model>, StorageError> {
+pub fn load_strict(storage: &dyn Storage) -> Result<Option<Model>, StorageError> {
     let Some(mut model) = load_reconciliation(storage)? else {
         return Ok(None);
     };
@@ -77,7 +117,7 @@ pub fn load_error_message(error: &StorageError) -> &'static str {
 }
 
 /// Read one ledger's expenses/settlements from storage (on-demand load).
-pub fn read_ledger(storage: &JsonFile, ledger_id: uuid::Uuid) -> Option<LedgerData> {
+pub fn read_ledger(storage: &dyn Storage, ledger_id: uuid::Uuid) -> Option<LedgerData> {
     let full = load_full(storage)?;
     Some(LedgerData {
         expenses: full
@@ -93,46 +133,10 @@ pub fn read_ledger(storage: &JsonFile, ledger_id: uuid::Uuid) -> Option<LedgerDa
     })
 }
 
-/// Merge the partial in-memory model into the full disk document.
-///
-/// In memory only the *current* ledger's expenses/settlements are held
-/// (`Model::restrict_to_current_ledger`); everything else lives on disk.
-/// A wholesale replace would drop the other ledgers' records, so commits
-/// merge: records of ledgers other than the current one come from disk, the
-/// current ledger's records come from the in-memory model. All group-level
-/// state (entities, ledgers, event index, session, version) is always complete
-/// in memory and is taken from the new model.
-fn merge_with_disk(disk: Model, partial: Model) -> Model {
-    let current = partial.session.current_ledger;
-    let mut merged = partial;
-    merged.expenses = disk
-        .expenses
-        .into_iter()
-        .filter(|e| Some(e.ledger_id) != current)
-        .chain(
-            merged
-                .expenses
-                .into_iter()
-                .filter(|e| Some(e.ledger_id) == current),
-        )
-        .collect();
-    merged.settlements = disk
-        .settlements
-        .into_iter()
-        .filter(|s| Some(s.ledger_id) != current)
-        .chain(
-            merged
-                .settlements
-                .into_iter()
-                .filter(|s| Some(s.ledger_id) == current),
-        )
-        .collect();
-    merged
-}
-
-/// Translate an exact, prepared operation into the storage change. Preparing
-/// freezes the merged snapshot so a later lookup cannot accidentally hash a
-/// newer disk merge instead of the content originally attempted.
+/// Translate an exact, prepared operation into the storage change. The change
+/// carries only its events — the event-sourced document has no state snapshot;
+/// state is re-derived from the log on every load through [`reducer`], so no
+/// disk merge is needed here.
 fn change_from_prepared(operation: &PersistOperation) -> Result<Change, StorageError> {
     if !operation.model.session.storage_snapshot_complete {
         return Err(StorageError::Corrupt(
@@ -157,34 +161,33 @@ fn change_from_prepared(operation: &PersistOperation) -> Result<Change, StorageE
     Ok(Change {
         change_id: operation.change_id,
         expected_version: operation.expected_version,
-        state: serde_json::to_value(&operation.model)
-            .map_err(|err| StorageError::Corrupt(err.to_string()))?,
         events: entries?,
+        session: Some(
+            serde_json::to_value(&operation.model.session)
+                .map_err(|err| StorageError::Corrupt(err.to_string()))?,
+        ),
     })
 }
 
-/// Merge and freeze the exact snapshot for commit, lookup and identical retry.
-/// Errors here happen before the storage commit and are confirmed failures.
+/// Freeze the exact operation for commit, lookup and identical retry. Errors
+/// here happen before the storage commit and are confirmed failures. The
+/// change carries events only — no disk merge is needed because the
+/// event-sourced document derives state from the log on every load.
 pub fn prepare_operation(
-    storage: &JsonFile,
+    storage: &dyn Storage,
     operation: &PersistOperation,
 ) -> Result<PersistOperation, StorageError> {
+    // Fail fast on unreadable/corrupt storage: a commit must never proceed
+    // against a damaged document (it would report unknown instead of failed).
+    storage.current_version()?;
     let mut prepared = operation.clone();
-    if prepared.model.session.storage_snapshot_complete {
-        return Ok(prepared);
-    }
-    // A corrupt disk document must fail before commit, never be overwritten.
-    prepared.model = match load_full_strict(storage)? {
-        Some(disk) => merge_with_disk(disk, prepared.model),
-        None => prepared.model,
-    };
     prepared.model.session.storage_snapshot_complete = true;
     Ok(prepared)
 }
 
 /// Commit an already frozen operation and return the authoritative version.
 pub fn commit_prepared(
-    storage: &JsonFile,
+    storage: &dyn Storage,
     operation: &PersistOperation,
 ) -> Result<u64, StorageError> {
     storage.commit(&change_from_prepared(operation)?)
@@ -192,7 +195,7 @@ pub fn commit_prepared(
 
 /// Look up the exact frozen content and read the authoritative version.
 pub fn lookup_change(
-    storage: &JsonFile,
+    storage: &dyn Storage,
     operation: &PersistOperation,
 ) -> Result<(Option<LookupOutcome>, u64), StorageError> {
     let outcome = storage.lookup_change(&change_from_prepared(operation)?)?;
@@ -203,7 +206,7 @@ pub fn lookup_change(
 /// Commit state + new history entries through the storage backend.
 #[cfg(test)]
 pub fn commit(
-    storage: &JsonFile,
+    storage: &dyn Storage,
     change_id: Uuid,
     expected_version: u64,
     model: &Model,
@@ -246,12 +249,17 @@ pub fn save_failure(error: &StorageError) -> SaveFailure {
         StorageError::UnsupportedFormatVersion { found } => {
             SaveFailure::UnsupportedFormatVersion { found: *found }
         }
+        // Sync/transport failures cannot surface on commit for local backends;
+        // they arrive through the pull/push effects. Map defensively to Io.
+        StorageError::PushRejected | StorageError::Auth | StorageError::Network(_) | StorageError::Clone(_) => {
+            SaveFailure::Io
+        }
     }
 }
 
 /// Read the event history from storage, mapped into core envelopes.
 /// Loaded on demand — the core does not keep the log in memory.
-pub fn read_history(storage: &JsonFile) -> Result<Vec<EventEnvelope>, StorageError> {
+pub fn read_history(storage: &dyn Storage) -> Result<Vec<EventEnvelope>, StorageError> {
     let entries = storage.read_history(HistoryScope::All)?;
     entries
         .into_iter()
@@ -296,13 +304,13 @@ mod tests {
     /// Drive a core exactly like the shell does: persist results and read
     /// responses are fed back as events. Options inject failures at the same
     /// boundary as the production shell.
-    fn drive(core: &mut Core<BorrowChecker>, storage: &JsonFile, event: Event) {
+    fn drive(core: &mut Core<BorrowChecker>, storage: &dyn Storage, event: Event) {
         drive_with_options(core, storage, event, &mut DriveOptions::default());
     }
 
     fn drive_with_options(
         core: &mut Core<BorrowChecker>,
-        storage: &JsonFile,
+        storage: &dyn Storage,
         event: Event,
         options: &mut DriveOptions,
     ) {
@@ -409,15 +417,16 @@ mod tests {
                     options.lookup_calls += 1;
                     if options.advance_before_lookup {
                         options.advance_before_lookup = false;
-                        let VersionedState { version, mut state } =
+                        let VersionedState { version, .. } =
                             storage.load().unwrap().expect("committed state");
-                        state["version"] = serde_json::json!(version + 1);
+                        // Advance the authoritative version with a session-only
+                        // change (empty event list), as a concurrent device would.
                         storage
                             .commit(&Change {
                                 change_id: Uuid::new_v4(),
                                 expected_version: version,
-                                state,
                                 events: Vec::new(),
+                                session: None,
                             })
                             .unwrap();
                     }
@@ -580,14 +589,14 @@ mod tests {
         }
     }
 
-    fn disk_model(storage: &JsonFile) -> Model {
+    fn disk_model(storage: &dyn Storage) -> Model {
         let vs = storage.load().unwrap().expect("document exists");
         let mut model: Model = serde_json::from_value(vs.state).unwrap();
         model.set_authoritative_version(vs.version);
         model
     }
 
-    fn create_ledger(core: &mut Core<BorrowChecker>, storage: &JsonFile, name: &str) -> Uuid {
+    fn create_ledger(core: &mut Core<BorrowChecker>, storage: &dyn Storage, name: &str) -> Uuid {
         let entity_id = core.view().selected_entity.unwrap();
         drive(core, storage, Event::SetNewLedgerName(name.to_string()));
         drive(
@@ -636,7 +645,7 @@ mod tests {
 
     fn add_expense(
         core: &mut Core<BorrowChecker>,
-        storage: &JsonFile,
+        storage: &dyn Storage,
         description: &str,
         amount: &str,
     ) {
@@ -650,7 +659,7 @@ mod tests {
     fn switching_ledgers_never_drops_other_ledgers_records() {
         let dir =
             std::env::temp_dir().join(format!("borrowchecker-switch-test-{}", Uuid::new_v4()));
-        let storage = JsonFile::new(dir.join("state.json"));
+        let storage = JsonFile::open(dir.join("state.json"), reducer());
         let mut core = Core::<BorrowChecker>::new();
 
         drive(
@@ -762,7 +771,7 @@ mod tests {
     #[test]
     fn model_survives_a_storage_roundtrip() {
         let dir = std::env::temp_dir().join(format!("borrowchecker-shell-test-{}", Uuid::new_v4()));
-        let storage = JsonFile::new(dir.join("state.json"));
+        let storage = JsonFile::open(dir.join("state.json"), reducer());
 
         let core = Core::<BorrowChecker>::new();
         // Run both persist effects through the storage adapter, in order.
@@ -804,11 +813,11 @@ mod tests {
         use crux_core::Core;
 
         let dir = std::env::temp_dir().join(format!("borrowchecker-merge-test-{}", Uuid::new_v4()));
-        let storage = JsonFile::new(dir.join("state.json"));
+        let storage = JsonFile::open(dir.join("state.json"), reducer());
 
         let core = Core::<BorrowChecker>::new();
         // Process an event and commit every persist effect it produces, in order.
-        let run = |core: &Core<BorrowChecker>, storage: &JsonFile, event: Event| {
+        let run = |core: &Core<BorrowChecker>, storage: &dyn Storage, event: Event| {
             for effect in core.process_event(event) {
                 if let borrowchecker_core::Effect::Persist(op) = effect {
                     let op = op.operation;
@@ -898,7 +907,7 @@ mod tests {
     fn shell_lost_ack_lookup_publishes_without_a_second_write() {
         let dir =
             std::env::temp_dir().join(format!("borrowchecker-lost-ack-test-{}", Uuid::new_v4()));
-        let storage = JsonFile::new(dir.join("state.json"));
+        let storage = JsonFile::open(dir.join("state.json"), reducer());
         let mut core = Core::<BorrowChecker>::new();
         let mut options = DriveOptions::default();
         drive_with_options(
@@ -941,7 +950,7 @@ mod tests {
             "borrowchecker-frozen-lookup-test-{}",
             Uuid::new_v4()
         ));
-        let storage = JsonFile::new(dir.join("state.json"));
+        let storage = JsonFile::open(dir.join("state.json"), reducer());
         let mut core = Core::<BorrowChecker>::new();
         let mut options = DriveOptions::default();
         drive_with_options(
@@ -989,22 +998,20 @@ mod tests {
             Uuid::new_v4()
         ));
         let path = dir.join("state.json");
-        let storage = JsonFile::new(&path);
-        let initial = Model::default();
+        let storage = JsonFile::open(&path, reducer());
         storage
             .commit(&Change {
                 change_id: Uuid::new_v4(),
                 expected_version: 0,
-                state: serde_json::to_value(&initial).unwrap(),
                 events: Vec::new(),
+                                session: None,
             })
             .unwrap();
 
-        // The envelope is authoritative even when the serialized model lags.
+        // The envelope version is authoritative: another writer advanced it.
         let mut document: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         document["version"] = serde_json::json!(5);
-        document["state"]["version"] = serde_json::json!(1);
         std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
 
         let loaded = load_strict(&storage).unwrap().expect("stored model");
@@ -1031,7 +1038,7 @@ mod tests {
             "borrowchecker-missing-reload-test-{}",
             Uuid::new_v4()
         ));
-        let storage = JsonFile::new(dir.join("state.json"));
+        let storage = JsonFile::open(dir.join("state.json"), reducer());
         let mut core = Core::<BorrowChecker>::new();
         let mut options = DriveOptions::default();
         drive_with_options(
@@ -1085,7 +1092,7 @@ mod tests {
     fn shell_committed_different_uses_integrity_recovery_without_blind_retry() {
         let dir =
             std::env::temp_dir().join(format!("borrowchecker-integrity-test-{}", Uuid::new_v4()));
-        let storage = JsonFile::new(dir.join("state.json"));
+        let storage = JsonFile::open(dir.join("state.json"), reducer());
         let mut core = Core::<BorrowChecker>::new();
         let mut options = DriveOptions::default();
         drive_with_options(
@@ -1143,7 +1150,7 @@ mod tests {
             "borrowchecker-empty-cancel-test-{}",
             Uuid::new_v4()
         ));
-        let storage = JsonFile::new(dir.join("state.json"));
+        let storage = JsonFile::open(dir.join("state.json"), reducer());
         let entity = borrowchecker_core::domain::Entity {
             id: Uuid::new_v4(),
             display_name: "Ana".into(),
@@ -1190,7 +1197,7 @@ mod tests {
     #[test]
     fn shell_save_failure_preserves_editor_then_retry_recovers() {
         let dir = std::env::temp_dir().join(format!("borrowchecker-retry-test-{}", Uuid::new_v4()));
-        let storage = JsonFile::new(dir.join("state.json"));
+        let storage = JsonFile::open(dir.join("state.json"), reducer());
         let mut core = Core::<BorrowChecker>::new();
         let mut options = DriveOptions::default();
         drive_with_options(
@@ -1241,7 +1248,7 @@ mod tests {
     fn shell_failed_switch_preserves_destination_records_on_later_commit() {
         let dir =
             std::env::temp_dir().join(format!("borrowchecker-atomic-test-{}", Uuid::new_v4()));
-        let storage = JsonFile::new(dir.join("state.json"));
+        let storage = JsonFile::open(dir.join("state.json"), reducer());
         let mut core = Core::<BorrowChecker>::new();
         drive(
             &mut core,
@@ -1308,7 +1315,7 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("borrowchecker-format-test-{}", Uuid::new_v4()));
         let path = dir.join("state.json");
-        let storage = JsonFile::new(&path);
+        let storage = JsonFile::open(&path, reducer());
         let mut core = Core::<BorrowChecker>::new();
         drive(
             &mut core,
@@ -1319,13 +1326,13 @@ mod tests {
         );
         let mut document: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        document["format_version"] = serde_json::json!(2);
+        document["format_version"] = serde_json::json!(99);
         std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
 
         let error = load_strict(&storage).unwrap_err();
         assert!(matches!(
             error,
-            StorageError::UnsupportedFormatVersion { found: 2 }
+            StorageError::UnsupportedFormatVersion { found: 99 }
         ));
         assert_eq!(
             load_error_message(&error),
@@ -1334,7 +1341,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn management_core_with_group(storage: &JsonFile) -> (Core<BorrowChecker>, Uuid, Uuid) {
+    fn management_core_with_group(storage: &dyn Storage) -> (Core<BorrowChecker>, Uuid, Uuid) {
         let mut core = Core::<BorrowChecker>::new();
         drive(
             &mut core,
@@ -1354,7 +1361,7 @@ mod tests {
 
         let dir =
             std::env::temp_dir().join(format!("borrowchecker-group-batch-test-{}", Uuid::new_v4()));
-        let storage = JsonFile::new(dir.join("state.json"));
+        let storage = JsonFile::open(dir.join("state.json"), reducer());
         let mut core = Core::<BorrowChecker>::new();
         let mut options = DriveOptions::default();
         for name in ["Ana", "Bo"] {
@@ -1493,7 +1500,7 @@ mod tests {
             "borrowchecker-settings-rollback-test-{}",
             Uuid::new_v4()
         ));
-        let storage = JsonFile::new(dir.join("state.json"));
+        let storage = JsonFile::open(dir.join("state.json"), reducer());
         let (core, _ana, ledger_id) = management_core_with_group(&storage);
         let effects = core.process_event(Event::AddPersonToGroup {
             ledger_id,
@@ -1510,19 +1517,30 @@ mod tests {
         assert_eq!(prepared.events.len(), 2);
 
         // A newer authoritative write wins; neither half of the stale batch may land.
-        let mut newer = disk_model(&storage);
-        newer.entities.push(borrowchecker_core::domain::Entity {
+        // The concurrent write is a real event so it survives replay.
+        let current = storage.current_version().unwrap();
+        let newer_entity = borrowchecker_core::domain::Entity {
             id: Uuid::new_v4(),
             display_name: "Newer".into(),
             removed: false,
-        });
-        let current = storage.current_version().unwrap();
+        };
+        let newer_entry = HistoryEntry {
+            id: Uuid::new_v4(),
+            event_type: "entity.added".to_string(),
+            at: chrono::Utc::now().to_rfc3339(),
+            by: Uuid::new_v4(),
+            previous: Vec::new(),
+            payload: serde_json::to_value(DomainEvent::EntityAdded {
+                entity: newer_entity,
+            })
+            .unwrap(),
+        };
         storage
             .commit(&Change {
                 change_id: Uuid::new_v4(),
                 expected_version: current,
-                state: serde_json::to_value(&newer).unwrap(),
-                events: Vec::new(),
+                events: vec![newer_entry],
+                session: None,
             })
             .unwrap();
         let before_failed_batch = storage.export().unwrap();
@@ -1566,7 +1584,7 @@ mod tests {
             "borrowchecker-settings-batch-test-{}",
             Uuid::new_v4()
         ));
-        let storage = JsonFile::new(dir.join("state.json"));
+        let storage = JsonFile::open(dir.join("state.json"), reducer());
         let (core, _ana, ledger_id) = management_core_with_group(&storage);
         let version_before = storage.current_version().unwrap();
         let history_before = read_history(&storage).unwrap();
@@ -1626,7 +1644,7 @@ mod tests {
         assert_eq!(commit_prepared(&storage, &prepared).unwrap(), version);
         assert_eq!(storage.current_version().unwrap(), version);
         assert_eq!(read_history(&storage).unwrap().len(), history.len());
-        let restarted = JsonFile::new(dir.join("state.json"));
+        let restarted = JsonFile::open(dir.join("state.json"), reducer());
         assert_eq!(commit_prepared(&restarted, &prepared).unwrap(), version);
         let restored = load_strict(&restarted).unwrap().unwrap();
         assert!(restored.ledgers[0].participants.contains(&entity.id));
@@ -1646,7 +1664,7 @@ mod tests {
             "borrowchecker-reconcile-cross-group-test-{}",
             Uuid::new_v4()
         ));
-        let storage = JsonFile::new(dir.join("state.json"));
+        let storage = JsonFile::open(dir.join("state.json"), reducer());
         let (mut core, ana, _ledger_a) = management_core_with_group(&storage);
         drive(
             &mut core,
