@@ -287,10 +287,9 @@ pub fn pending_change_ids(repo: &Repository, branch: &str) -> GitResult<Vec<Uuid
                 .strip_prefix(CHANGES_DIR)
                 .and_then(|rest| rest.strip_prefix('/'))
                 .and_then(|f| f.strip_suffix(".json"))
+                && let Ok(id) = Uuid::parse_str(file)
             {
-                if let Ok(id) = Uuid::parse_str(file) {
-                    ids.push(id);
-                }
+                ids.push(id);
             }
         }
     }

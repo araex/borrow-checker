@@ -1,8 +1,6 @@
 //! Shell-level sync test: git backend over a local bare remote, driven through
 //! the same dispatch path as the UI (Persist effects + Event::Sync).
 
-use std::path::PathBuf;
-
 use borrowchecker_core::Event;
 use borrowchecker_slint::{AppWindow, SharedStorage, testing};
 use borrowchecker_storage::Storage;
@@ -48,9 +46,11 @@ fn shell_sync_pushes_local_changes_to_remote() {
     testing::dispatch(&app, &core, &storage, Event::ToggleNewLedgerParticipant { id: ana, checked: true }, context.as_ref());
     testing::dispatch(&app, &core, &storage, Event::CreateLedger, context.as_ref());
     testing::dispatch(&app, &core, &storage, Event::OpenExpenseForm(None), context.as_ref());
-    let mut draft = borrowchecker_core::domain::ExpenseDraft::default();
-    draft.amount_text = "12".to_string();
-    draft.description = "Lunch".to_string();
+    let draft = borrowchecker_core::domain::ExpenseDraft {
+        amount_text: "12".to_string(),
+        description: "Lunch".to_string(),
+        ..Default::default()
+    };
     testing::dispatch(&app, &core, &storage, Event::UpdateDraft(draft), context.as_ref());
     testing::dispatch(&app, &core, &storage, Event::SubmitExpense, context.as_ref());
 

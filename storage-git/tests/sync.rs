@@ -31,14 +31,6 @@ fn setup(tag: &str) -> (std::path::PathBuf, GitStorage, GitStorage) {
     (dir, d1, d2)
 }
 
-fn expense_change(tag: &str) -> borrowchecker_storage::Change {
-    testing::change(
-        Uuid::new_v4(),
-        0, // fixed up by caller
-        vec![testing::entry(Uuid::new_v4(), tag, None)],
-    )
-}
-
 #[test]
 fn offline_changes_on_both_sides_merge_cleanly_and_converge() {
     let (dir, d1, d2) = setup("merge");
@@ -92,9 +84,9 @@ fn push_is_rejected_non_fast_forward_until_pull() {
     // D2 has not pulled: its push must be rejected, not silently lost.
     assert!(matches!(d2.push().unwrap_err(), StorageError::PushRejected));
     // After pull + push it succeeds and both converge.
-    assert_eq!(d2.pull().unwrap().remote_changed, true);
-    assert_eq!(d2.push().unwrap().pushed, true);
-    assert_eq!(d1.pull().unwrap().remote_changed, true);
+    assert!(d2.pull().unwrap().remote_changed);
+    assert!(d2.push().unwrap().pushed);
+    assert!(d1.pull().unwrap().remote_changed);
     assert_eq!(d1.load().unwrap().unwrap().version, 2);
     assert_eq!(d2.load().unwrap().unwrap().version, 2);
 
@@ -109,10 +101,10 @@ fn repeated_sync_is_a_noop() {
     d1.push().unwrap();
     d2.pull().unwrap();
     // Second sync on both sides changes nothing.
-    assert_eq!(d2.pull().unwrap().remote_changed, false);
-    assert_eq!(d2.push().unwrap().pushed, false);
-    assert_eq!(d1.pull().unwrap().remote_changed, false);
-    assert_eq!(d1.push().unwrap().pushed, false);
+    assert!(!d2.pull().unwrap().remote_changed);
+    assert!(!d2.push().unwrap().pushed);
+    assert!(!d1.pull().unwrap().remote_changed);
+    assert!(!d1.push().unwrap().pushed);
     assert_eq!(d1.load().unwrap().unwrap().version, 1);
 
     let _ = std::fs::remove_dir_all(&dir);

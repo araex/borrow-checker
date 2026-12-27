@@ -3061,7 +3061,7 @@ impl App for BorrowChecker {
                     return notify("Unknown member".to_string());
                 }
                 let payload = DomainEvent::EntityRemoved { entity_id };
-                domain_change_with_id(model, vec![payload], |m| clear_settlement_plans(m), None).0
+                domain_change_with_id(model, vec![payload], clear_settlement_plans, None).0
             }
 
             Event::SwitchLedger(id) => {
@@ -3751,7 +3751,7 @@ impl App for BorrowChecker {
                         domain_change_with_id(
                             model,
                             vec![payload],
-                            |m| clear_settlement_plans(m),
+                            clear_settlement_plans,
                             Some(DeferredAction::Editor),
                         )
                         .0
@@ -3775,7 +3775,7 @@ impl App for BorrowChecker {
                 domain_change_with_id(
                     model,
                     vec![payload],
-                    |m| clear_settlement_plans(m),
+                    clear_settlement_plans,
                     Some(DeferredAction::Editor),
                 )
                 .0
@@ -3865,7 +3865,7 @@ impl App for BorrowChecker {
                         domain_change_with_id(
                             model,
                             vec![payload],
-                            |m| clear_settlement_plans(m),
+                            clear_settlement_plans,
                             Some(DeferredAction::Settlement),
                         )
                         .0
@@ -4302,7 +4302,7 @@ impl App for BorrowChecker {
                 domain_change_with_id(
                     model,
                     vec![payload],
-                    |m| clear_settlement_plans(m),
+                    clear_settlement_plans,
                     Some(DeferredAction::Resolve {
                         dispute,
                         picked_version_id: Some(version_id),
@@ -4330,7 +4330,7 @@ impl App for BorrowChecker {
                 domain_change_with_id(
                     model,
                     vec![payload],
-                    |m| clear_settlement_plans(m),
+                    clear_settlement_plans,
                     Some(DeferredAction::Resolve {
                         dispute,
                         picked_version_id: picked,

@@ -149,7 +149,7 @@ pub fn backend_config_from_setup(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use borrowchecker_storage::{Storage, testing as storage_testing};
+    use borrowchecker_storage::testing as storage_testing;
     use uuid::Uuid;
 
     #[test]
@@ -212,7 +212,6 @@ mod tests {
         assert_eq!(git.commit(&change).unwrap(), 1);
 
         // Switch backend: export from git, import into json.
-        let json_cfg = backend_config_from_setup("json", &serde_json::json!({})).unwrap();
         let json_path = dir.join("state.json");
         let json_cfg = BackendConfig::Json(JsonBackendConfig { path: json_path });
         let exported = git.export().unwrap();
