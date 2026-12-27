@@ -3799,8 +3799,6 @@ dependencies = [
 [[package]]
 name = "puregit"
 version = "0.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "15b014b6cb43d6068af94b1a0f546253d8aa3a96f0ad18d014b4957700156756"
 dependencies = [
  "compcol 0.7.9",
  "purecrypto",

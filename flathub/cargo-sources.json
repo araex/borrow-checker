@@ -4578,19 +4578,6 @@
     {
         "type": "archive",
         "archive-type": "tar-gzip",
-        "url": "https://static.crates.io/crates/puregit/puregit-0.0.2.crate",
-        "sha256": "15b014b6cb43d6068af94b1a0f546253d8aa3a96f0ad18d014b4957700156756",
-        "dest": "cargo/vendor/puregit-0.0.2"
-    },
-    {
-        "type": "inline",
-        "contents": "{\"package\": \"15b014b6cb43d6068af94b1a0f546253d8aa3a96f0ad18d014b4957700156756\", \"files\": {}}",
-        "dest": "cargo/vendor/puregit-0.0.2",
-        "dest-filename": ".cargo-checksum.json"
-    },
-    {
-        "type": "archive",
-        "archive-type": "tar-gzip",
         "url": "https://static.crates.io/crates/puressh/puressh-0.1.11.crate",
         "sha256": "0fa440d8ed3b7a7e6f89ce2007039d4876936f8d0e62e1ed0ef5a2c7c68dbe80",
         "dest": "cargo/vendor/puressh-0.1.11"
