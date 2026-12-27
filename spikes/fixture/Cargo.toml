@@ -1,0 +1,17 @@
+[package]
+name = "spike-fixture"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Test SSH server for the Git library spike. Runs on the host only."
+
+[dependencies]
+anyhow = "1"
+rand = "0.10"
+russh = "=0.67.1"
+spike-common = { path = "../common" }
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "sync"] }
+
+[[bin]]
+name = "spike-fixture"
+path = "src/main.rs"

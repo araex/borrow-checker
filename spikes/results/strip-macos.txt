@@ -1,0 +1,23 @@
+# The strip tool of macOS changes identical input differently each time
+
+Input: three copies of target/release/spike-gix, a release build for the development machine.
+Commands run from the repository root, output below each.
+
+    $ shasum -a 256 target/release/spike-gix; cp target/release/spike-gix one; cp target/release/spike-gix two; cp target/release/spike-gix three
+
+Input copies, before stripping:
+    6d38ab289a4a0c01729e1ac8b2e994fc9400a8b74cb97e65f2b78d0089edf6bc  one
+    6d38ab289a4a0c01729e1ac8b2e994fc9400a8b74cb97e65f2b78d0089edf6bc  two
+    6d38ab289a4a0c01729e1ac8b2e994fc9400a8b74cb97e65f2b78d0089edf6bc  three
+
+    $ strip -S one; strip -S two; strip -S three; shasum -a 256 one two three
+
+After stripping:
+    e2436b26db7ba0d38e661450d22eedd56e80946b4552d28cf3a7dbd8c035fb7c  one
+    404bd7fbbda6865bcbb512fb82806d86911ef35d65a65683b9e13be7d241b8b0  two
+    829f561ce9c7158027fc380d056ccceb85cebc30a36247639e7b7bd041b4d67f  three
+
+    $ cmp -l one two | wc -l
+
+Bytes that differ between the first two stripped copies:
+    3

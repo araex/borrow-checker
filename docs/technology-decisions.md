@@ -185,6 +185,47 @@ Android-blocked. The proven Crux integrations are the official TS/Kotlin/Swift s
 | Android distribution | **F-Droid** (R7): FOSS-only, reproducible builds, own metadata repo; sideload APK for v1 | No Google Play services (R6) — F-Droid forbids proprietary deps | f-droid.org docs |
 | CI | **GitHub Actions**: jobs for `cargo test`, frontend build, Android APK + emulator smoke test (KVM), Flatpak build via flatpak-builder, F-Droid metadata lint | Upstream-CI-coverage criterion (R9) applies to candidates, our own CI mirrors it | docs.github.com/actions |
 
+### D6 — Git library for the storage backend (decided 2026-12-27)
+
+**Decision: `git2`.** The storage backend is built on `git2` (0.22.0, which
+wraps libgit2 2.0.0). The [spike](../spikes/README.md) compared it with `gix`
+(0.91.0) against the criteria of the [storage protocol](storage-protocol.md).
+The tables of the runs are in `spikes/results/`.
+
+| Probe | `git2` on Android API 33 | `git2` on Linux | `gix`, both |
+|---|---|---|---|
+| Host key checked before authentication | pass | pass | fail |
+| Key supplied in memory | pass | pass | fail |
+| One URL for fetch and push | pass | pass | fail |
+| Push by object ID | pass | pass | fail |
+| Exact confirmation by the remote | pass | pass | fail |
+| Local ref moves only from an expected commit | pass | pass | pass |
+| Sync to disk in order | pass | pass | pass |
+| Free disk space | pass | pass | pass |
+| Counts after a fetch | pass | pass | fail |
+| Reproducible build | pass | pass | pass |
+
+- The Android results for `git2` were taken with `OPENSSL_armcap=0` set. See
+  "Open before a release".
+- `gix` 0.91.0 has no code to push. Its stock blocking SSH transport starts an
+  external `ssh` program. That interface gives a backend no callback for the
+  host key before authentication and no way to pass a private key as bytes.
+  The spike did not try another transport with `gix`.
+- OpenSSL is compiled into the `git2` client on every target. On Android the
+  client needs `libz.so`, `libdl.so` and `libc.so` from the system. On Linux it
+  needs `libz.so.1`, `libgcc_s.so.1` and `libc.so.6`.
+- **Open before a release.** On the API 33 emulator, the client crashes at
+  startup in the CPU detection of OpenSSL. The emulator reports the SVE2
+  feature, and the SVE instruction then faults. A real device must be tested.
+  The spike has the trace.
+- The Linux run used Rust 1.100.1 in a container, because no image for 1.101
+  existed. The other runs used 1.101.0.
+- Not shown: the Android app sandbox, Flatpak, and a real Android device.
+
+Licenses, checked in the crate sources: `git2` is MIT or Apache-2.0. libgit2
+is GPLv2 with a linking exception. The licenses of libssh2 and OpenSSL were
+not checked here.
+
 ## 3. Coupled candidate stacks (combinations of D0–D4; A–G are U1, H is U2)
 
 | Stack | Shape | Toolchain layers (complexity) | One-line assessment against R1–R13 |

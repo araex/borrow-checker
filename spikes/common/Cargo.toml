@@ -1,0 +1,12 @@
+[package]
+name = "spike-common"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Probes and backend trait for the Git library spike"
+
+[dependencies]
+libc = "0.2"
+ssh-key = { version = "0.6", features = ["ed25519", "getrandom", "std"] }
+sha2 = "0.10"
+base64 = "0.22"
