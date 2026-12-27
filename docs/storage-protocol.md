@@ -3,9 +3,10 @@
 The exact rules every storage adapter follows. The [storage design](storage-design.md)
 gives the reasons; this document is normative.
 
-Status: draft, not implemented. Protocol version 1. Section 12 lists rules the
-core must settle. Section 13 lists what the spike and the hardening tests must
-show. Version 1 is frozen only when both lists are empty.
+Status: draft, not implemented. Protocol version 1. Section 12 records the
+wire-format decisions settled with the core. Section 13 lists what the spike and
+the hardening tests must show. Version 1 is frozen only when section 13's open
+list is empty and the remaining core decisions in the storage design are settled.
 
 ## 1. Canonical encoding
 
@@ -50,7 +51,9 @@ one exception for the header of an events file.
 
 ### Test vectors
 
-The bytes of each vector are the text between the fences, plus one LF.
+The bytes of each vector are the text between the fences, plus one LF. The
+vectors test canonical encoding, not domain validity; domain validity depends
+on context and section 12.
 
 Vector 1 is 301 bytes. Its SHA-256 is
 `89c4c41a42aeba2a3d86d0da79a5b1c41b2cd36f8585a5bb134669242f3008e1`.
@@ -69,18 +72,18 @@ Vector 1 is 301 bytes. Its SHA-256 is
 }
 ```
 
-Vector 2 is 737 bytes. Its SHA-256 is
-`37e98ea00939592a242c7563ef1cf95bad4b20670a118600ea622cf0b5c0c5d3`.
+Vector 2 is 731 bytes. Its SHA-256 is
+`21b1dc49e6591baea6eb6d6487e7bf22a3f565687d541e189680a571a191ff7f`.
 
 ```json
 {
-  "at": "2026-12-27T10:15:30+01:00",
+  "at": "2026-12-27T09:15:30Z",
   "by": "11111111-1111-4111-8111-111111111111",
   "corrects": "0a0b0c0d-0000-4000-8000-000000000008",
   "id": "0a0b0c0d-0000-4000-8000-000000000001",
   "payload": {
     "expense": {
-      "amount": "12.50",
+      "amount": "12.5",
       "emoji": "😀",
       "flags": true,
       "note": "line1\nline2 \u0001\u001f \"quoted\" \\ back",
@@ -121,15 +124,27 @@ their canonical bytes are equal.
 | Item | Rule |
 |---|---|
 | UUID | Lowercase, 8-4-4-4-12 hex digits |
-| `id`, `by`, `corrects`, each item of `previous` | A UUID |
+| `id`, `corrects`, each item of `previous` | A UUID |
+| `by` | A UUID or the exact string `unknown` |
 | `previous` | An array of distinct UUIDs. It may be empty. |
 | `type` | Lowercase ASCII letters and underscores in dot-separated parts. At least two parts. At most 64 characters. Matches `[a-z]+(?:_[a-z]+)*(?:\.[a-z]+(?:_[a-z]+)*)+`. |
-| `at` | Parses as an RFC 3339 date and time |
+| `at` | The UTC profile below |
 | `payload` | An object |
 | `group_id` in `group.created` | A UUID |
 | Required keys | `id`, `type`, `payload`, `at`, `by`, `previous` |
 | Optional key | `corrects` |
 | Unknown keys | Kept with their values |
+
+Storage structurally validates the envelope, including `at` and `by`. A
+noncanonical envelope is `InvalidData`. Storage treats the payload as an object;
+the payload-domain rules in section 12 belong to the core, which accepts or
+refuses them with its own reason.
+
+Existing events are never normalized in place. Their canonical bytes establish
+their identity. Conversion rules apply when a core creates a new event, not when
+storage reads an existing one. Unknown envelope and payload members retain their
+values and remain part of content identity. The core refuses missing, mistyped,
+or mixed known variant fields; unrelated unknown members are preserved.
 
 The size of an event is not part of its validity.
 
@@ -139,6 +154,62 @@ as a local session event is `InvalidData`.
 
 A file that differs from the canonical encoding of its content, even in
 whitespace, is `InvalidData`.
+
+### UTC timestamp profile
+
+`at` uses exactly this form:
+
+```text
+YYYY-MM-DDTHH:MM:SSZ
+```
+
+- `T` and `Z` are uppercase. Year, month, day, hour, minute, and second have
+  exactly the widths shown and use ASCII digits.
+- The value must be a valid RFC 3339 Gregorian calendar date and time, subject
+  to these restrictions: a real month and day, hour `00` through `23`, and
+  minute `00` through `59`.
+- Numeric offsets and fractional seconds are forbidden in an incoming event. A
+  core truncates subsecond clock precision when creating an event; it does not
+  round. Storage never rewrites an existing timestamp.
+- Seconds are `00` through `59`, except for the pinned positive leap-second
+  table below. A second of `60` is valid only at `23:59:60Z` on a date in that
+  table. Unknown future leap dates and negative leap seconds are rejected until
+  a protocol and core update pins their policy.
+
+The version 1 table is pinned to the public-domain IANA tzdb 2026f
+`leap-seconds.list` (file expiration 28 June 2027), not to a library or a
+network resource:
+
+```text
+1972-06-30  1972-12-31  1973-12-31  1974-12-31  1975-12-31
+1976-12-31  1977-12-31  1978-12-31  1979-12-31  1981-06-30
+1982-06-30  1983-06-30  1985-06-30  1987-12-31  1989-12-31
+1990-12-31  1992-06-30  1993-06-30  1994-06-30  1995-12-31
+1997-06-30  1998-12-31  2005-12-31  2008-12-31  2012-06-30
+2015-06-30  2016-12-31
+```
+
+Source: <https://data.iana.org/time-zones/tzdb-2026f/leap-seconds.list>. Every
+implementation uses this exact table. A later announced leap second requires an
+explicit table update; implementations must not consult different local
+leap-second databases.
+
+Accepted: `2016-12-31T23:59:60Z` and `2026-12-27T09:15:30Z`. Rejected:
+`2017-12-31T23:59:60Z` (not in the pinned table), `2026-12-27T23:59:60Z`,
+`2026-02-29T10:15:30Z` (not a calendar date), `2026-12-27T24:00:00Z` (invalid
+hour), `2026-12-27T10:15:30+01:00`, and `2026-12-27T10:15:30.5Z`.
+
+When constructing an event, a core converts an offset timestamp to UTC; for
+example, `2026-12-27T10:15:30+01:00` becomes `2026-12-27T09:15:30Z`.
+
+### Unknown actor
+
+`by` is either a lowercase UUID in the 8-4-4-4-12 form or the exact string
+`unknown`. The marker is reserved for imported history whose actor cannot be
+established. A core must not create it for a new local action; new actions name
+the acting entity, and self-registration uses the newly created entity ID.
+Storage cannot determine provenance, so it accepts the marker structurally and
+the core applies the emission rule in its import and command paths.
 
 ### Duplicates
 
@@ -219,7 +290,7 @@ One commit per appended event.
 | Item | Rule |
 |---|---|
 | Message | `<type> <record ID>`, one line |
-| Author and committer | Name: the `by` UUID. Email: the same UUID, then `@events.borrowchecker.invalid`. |
+| Author and committer | For a UUID `by`: name is the UUID and email is that UUID then `@events.borrowchecker.invalid`. For `by: "unknown"`: name is `unknown` and email is `unknown@events.borrowchecker.invalid`. |
 | Time | The later of `at` and 1970-01-01T00:00:00Z. Whole seconds. UTC. A leap second is written as the fifty-ninth second. |
 | Parent | The previous local log tip. None for the first commit. |
 | Tree | The tree of the parent, plus the event. The first commit has only the event. |
@@ -248,8 +319,12 @@ An integration commit differs in four items:
 | Parents | The local log tip, then the fetched tip |
 
 A prepared history has one commit per event. The `group.created` comes first.
-The rest follow in the order of `at`, then `id`. The commits follow the rules
-for appended events. A prepared history has no root files.
+The rest follow in the order of the exact stored `at` string, then `id`, before
+Git-time conversion. Thus a stored leap second remains distinct and sorts after
+second `59` and before the next day. This group-first exception is specific to
+prepared Git history; events files retain their separate section 8 ordering by
+`at`, then `id`. Git commit time alone never determines event order. The commits
+follow the rules for appended events. A prepared history has no root files.
 
 ## 5. Local operations
 
@@ -710,15 +785,201 @@ Storage passes these through. The test core accepts them.
 | 105 | Two entities with one name | Both are integrated and synced. | G, M |
 | 106 | A resolution that arrives before the versions it names | Saved and synced. | G, M |
 
-## 12. Depends on the core
+## 12. Core wire format
 
-These block interoperability between two implementations of version 1:
+The core emits and validates these payload forms. Storage retains the payload
+without deciding these domain rules. A core refusal uses the core's own reason,
+not a storage error.
 
-- The spelling of decimals and of fractions in payloads.
-- How a split says whether it is a fixed amount or a ratio.
-- How an expense resolution says that the outcome is a deletion.
-- The one form of `at`.
-- How the envelope marks an event without a known actor.
+### Decimal and fraction spelling
+
+A decimal is a JSON string in canonical base-10 form:
+
+- An optional ASCII minus sign, an integer part, and an optional fractional
+  part. Only ASCII digits `0` through `9` are allowed.
+- The integer part is `0` or a nonzero digit followed by digits. Leading zeroes
+  are forbidden.
+- A fractional part starts with `.` and contains at least one digit. Its last
+  digit is nonzero, so trailing zeroes are forbidden.
+- Plus signs, exponent notation, a trailing decimal point, and negative zero
+  are forbidden.
+- The core uses arbitrary-precision decimal arithmetic, never an IEEE float.
+
+Examples: `"0"`, `"12.5"`, `"0.001"`, `"-2.75"`. Not canonical: `"12.50"`,
+`"01"`, `"1."`, `"1e2"`, `"+1"`, `"-0"`, and non-ASCII digits.
+
+This encoding applies to `Expense.amount`, a fixed split's `amount`, and both
+`Settlement.amount` and `Settlement.obligation_amount`. The core, not storage,
+validates positivity and, for settlement amounts, whole multiples of the
+respective payable units. Normalizing spelling does not round a value.
+
+A fraction is an object with these known required members:
+
+```json
+{
+  "denominator": "2",
+  "numerator": "1"
+}
+```
+
+- `numerator` and `denominator` are JSON strings containing canonical base-10
+  ASCII integers: no leading zeroes, plus signs, decimal points, or exponents;
+  `-0` is forbidden.
+- The numerator may be negative at the encoding layer. The denominator is
+  positive. Domain rules require a positive fraction where the domain model
+  does.
+- The fraction is reduced to lowest terms using arbitrary-precision integers.
+  A zero numerator therefore has denominator `1`.
+- Examples that are not canonical: numerator `"2"` with denominator `"4"`, a
+  zero denominator, or numerator `"+1"`.
+
+This encoding applies to a ratio split's `fraction` and to
+`Settlement.exchange_rate`. For rate one, the required known members are:
+
+```json
+{
+  "denominator": "1",
+  "numerator": "1"
+}
+```
+
+Canonical JSON sorts the object keys, so `denominator` precedes `numerator` in
+encoded bytes regardless of construction order.
+
+### Fixed amount versus ratio in a split
+
+A split has `entity_id` and an explicit `kind` tag. The required known members
+are selected by that tag.
+
+Fixed amount:
+
+```json
+{
+  "amount": "20",
+  "entity_id": "11111111-1111-4111-8111-111111111111",
+  "kind": "fixed"
+}
+```
+
+- `kind` is exactly `fixed`.
+- `amount` is a canonical decimal string in the expense currency.
+- `fraction` is forbidden on this variant.
+
+Ratio:
+
+```json
+{
+  "entity_id": "11111111-1111-4111-8111-111111111111",
+  "fraction": {
+    "denominator": "2",
+    "numerator": "1"
+  },
+  "kind": "ratio"
+}
+```
+
+- `kind` is exactly `ratio`.
+- `fraction` uses the canonical fraction form above.
+- `amount` is forbidden on this variant.
+
+A split containing both `amount` and `fraction`, either field with the wrong
+variant, or an unknown `kind` is refused by the core. The core validates
+participant membership, positivity, and share coverage.
+
+### Replacement and deletion in an expense resolution
+
+`expense.resolved` keeps `expense_id` and has a tagged `outcome` object.
+
+- `kind` is exactly `replacement` or `deletion`.
+- A replacement requires `expense`; unrelated unknown members remain preserved.
+  The core checks that the full Expense has the required ID and ledger.
+- A deletion forbids `expense`.
+- No `null` or string-only sentinel represents deletion.
+- When creating a local resolution, the set of UUIDs in `previous` must equal
+  the set of all current heads being resolved. Array order gives no priority.
+  Replay preserves an existing resolution even when the current heads differ; a
+  new head requires fresh review and confirmation before another local
+  resolution is created.
+
+The following are alternative complete fixtures, not two events to append
+together. They use the same expense ID and reviewed heads, and those two heads
+are all the current heads in the fixture. Ana, Bo, and Charlie are assumed to be
+entities and participants in the ledger. The replacement has a valid mixed
+fixed/ratio allocation covering CHF 120.
+
+Replacement:
+
+```json
+{
+  "at": "2026-12-27T10:15:30Z",
+  "by": "11111111-1111-4111-8111-111111111111",
+  "id": "cccccccc-cccc-4ccc-8ccc-ccccccccccc3",
+  "payload": {
+    "expense_id": "55555555-5555-4555-8555-555555555555",
+    "outcome": {
+      "expense": {
+        "amount": "120",
+        "currency": "CHF",
+        "datetime": "2026-12-27T09:00:00Z",
+        "description": "Dinner resolved",
+        "id": "55555555-5555-4555-8555-555555555555",
+        "ledger_id": "44444444-4444-4444-8444-444444444444",
+        "paid_by": "11111111-1111-4111-8111-111111111111",
+        "splits": [
+          {
+            "amount": "20",
+            "entity_id": "11111111-1111-4111-8111-111111111111",
+            "kind": "fixed"
+          },
+          {
+            "entity_id": "22222222-2222-4222-8222-222222222222",
+            "fraction": {
+              "denominator": "2",
+              "numerator": "1"
+            },
+            "kind": "ratio"
+          },
+          {
+            "entity_id": "33333333-3333-4333-8333-333333333333",
+            "fraction": {
+              "denominator": "2",
+              "numerator": "1"
+            },
+            "kind": "ratio"
+          }
+        ]
+      },
+      "kind": "replacement"
+    }
+  },
+  "previous": [
+    "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1",
+    "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2"
+  ],
+  "type": "expense.resolved"
+}
+```
+
+Deletion:
+
+```json
+{
+  "at": "2026-12-27T10:15:30Z",
+  "by": "11111111-1111-4111-8111-111111111111",
+  "id": "dddddddd-dddd-4ddd-8ddd-ddddddddddd4",
+  "payload": {
+    "expense_id": "55555555-5555-4555-8555-555555555555",
+    "outcome": {
+      "kind": "deletion"
+    }
+  },
+  "previous": [
+    "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1",
+    "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2"
+  ],
+  "type": "expense.resolved"
+}
+```
 
 ## 13. Spike and hardening criteria
 
