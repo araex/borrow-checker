@@ -68,6 +68,16 @@ pub struct Model {
 }
 
 impl Model {
+    /// Rebuild the domain model from a persisted event log. Uses the same
+    /// [`apply_domain_event`] path as live events, so replay and live processing
+    /// cannot drift. Session state is device-local and stays default; the shell
+    /// stamps the authoritative storage version afterwards.
+    pub fn replay(envelopes: &[EventEnvelope]) -> Model {
+        let mut model = Model::default();
+        apply_envelopes(&mut model, envelopes);
+        model
+    }
+
     /// Shared removal predicate for management projections and commands.
     pub fn remove_block_reason(
         &self,
@@ -1241,14 +1251,113 @@ fn fail_reconcile(model: &mut Model) -> Command<Effect, Event> {
     render::render()
 }
 
+/// The single domain apply path: every persisted domain mutation funnels
+/// through here, both for live events (via [`domain_change_with_id`]) and for
+/// rebuilding from history (via [`Model::replay`]), so the two can never drift.
+/// Only domain state is touched — session state is device-local and is applied
+/// separately by the call site.
+pub fn apply_domain_event(model: &mut Model, payload: &DomainEvent) {
+    match payload {
+        DomainEvent::EntityAdded { entity } => {
+            if !model.entities.iter().any(|e| e.id == entity.id) {
+                model.entities.push(entity.clone());
+            }
+        }
+        DomainEvent::EntityRenamed {
+            entity_id,
+            new_display_name,
+        } => {
+            if let Some(e) = model.entities.iter_mut().find(|e| e.id == *entity_id) {
+                e.display_name = new_display_name.clone();
+            }
+        }
+        DomainEvent::EntityRemoved { entity_id } => {
+            if let Some(e) = model.entities.iter_mut().find(|e| e.id == *entity_id) {
+                // Tombstone: the record stays so history keeps the name.
+                e.removed = true;
+            }
+        }
+        DomainEvent::LedgerCreated { ledger } => {
+            if !model.ledgers.iter().any(|l| l.id == ledger.id) {
+                model.ledgers.push(ledger.clone());
+            }
+        }
+        DomainEvent::LedgerRenamed {
+            ledger_id,
+            new_display_name,
+        } => {
+            if let Some(l) = model.ledgers.iter_mut().find(|l| l.id == *ledger_id) {
+                l.display_name = new_display_name.clone();
+            }
+        }
+        DomainEvent::LedgerParticipantAdded {
+            ledger_id,
+            entity_id,
+        } => {
+            if let Some(l) = model.ledgers.iter_mut().find(|l| l.id == *ledger_id)
+                && !l.participants.contains(entity_id)
+            {
+                l.participants.push(*entity_id);
+            }
+        }
+        DomainEvent::LedgerParticipantRemoved {
+            ledger_id,
+            entity_id,
+        } => {
+            if let Some(l) = model.ledgers.iter_mut().find(|l| l.id == *ledger_id) {
+                l.participants.retain(|id| id != entity_id);
+            }
+        }
+        DomainEvent::ExpenseCreated { expense } => {
+            if let Some(existing) = model.expenses.iter_mut().find(|e| e.id == expense.id) {
+                *existing = expense.clone();
+            } else {
+                model.expenses.push(expense.clone());
+            }
+        }
+        DomainEvent::ExpenseUpdated { expense_id, expense } => {
+            if let Some(index) = model.expenses.iter().position(|e| e.id == *expense_id) {
+                model.expenses[index] = expense.clone();
+            } else {
+                // A deletion may have won the in-memory race; keep restores it.
+                model.expenses.push(expense.clone());
+            }
+        }
+        DomainEvent::ExpenseDeleted { expense_id } => {
+            model.expenses.retain(|e| e.id != *expense_id);
+        }
+        DomainEvent::SettlementRecorded { settlement } => {
+            model.settlements.push(settlement.clone());
+        }
+    }
+}
+
+/// Apply a batch of envelopes to a model, maintaining the `last_event` index.
+/// Shared by [`Model::replay`] and the shell's storage reducer.
+pub fn apply_envelopes(model: &mut Model, envelopes: &[EventEnvelope]) {
+    for envelope in envelopes {
+        apply_domain_event(model, &envelope.payload);
+        if let Some(record_id) = envelope.payload.record_id() {
+            model.last_event.insert(record_id, envelope.id);
+        }
+    }
+}
+
 /// Record a domain change: build the envelope, mutate, persist, then refresh
-/// history so the Activity tab includes the committed change.
-fn domain_change(
+/// history so the Activity tab includes the committed change. `session`
+/// applies device-local session mutations only; domain state goes through
+/// [`apply_domain_event`].
+fn domain_change(model: &mut Model, payload: DomainEvent) -> Command<Effect, Event> {
+    domain_change_batch(model, vec![payload], None).0
+}
+
+/// Batch variant for call sites with no device-local session side effects.
+fn domain_change_batch(
     model: &mut Model,
-    payload: DomainEvent,
-    mutate: impl FnOnce(&mut Model),
-) -> Command<Effect, Event> {
-    domain_change_with_id(model, vec![payload], mutate, None).0
+    payloads: Vec<DomainEvent>,
+    deferred: Option<DeferredAction>,
+) -> (Command<Effect, Event>, Uuid) {
+    domain_change_with_id(model, payloads, |_| {}, deferred)
 }
 
 /// Variant used when navigation, management publication or dispute cleanup
@@ -1256,7 +1365,7 @@ fn domain_change(
 fn domain_change_with_id(
     model: &mut Model,
     payloads: Vec<DomainEvent>,
-    mutate: impl FnOnce(&mut Model),
+    session: impl FnOnce(&mut Model),
     deferred: Option<DeferredAction>,
 ) -> (Command<Effect, Event>, Uuid) {
     // Allocate every envelope ID once. Each record links to its own prior
@@ -1311,11 +1420,19 @@ fn domain_change_with_id(
     if staging == SaveStaging::Staged {
         // Management intent mutates only the frozen candidate. Committed live
         // state and its version change solely on a matching acknowledgment.
-        mutate(&mut operation.model);
+        // Domain state goes through the single apply path; the call site's
+        // `session` closure adds device-local session mutations only.
+        for envelope in &operation.events {
+            apply_domain_event(&mut operation.model, &envelope.payload);
+        }
+        session(&mut operation.model);
         operation.model.last_event = next_last_event;
         operation.model.version = expected_version + 1;
     } else {
-        mutate(model);
+        for envelope in &operation.events {
+            apply_domain_event(model, &envelope.payload);
+        }
+        session(model);
         model.last_event = next_last_event;
         model.version += 1;
         operation.model = model.clone();
@@ -1539,8 +1656,6 @@ fn create_group(model: &mut Model) -> Command<Effect, Event> {
         model,
         payloads,
         move |candidate| {
-            candidate.entities.extend(new_entities);
-            candidate.ledgers.push(ledger);
             candidate.session.current_ledger = Some(ledger_id);
             candidate.session.records_loaded_for = Some(ledger_id);
             candidate.session.screen = Screen::GroupDetail;
@@ -2649,7 +2764,6 @@ impl App for BorrowChecker {
                                 entity: entity.clone(),
                             }],
                             move |candidate| {
-                                candidate.entities.push(entity);
                                 candidate.session.selected_entity = Some(new_id);
                                 candidate.session.screen = Screen::GroupDetail;
                             },
@@ -2670,7 +2784,6 @@ impl App for BorrowChecker {
                             DomainEvent::EntityAdded {
                                 entity: entity.clone(),
                             },
-                            move |candidate| candidate.entities.push(entity),
                         )
                     }
                 }
@@ -2690,11 +2803,7 @@ impl App for BorrowChecker {
                             entity_id,
                             new_display_name: name.clone(),
                         };
-                        domain_change(model, payload, move |m| {
-                            if let Some(e) = m.entities.iter_mut().find(|e| e.id == entity_id) {
-                                e.display_name = name;
-                            }
-                        })
+                        domain_change(model, payload)
                     }
                 }
             }
@@ -2706,13 +2815,7 @@ impl App for BorrowChecker {
                     return notify("Unknown member".to_string());
                 }
                 let payload = DomainEvent::EntityRemoved { entity_id };
-                domain_change(model, payload, move |m| {
-                    if let Some(e) = m.entities.iter_mut().find(|e| e.id == entity_id) {
-                        // Tombstone: the record stays so history keeps the name.
-                        e.removed = true;
-                    }
-                    clear_settlement_plans(m);
-                })
+                domain_change_with_id(model, vec![payload], |m| clear_settlement_plans(m), None).0
             }
 
             Event::SwitchLedger(id) => {
@@ -2927,21 +3030,12 @@ impl App for BorrowChecker {
                     name: name.clone(),
                     draft_revision: model.session.rename_revision,
                 };
-                domain_change_with_id(
+                domain_change_batch(
                     model,
                     vec![DomainEvent::LedgerRenamed {
                         ledger_id,
                         new_display_name: name.clone(),
                     }],
-                    move |candidate| {
-                        if let Some(ledger) = candidate
-                            .ledgers
-                            .iter_mut()
-                            .find(|ledger| ledger.id == ledger_id)
-                        {
-                            ledger.display_name = name;
-                        }
-                    },
                     Some(DeferredAction::Management(continuation)),
                 )
                 .0
@@ -2981,21 +3075,12 @@ impl App for BorrowChecker {
                     name,
                     draft_revision: model.session.management_revision,
                 };
-                domain_change_with_id(
+                domain_change_batch(
                     model,
                     vec![DomainEvent::LedgerParticipantAdded {
                         ledger_id,
                         entity_id,
                     }],
-                    move |candidate| {
-                        if let Some(ledger) = candidate
-                            .ledgers
-                            .iter_mut()
-                            .find(|ledger| ledger.id == ledger_id)
-                        {
-                            ledger.participants.push(entity_id);
-                        }
-                    },
                     Some(DeferredAction::Management(continuation)),
                 )
                 .0
@@ -3041,7 +3126,7 @@ impl App for BorrowChecker {
                     name: entity.display_name.clone(),
                     draft_revision: model.session.add_person_revision,
                 };
-                domain_change_with_id(
+                domain_change_batch(
                     model,
                     vec![
                         DomainEvent::EntityAdded {
@@ -3052,16 +3137,6 @@ impl App for BorrowChecker {
                             entity_id,
                         },
                     ],
-                    move |candidate| {
-                        candidate.entities.push(entity);
-                        if let Some(ledger) = candidate
-                            .ledgers
-                            .iter_mut()
-                            .find(|ledger| ledger.id == ledger_id)
-                        {
-                            ledger.participants.push(entity_id);
-                        }
-                    },
                     Some(DeferredAction::Management(continuation)),
                 )
                 .0
@@ -3101,21 +3176,12 @@ impl App for BorrowChecker {
                     name,
                     draft_revision: model.session.management_revision,
                 };
-                domain_change_with_id(
+                domain_change_batch(
                     model,
                     vec![DomainEvent::LedgerParticipantRemoved {
                         ledger_id,
                         entity_id,
                     }],
-                    move |candidate| {
-                        if let Some(ledger) = candidate
-                            .ledgers
-                            .iter_mut()
-                            .find(|ledger| ledger.id == ledger_id)
-                        {
-                            ledger.participants.retain(|id| *id != entity_id);
-                        }
-                    },
                     Some(DeferredAction::Management(continuation)),
                 )
                 .0
@@ -3439,18 +3505,7 @@ impl App for BorrowChecker {
                         domain_change_with_id(
                             model,
                             vec![payload],
-                            move |m| {
-                                if editing.is_some() {
-                                    if let Some(existing) =
-                                        m.expenses.iter_mut().find(|e| e.id == expense.id)
-                                    {
-                                        *existing = expense;
-                                    }
-                                } else {
-                                    m.expenses.push(expense);
-                                }
-                                clear_settlement_plans(m);
-                            },
+                            |m| clear_settlement_plans(m),
                             Some(DeferredAction::Editor),
                         )
                         .0
@@ -3474,10 +3529,7 @@ impl App for BorrowChecker {
                 domain_change_with_id(
                     model,
                     vec![payload],
-                    move |m| {
-                        m.expenses.retain(|e| e.id != id);
-                        clear_settlement_plans(m);
-                    },
+                    |m| clear_settlement_plans(m),
                     Some(DeferredAction::Editor),
                 )
                 .0
@@ -3567,10 +3619,7 @@ impl App for BorrowChecker {
                         domain_change_with_id(
                             model,
                             vec![payload],
-                            move |m| {
-                                m.settlements.push(settlement);
-                                clear_settlement_plans(m);
-                            },
+                            |m| clear_settlement_plans(m),
                             Some(DeferredAction::Settlement),
                         )
                         .0
@@ -4008,16 +4057,7 @@ impl App for BorrowChecker {
                 domain_change_with_id(
                     model,
                     vec![payload],
-                    move |m| {
-                        if let Some(index) = m.expenses.iter().position(|e| e.id == expense.id) {
-                            m.expenses[index] = expense;
-                        } else {
-                            // A deletion may have won the in-memory race while
-                            // this resolution was saving; Keep restores it.
-                            m.expenses.push(expense);
-                        }
-                        clear_settlement_plans(m);
-                    },
+                    |m| clear_settlement_plans(m),
                     Some(DeferredAction::Resolve {
                         dispute,
                         picked_version_id: Some(version_id),
@@ -4045,10 +4085,7 @@ impl App for BorrowChecker {
                 domain_change_with_id(
                     model,
                     vec![payload],
-                    move |m| {
-                        m.expenses.retain(|expense| expense.id != expense_id);
-                        clear_settlement_plans(m);
-                    },
+                    |m| clear_settlement_plans(m),
                     Some(DeferredAction::Resolve {
                         dispute,
                         picked_version_id: picked,
@@ -4481,6 +4518,49 @@ mod tests {
         let model = &persists.last().unwrap().model;
         assert_eq!(model.last_event.len(), 4);
         assert!(model.last_event.contains_key(&expense.id));
+    }
+
+    #[test]
+    fn replay_of_persisted_envelopes_rebuilds_the_domain_model() {
+        let core = core();
+        let mut history: Vec<EventEnvelope> = Vec::new();
+        let mut last_model: Option<Model> = None;
+        macro_rules! drive {
+            ($event:expr) => {{
+                for op in persist_effects(&core, $event) {
+                    history.extend(op.events.iter().cloned());
+                    last_model = Some(op.model.clone());
+                }
+            }};
+        }
+        drive!(Event::AddEntity {
+            display_name: "Ana".to_string(),
+        });
+        drive!(Event::AddEntity {
+            display_name: "Bo".to_string(),
+        });
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        drive!(Event::SetNewLedgerName("Trip".to_string()));
+        drive!(Event::ToggleNewLedgerParticipant { id: ana, checked: true });
+        drive!(Event::ToggleNewLedgerParticipant { id: bo, checked: true });
+        drive!(Event::CreateLedger);
+        drive!(Event::SelectEntity(ana));
+        core.process_event(Event::OpenExpenseForm(None));
+        let mut draft = draft_from_vm(&core.view().editor);
+        draft.description = "Lunch".to_string();
+        draft.amount_text = "12".to_string();
+        core.process_event(Event::UpdateDraft(draft));
+        drive!(Event::SubmitExpense);
+
+        assert!(history.len() >= 4, "test must exercise several events");
+        let live = last_model.expect("at least one persist");
+        let replayed = Model::replay(&history);
+        assert_eq!(replayed.entities, live.entities);
+        assert_eq!(replayed.ledgers, live.ledgers);
+        assert_eq!(replayed.expenses, live.expenses);
+        assert_eq!(replayed.settlements, live.settlements);
+        assert_eq!(replayed.last_event, live.last_event);
     }
 
     #[test]
