@@ -88,10 +88,10 @@ allowed: no backward-compat layer.
 ## Implementation log
 
 - [x] core: single apply path (`apply_domain_event`), `Model::replay`/`apply_envelopes`, replay-equivalence test
-- [x] storage crate event-sourced refactor (`Document`/`Change` without state, device-local `session`, `Reducer`, `pending`, new `StorageError` variants, `adapter_ops`, `testkit`, format v2) + `Memory`
+- [x] storage crate event-sourced refactor (`Document`/`Change` without state, device-local `session`, `Reducer`, `pending`, new `StorageError` variants, `adapter_ops`, `testkit`, format v2) + `Memory`. `HistoryEntry` gained `change_id` so the log can be regrouped into per-change files on import.
 - [x] storage-json crate (JsonFile moved out, contract suite via testkit)
 - [x] slint adapted: `reducer()` folds via core apply path, `&dyn Storage`/`Arc<dyn Storage>` plumbing, fail-fast prepare
-- [ ] storage-git crate (+ puregit) with contract/sync/interop tests
+- [x] storage-git crate on puregit 0.0.2 (`repo`/`sync`/`transport`/`creds`): bare repo of `changes/<change_id>.json`, union-merge pull, FF-checked push, pending from remote-tracking ref, session sidecar; contract + two-device sync + git-CLI interop tests all green
 - [ ] core: sync flow pull→push with `PushRejected` retry, storage-less boot/setup events
 - [ ] slint: `BackendConfig` + app-state, `open_storage()`, setup screen
 - [ ] workspace green

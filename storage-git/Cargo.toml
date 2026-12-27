@@ -1,0 +1,16 @@
+[package]
+name = "borrowchecker-storage-git"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+description = "Git storage adapter for BorrowChecker: append-only per-change files in a bare puregit repo, SSH/HTTPS/file transports, union-merge pulls"
+
+[dependencies]
+borrowchecker-storage = { path = "../storage" }
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+puregit = { version = "0.0.2", features = ["server", "ssh", "http"] }
+
+[dev-dependencies]
+borrowchecker-storage = { path = "../storage", features = ["testkit"] }

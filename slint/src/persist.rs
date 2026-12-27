@@ -155,6 +155,7 @@ fn change_from_prepared(operation: &PersistOperation) -> Result<Change, StorageE
                 previous: e.previous.clone(),
                 payload: serde_json::to_value(&e.payload)
                     .map_err(|err| StorageError::Corrupt(err.to_string()))?,
+                change_id: operation.change_id,
             })
         })
         .collect();
@@ -1534,6 +1535,7 @@ mod tests {
                 entity: newer_entity,
             })
             .unwrap(),
+            change_id: Uuid::nil(),
         };
         storage
             .commit(&Change {

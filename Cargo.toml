@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["core", "slint", "storage", "storage-json"]
+members = ["core", "slint", "storage", "storage-json", "storage-git"]
 
 [workspace.package]
 edition = "2024"
