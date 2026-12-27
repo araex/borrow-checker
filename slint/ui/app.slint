@@ -1417,6 +1417,10 @@ export component AppWindow inherits Window {
     in-out property <bool> has-groups: false;
     in-out property <bool> save-pending: false;
     in-out property <bool> write-locked: false;
+    in-out property <string> setup-backend: "git";
+    in-out property <string> setup-remote-url: "";
+    in-out property <string> setup-error: "";
+    in-out property <bool> setup-busy: false;
     in-out property <string> participant-overflow: "";
     in-out property <bool> expense-action-enabled: true;
     in-out property <string> new-group-action-label: "New group";
@@ -1593,6 +1597,9 @@ export component AppWindow inherits Window {
     callback add-member-clicked();
     callback ime-dismiss();
     callback back-pressed() -> bool;
+    callback setup-backend-changed(kind: string);
+    callback setup-remote-url-changed(text: string);
+    callback submit-backend-setup();
 
     function record-event(name: string) {
         root.last-event = name;
@@ -1866,6 +1873,61 @@ export component AppWindow inherits Window {
                 }
 
             }
+
+                if root.page == "backend-setup": Flickable {
+                    x: root.safe-area-insets.left;
+                    y: root.safe-area-insets.top + global-banners.height;
+                    width: root.width - self.x - root.safe-area-insets.right;
+                    height: root.height - self.y - max(root.safe-area-insets.bottom, root.keyboard-height);
+                    content-height: setup-body.preferred-height + Metrics.s8;
+                    setup-body := VerticalLayout {
+                        width: parent.width;
+                        padding: Metrics.s6;
+                        spacing: Metrics.s4;
+                        Heading {
+                            text: "Set up storage";
+                            font-size: 30px;
+                            accessible-label: "Set up storage";
+                        }
+                        Body {
+                            text: "Choose where your shared data lives. Git syncs between devices over SSH or HTTPS.";
+                            color: Colors.muted;
+                        }
+                        HorizontalLayout {
+                            spacing: Metrics.s2;
+                            Btn {
+                                text: "Git";
+                                filled: root.setup-backend == "git";
+                                accessible-label: "Use git backend";
+                                clicked => { root.record-event("setup_backend_git"); root.setup-backend-changed("git"); }
+                            }
+                            Btn {
+                                text: "JSON file";
+                                filled: root.setup-backend == "json";
+                                accessible-label: "Use local JSON file backend";
+                                clicked => { root.record-event("setup_backend_json"); root.setup-backend-changed("json"); }
+                            }
+                        }
+                        if root.setup-backend == "git": TextField {
+                            label: "Remote URL (ssh://…, git@host:path, https://…, or local path)";
+                            value <=> root.setup-remote-url;
+                            enabled: !root.setup-busy;
+                            edited(text) => { root.setup-remote-url-changed(text); }
+                            accepted => { root.submit-backend-setup(); }
+                        }
+                        if root.setup-error != "": Body {
+                            text: root.setup-error;
+                            color: Colors.negative;
+                        }
+                        Btn {
+                            text: root.setup-busy ? "Opening…" : "Continue";
+                            filled: true;
+                            enabled: !root.setup-busy;
+                            accessible-label: "Continue";
+                            clicked => { root.record-event("submit_backend_setup"); root.submit-backend-setup(); }
+                        }
+                    }
+                }
 
                 if root.page == "onboarding": Flickable {
                     x: root.safe-area-insets.left;

@@ -609,11 +609,13 @@ version = "0.1.0"
 dependencies = [
  "borrowchecker-core",
  "borrowchecker-storage",
+ "borrowchecker-storage-git",
  "borrowchecker-storage-json",
  "cc",
  "chrono",
  "crux_core",
  "i-slint-backend-testing",
+ "serde",
  "serde_json",
  "slint",
  "slint-build",

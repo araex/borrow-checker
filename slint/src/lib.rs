@@ -6,6 +6,7 @@
 
 slint::include_modules!();
 
+mod config;
 mod persist;
 
 use std::cell::RefCell;
@@ -27,6 +28,9 @@ use uuid::Uuid;
 
 #[doc(hidden)]
 pub type SharedCore = Rc<RefCell<Core<BorrowChecker>>>;
+/// The shell's storage slot: empty until the backend-setup flow opens one.
+#[doc(hidden)]
+pub type SharedStorage = Rc<RefCell<Option<Arc<dyn Storage>>>>;
 #[derive(Clone, Default)]
 struct ManagementFormState {
     rename_value: String,
@@ -47,6 +51,7 @@ pub struct FormContext {
     group_id: String,
     custom_rows: Vec<String>,
     handled_management_outcome: Option<Uuid>,
+    last_remote_changed: bool,
 }
 
 impl FormContext {
@@ -60,6 +65,7 @@ impl FormContext {
             group_id: String::new(),
             custom_rows: Vec::new(),
             handled_management_outcome: None,
+            last_remote_changed: false,
         }
     }
 }
@@ -67,6 +73,7 @@ impl FormContext {
 fn page_for_screen(screen: Screen) -> &'static str {
     match screen {
         Screen::Onboarding => "onboarding",
+        Screen::BackendSetup => "backend-setup",
         Screen::GroupNew => "group-new",
         Screen::GroupSettings => "group-settings",
         Screen::Editor => "editor",
@@ -92,6 +99,7 @@ fn management_kind_name(kind: ManagementOperationKind) -> &'static str {
 fn screen_for_page(page: &str) -> Screen {
     match page {
         "onboarding" => Screen::Onboarding,
+        "backend-setup" => Screen::BackendSetup,
         "group-new" => Screen::GroupNew,
         "group-settings" => Screen::GroupSettings,
         "editor" => Screen::Editor,
@@ -562,6 +570,14 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
     }
     ui.set_page(ss(page));
     ui.set_pending(i32::try_from(vm.pending).unwrap_or(i32::MAX));
+    ui.set_setup_backend(ss(if vm.setup.backend.is_empty() {
+        "git"
+    } else {
+        vm.setup.backend.as_str()
+    }));
+    ui.set_setup_remote_url(ss(&vm.setup.remote_url));
+    ui.set_setup_error(ss(vm.setup.error.clone().unwrap_or_default()));
+    ui.set_setup_busy(vm.setup.busy);
     let recovery_visible = vm.recovery_action.is_some()
         || matches!(
             vm.save_state,
@@ -1019,22 +1035,112 @@ fn complete_management_ui(ui: &AppWindow, completion: &ManagementOutcomeVm) -> O
     }
 }
 
+/// Entry point: resolves the current backend (if any) and delegates.
+/// With no backend yet (first-run setup) only `OpenBackend` is meaningful.
 fn dispatch(
     ui: &AppWindow,
     core: &SharedCore,
-    storage: &dyn Storage,
+    storage: &SharedStorage,
+    event: Event,
+    last_form_context: &RefCell<FormContext>,
+) {
+    let current = storage.borrow().clone();
+    let Some(backend) = current else {
+        let effects = core.borrow_mut().process_event(event);
+        for effect in effects {
+            if let Effect::OpenBackend(request) = effect {
+                handle_open_backend(ui, core, storage, request.operation.config, last_form_context);
+            }
+        }
+        return;
+    };
+    dispatch_backend(ui, core, &*backend, storage, event, last_form_context);
+}
+
+/// Open (or switch to) the backend named by the setup screen: migrate data via
+/// export/import when switching, write the app-state, swap the storage slot.
+fn handle_open_backend(
+    ui: &AppWindow,
+    core: &SharedCore,
+    shared: &SharedStorage,
+    config_value: serde_json::Value,
+    last_form_context: &RefCell<FormContext>,
+) {
+    let result: Result<Arc<dyn Storage>, String> = (|| {
+        let backend_kind = config_value
+            .get("backend")
+            .and_then(|v| v.as_str())
+            .unwrap_or("git");
+        let remote_url = config_value
+            .get("backend_config")
+            .and_then(|c| c.get("remote_url"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let parsed = config::backend_config_from_setup(backend_kind, remote_url)?;
+        // Switching backends: carry all data over via export/import.
+        if let Some(old) = shared.borrow().clone() {
+            let exported = old.export().map_err(|e| e.to_string())?;
+            let new = config::open_storage(&parsed, persist::reducer()).map_err(|e| e.to_string())?;
+            new.import(exported).map_err(|e| e.to_string())?;
+            config::write_app_state(&parsed).map_err(|e| e.to_string())?;
+            return Ok(Arc::from(new));
+        }
+        config::write_app_state(&parsed).map_err(|e| e.to_string())?;
+        let backend = config::open_storage(&parsed, persist::reducer()).map_err(|e| e.to_string())?;
+        Ok(Arc::from(backend))
+    })();
+    match result {
+        Ok(backend) => {
+            *shared.borrow_mut() = Some(backend.clone());
+            dispatch(
+                ui,
+                core,
+                shared,
+                Event::BackendOpened {
+                    ok: true,
+                    error: None,
+                },
+                last_form_context,
+            );
+            let event = match persist::load_strict(&*backend) {
+                Ok(model) => Event::ModelLoaded(Box::new(model.unwrap_or_default())),
+                Err(error) => Event::LoadFailed(persist::load_error_message(&error).to_string()),
+            };
+            dispatch(ui, core, shared, event, last_form_context);
+        }
+        Err(error) => {
+            eprintln!("failed to open backend: {error}");
+            dispatch(
+                ui,
+                core,
+                shared,
+                Event::BackendOpened {
+                    ok: false,
+                    error: Some(error),
+                },
+                last_form_context,
+            );
+        }
+    }
+}
+
+fn dispatch_backend(
+    ui: &AppWindow,
+    core: &SharedCore,
+    backend: &dyn Storage,
+    shared: &SharedStorage,
     event: Event,
     last_form_context: &RefCell<FormContext>,
 ) {
     if matches!(&event, Event::RetryLoad) {
-        let event = match persist::load_strict(storage) {
+        let event = match persist::load_strict(backend) {
             Ok(model) => Event::ModelLoaded(Box::new(model.unwrap_or_default())),
             Err(error) => {
                 eprintln!("failed to reload state: {error}");
                 Event::LoadFailed(persist::load_error_message(&error).to_string())
             }
         };
-        dispatch(ui, core, storage, event, last_form_context);
+        dispatch(ui, core, shared, event, last_form_context);
         return;
     }
     let effects = core.borrow().process_event(event);
@@ -1048,9 +1154,79 @@ fn dispatch(
     for effect in effects {
         match effect {
             Effect::Render(_) => {}
+            Effect::OpenBackend(request) => {
+                handle_open_backend(ui, core, shared, request.operation.config, last_form_context);
+            }
+            Effect::SyncPull(request) => {
+                let attempt_id = request.operation.attempt_id;
+                let (remote_changed, version, pending, model, error) = match backend.pull() {
+                    Ok(res) => match persist::load_reconciliation(backend) {
+                        Ok(model) => {
+                            let vs = backend.load().ok().flatten();
+                            (
+                                res.remote_changed,
+                                vs.as_ref().map(|v| v.version).unwrap_or(0),
+                                vs.map(|v| v.pending).unwrap_or_default(),
+                                model,
+                                None,
+                            )
+                        }
+                        Err(error) => (false, 0, Vec::new(), None, Some(error.to_string())),
+                    },
+                    Err(error) => (false, 0, Vec::new(), None, Some(error.to_string())),
+                };
+                last_form_context.borrow_mut().last_remote_changed = remote_changed;
+                dispatch(
+                    ui,
+                    core,
+                    shared,
+                    Event::SyncPulled {
+                        attempt_id,
+                        remote_changed,
+                        version,
+                        pending,
+                        model: model.map(Box::new),
+                        error,
+                    },
+                    last_form_context,
+                );
+            }
+            Effect::SyncPush(request) => {
+                let attempt_id = request.operation.attempt_id;
+                let (pushed, rejected, error) = match backend.push() {
+                    Ok(res) => (res.pushed, false, None),
+                    Err(StorageError::PushRejected) => (false, true, None),
+                    Err(error) => (false, false, Some(error.to_string())),
+                };
+                let remote_changed = last_form_context.borrow().last_remote_changed;
+                dispatch(
+                    ui,
+                    core,
+                    shared,
+                    Event::SyncPushed {
+                        attempt_id,
+                        pushed,
+                        rejected,
+                        error: error.clone(),
+                    },
+                    last_form_context,
+                );
+                if error.is_none() {
+                    dispatch(
+                        ui,
+                        core,
+                        shared,
+                        Event::DataSynced {
+                            remote_changed,
+                            pushed,
+                        },
+                        last_form_context,
+                    );
+                }
+            }
             Effect::Persist(request) => {
                 let original = request.operation;
-                let op = match persist::prepare_operation(storage, &original) {
+                let op = match persist::prepare_operation(backend, &original) {
                     Ok(op) => op,
                     Err(error) => {
                         eprintln!("failed to prepare state: {error}");
@@ -1058,7 +1234,7 @@ fn dispatch(
                         dispatch(
                             ui,
                             core,
-                            storage,
+                            shared,
                             Event::SaveFailed {
                                 attempt_id,
                                 operation: original,
@@ -1069,11 +1245,11 @@ fn dispatch(
                         continue;
                     }
                 };
-                match persist::commit_prepared(storage, &op) {
+                match persist::commit_prepared(backend, &op) {
                     Ok(version) => dispatch(
                         ui,
                         core,
-                        storage,
+                        shared,
                         Event::SaveSucceeded {
                             change_id: op.change_id,
                             version,
@@ -1090,7 +1266,7 @@ fn dispatch(
                         dispatch(
                             ui,
                             core,
-                            storage,
+                            shared,
                             Event::SaveUnknown {
                                 operation: op,
                                 attempt_id,
@@ -1100,7 +1276,7 @@ fn dispatch(
                         dispatch(
                             ui,
                             core,
-                            storage,
+                            shared,
                             Event::CheckSaveOutcome { change_id },
                             last_form_context,
                         );
@@ -1110,7 +1286,7 @@ fn dispatch(
                         dispatch(
                             ui,
                             core,
-                            storage,
+                            shared,
                             Event::SaveFailed {
                                 attempt_id: op.attempt_id,
                                 operation: op,
@@ -1125,11 +1301,11 @@ fn dispatch(
                 let op = request.operation;
                 let change_id = op.change_id;
                 let attempt_id = op.attempt_id;
-                match persist::lookup_change(storage, &op.operation) {
+                match persist::lookup_change(backend, &op.operation) {
                     Ok((Some(LookupOutcome::CommittedIdentical), storage_version)) => dispatch(
                         ui,
                         core,
-                        storage,
+                        shared,
                         Event::SaveOutcomeChecked {
                             change_id,
                             outcome: SaveOutcome::Committed,
@@ -1141,7 +1317,7 @@ fn dispatch(
                     Ok((None, storage_version)) => dispatch(
                         ui,
                         core,
-                        storage,
+                        shared,
                         Event::SaveOutcomeChecked {
                             change_id,
                             outcome: SaveOutcome::Absent,
@@ -1157,7 +1333,7 @@ fn dispatch(
                         dispatch(
                             ui,
                             core,
-                            storage,
+                            shared,
                             Event::SaveFailed {
                                 attempt_id,
                                 operation: op.operation,
@@ -1171,7 +1347,7 @@ fn dispatch(
                         dispatch(
                             ui,
                             core,
-                            storage,
+                            shared,
                             Event::SaveOutcomeCheckFailed {
                                 change_id,
                                 attempt_id,
@@ -1185,25 +1361,25 @@ fn dispatch(
                 let change_id = request.operation.change_id;
                 let attempt_id = request.operation.attempt_id;
                 let allow_empty = request.operation.allow_empty;
-                match persist::load_reconciliation(storage) {
+                match persist::load_reconciliation(backend) {
                     Ok(Some(model)) => dispatch(
                         ui,
                         core,
-                        storage,
+                        shared,
                         Event::Reconciled(Box::new(model), attempt_id),
                         last_form_context,
                     ),
                     Ok(None) if allow_empty => dispatch(
                         ui,
                         core,
-                        storage,
+                        shared,
                         Event::Reconciled(Box::default(), attempt_id),
                         last_form_context,
                     ),
                     Ok(None) => dispatch(
                         ui,
                         core,
-                        storage,
+                        shared,
                         Event::ReconcileFailed {
                             change_id,
                             attempt_id,
@@ -1215,7 +1391,7 @@ fn dispatch(
                         dispatch(
                             ui,
                             core,
-                            storage,
+                            shared,
                             Event::ReconcileFailed {
                                 change_id,
                                 attempt_id,
@@ -1227,11 +1403,11 @@ fn dispatch(
             }
             Effect::ReadLedger(request) => {
                 let op = request.operation;
-                match persist::read_ledger(storage, op.ledger_id) {
+                match persist::read_ledger(backend, op.ledger_id) {
                     Some(data) => dispatch(
                         ui,
                         core,
-                        storage,
+                        shared,
                         Event::LedgerLoaded {
                             ledger_id: op.ledger_id,
                             generation: op.generation,
@@ -1244,7 +1420,7 @@ fn dispatch(
                         dispatch(
                             ui,
                             core,
-                            storage,
+                            shared,
                             Event::LedgerLoadFailed {
                                 ledger_id: op.ledger_id,
                                 generation: op.generation,
@@ -1254,11 +1430,11 @@ fn dispatch(
                     }
                 }
             }
-            Effect::ReadHistory(request) => match persist::read_history(storage) {
+            Effect::ReadHistory(request) => match persist::read_history(backend) {
                 Ok(entries) => dispatch(
                     ui,
                     core,
-                    storage,
+                    shared,
                     Event::HistoryLoaded {
                         generation: request.operation.generation,
                         entries,
@@ -1270,7 +1446,7 @@ fn dispatch(
                     dispatch(
                         ui,
                         core,
-                        storage,
+                        shared,
                         Event::LoadFailed(persist::load_error_message(&error).to_string()),
                         last_form_context,
                     );
@@ -1303,7 +1479,7 @@ fn dispatch(
 fn back_action(
     ui: &AppWindow,
     core: &SharedCore,
-    storage: &dyn Storage,
+    storage: &SharedStorage,
     last_form_context: &RefCell<FormContext>,
 ) -> bool {
     if ui.get_keyboard_height() > 0.0 && !ui.get_ime_back_consumed() {
@@ -1554,10 +1730,10 @@ fn recovery_event(vm: &ViewModel) -> Option<Event> {
     }
 }
 
-fn wire_callbacks<S: Storage + Clone + 'static>(
+fn wire_callbacks(
     ui: &AppWindow,
     core: &SharedCore,
-    storage: &S,
+    storage: &SharedStorage,
     last_form_context: &Rc<RefCell<FormContext>>,
 ) {
     macro_rules! wire {
@@ -1576,6 +1752,9 @@ fn wire_callbacks<S: Storage + Clone + 'static>(
     }
 
     wire!(on_sync_clicked, (), { Event::Sync });
+    wire!(on_setup_backend_changed, (kind), { Event::SetSetupBackendKind(kind.to_string()) });
+    wire!(on_setup_remote_url_changed, (text), { Event::SetSetupRemoteUrl(text.to_string()) });
+    wire!(on_submit_backend_setup, (), { Event::SubmitBackendSetup });
     wire!(on_resume_draft_clicked, (), { Event::ResumeDraft });
     wire!(on_save_clicked, (), { Event::SubmitExpense });
     wire!(on_dismiss_error, (), { Event::DismissError });
@@ -2430,25 +2609,49 @@ fn clear_loading_after_first_render(ui: &AppWindow) {
 pub fn run() {
     let ui = AppWindow::new().expect("failed to create the Slint window");
     ui.set_initial_loading(true);
-    let storage: Arc<dyn Storage> = Arc::new(persist::storage());
-    let (model, startup_error) = match persist::load_strict(&storage) {
-        Ok(model) => (model.unwrap_or_default(), None),
-        Err(error) => {
-            eprintln!("failed to load state: {error}");
-            (
-                Default::default(),
-                Some(persist::load_error_message(&error).to_string()),
-            )
-        }
+    // Backend selection from the local app-state; missing → setup screen.
+    let shared: SharedStorage = Rc::new(RefCell::new(None));
+    let (model, startup_error, needs_setup) = match config::read_app_state() {
+        Some(backend_config) => match config::open_storage(&backend_config, persist::reducer()) {
+            Ok(backend) => {
+                let backend: Arc<dyn Storage> = Arc::from(backend);
+                let loaded = persist::load_strict(&*backend);
+                *shared.borrow_mut() = Some(backend);
+                match loaded {
+                    Ok(model) => (model.unwrap_or_default(), None, false),
+                    Err(error) => {
+                        eprintln!("failed to load state: {error}");
+                        (
+                            Default::default(),
+                            Some(persist::load_error_message(&error).to_string()),
+                            false,
+                        )
+                    }
+                }
+            }
+            Err(error) => {
+                eprintln!("failed to open configured backend: {error}");
+                (Default::default(), None, true)
+            }
+        },
+        None => (Default::default(), None, true),
     };
     let core: SharedCore = Rc::new(RefCell::new(Core::new_with(BorrowChecker, model)));
     let last_form_context = Rc::new(RefCell::new(FormContext::initial()));
 
-    if let Some(message) = startup_error {
+    if needs_setup {
         dispatch(
             &ui,
             &core,
-            &storage,
+            &shared,
+            Event::EnterBackendSetup,
+            last_form_context.as_ref(),
+        );
+    } else if let Some(message) = startup_error {
+        dispatch(
+            &ui,
+            &core,
+            &shared,
             Event::LoadFailed(message),
             last_form_context.as_ref(),
         );
@@ -2456,17 +2659,17 @@ pub fn run() {
         dispatch(
             &ui,
             &core,
-            &storage,
+            &shared,
             Event::LoadHistory,
             last_form_context.as_ref(),
         );
     }
-    wire_callbacks(&ui, &core, &storage, &last_form_context);
+    wire_callbacks(&ui, &core, &shared, &last_form_context);
 
     {
         let ui_handle = ui.as_weak();
         let core = core.clone();
-        let storage = storage.clone();
+        let storage = shared.clone();
         let last_form_context = last_form_context.clone();
         ui.window().on_close_requested(move || {
             let Some(ui) = ui_handle.upgrade() else {
@@ -2511,14 +2714,18 @@ pub mod testing {
         Rc::new(RefCell::new(FormContext::initial()))
     }
 
-    pub fn storage(path: PathBuf) -> JsonFile {
-        JsonFile::open(path, persist::reducer())
+    /// A shared storage slot holding the JSON-file backend at `path`.
+    pub fn storage(path: PathBuf) -> SharedStorage {
+        Rc::new(RefCell::new(Some(Arc::from(JsonFile::open(
+            path,
+            persist::reducer(),
+        )))))
     }
 
     pub fn dispatch(
         ui: &AppWindow,
         core: &SharedCore,
-        storage: &dyn Storage,
+        storage: &SharedStorage,
         event: Event,
         context: &RefCell<FormContext>,
     ) {
@@ -2533,10 +2740,10 @@ pub mod testing {
         super::clear_loading_after_first_render(ui);
     }
 
-    pub fn wire<S: Storage + Clone + 'static>(
+    pub fn wire(
         ui: &AppWindow,
         core: &SharedCore,
-        storage: &S,
+        storage: &SharedStorage,
         context: &Rc<RefCell<FormContext>>,
     ) {
         super::wire_callbacks(ui, core, storage, context);
@@ -2545,7 +2752,7 @@ pub mod testing {
     pub fn back(
         ui: &AppWindow,
         core: &SharedCore,
-        storage: &dyn Storage,
+        storage: &SharedStorage,
         context: &RefCell<FormContext>,
     ) -> bool {
         super::back_action(ui, core, storage, context)

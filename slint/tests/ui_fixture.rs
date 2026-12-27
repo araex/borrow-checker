@@ -17,7 +17,7 @@ use borrowchecker_slint::{
     ExpenseItem, FormContext, LedgerItem, NewGroupParticipantItem, ParticipantItem,
     SettingsMemberItem, SharedCore, SplitSegment, StagedPersonItem,
 };
-use borrowchecker_storage_json::JsonFile;
+use borrowchecker_slint::SharedStorage;
 use i_slint_backend_testing::{AccessibleLiveness, AccessibleRole, ElementHandle};
 use serde_json::Value;
 use slint::{ComponentHandle as _, Model as _, ModelRc, SharedString, VecModel};
@@ -1088,7 +1088,7 @@ struct ShellFixture {
     app: AppWindow,
     core: SharedCore,
     context: Rc<RefCell<FormContext>>,
-    storage: JsonFile,
+    storage: SharedStorage,
     root: PathBuf,
     first_ledger: Uuid,
     second_ledger: Uuid,
@@ -1135,7 +1135,7 @@ impl ShellFixture {
     fn add_ledger(
         app: &AppWindow,
         core: &SharedCore,
-        storage: &JsonFile,
+        storage: &SharedStorage,
         context: &RefCell<FormContext>,
         name: &str,
     ) -> Uuid {
