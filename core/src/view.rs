@@ -380,6 +380,15 @@ pub enum RecoveryAction {
     ReloadModel,
 }
 
+/// The first-run / change-backend form.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendSetupVm {
+    pub backend: String,
+    pub remote_url: String,
+    pub error: Option<String>,
+    pub busy: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ViewModel {
     pub screen: Screen,
@@ -438,6 +447,9 @@ pub struct ViewModel {
     pub draft_open: Option<Option<Uuid>>,
     /// All open disputes in the current ledger.
     pub disputes: Vec<DisputeVm>,
+    /// Backend-setup form (Screen::BackendSetup).
+    #[serde(default)]
+    pub setup: BackendSetupVm,
     /// The dispute selected for the conflict-review screen.
     pub dispute_review: Option<DisputeVm>,
     #[serde(default)]
@@ -1630,8 +1642,11 @@ fn build_group_settings(model: &Model) -> GroupSettingsVm {
 }
 
 pub fn build(model: &Model) -> ViewModel {
-    // Identity gate: without a selected identity we always show onboarding.
-    let screen = if model.session.selected_entity.is_none() {
+    // Identity gate: without a selected identity we show onboarding — unless
+    // the shell booted us into backend setup (no app-state yet).
+    let screen = if model.session.selected_entity.is_none()
+        && model.session.screen != Screen::BackendSetup
+    {
         Screen::Onboarding
     } else {
         model.session.screen
@@ -1765,7 +1780,13 @@ pub fn build(model: &Model) -> ViewModel {
     ViewModel {
         screen,
         nav: screen.nav_tab(),
-        pending: 0,
+        pending: model.session.pending_sync,
+        setup: BackendSetupVm {
+            backend: model.session.setup_backend.clone(),
+            remote_url: model.session.setup_remote_url.clone(),
+            error: model.session.setup_error.clone(),
+            busy: model.session.setup_busy,
+        },
         error: model.session.error.clone(),
         load_error: model.session.load_error.clone(),
         ledger_load_error: model.session.failed_ledger.map(|ledger_id| {

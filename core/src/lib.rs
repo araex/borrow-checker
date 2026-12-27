@@ -414,6 +414,29 @@ pub struct Session {
     /// Startup load failure — the whole screen shows Retry.
     #[serde(skip)]
     pub load_error: Option<String>,
+    /// Sync bookkeeping (arrives from storage via the shell).
+    #[serde(skip)]
+    pub pending_sync: u32,
+    #[serde(skip)]
+    pub syncing: bool,
+    #[serde(skip)]
+    pub sync_error: Option<String>,
+    #[serde(skip)]
+    pub sync_retries: u32,
+    #[serde(skip)]
+    pub sync_attempt: u64,
+    /// Last finished sync (remote_changed, pushed) — the `data.synced` event.
+    #[serde(skip)]
+    pub last_sync: Option<(bool, bool)>,
+    /// Backend-setup form state (first run / change backend).
+    #[serde(skip)]
+    pub setup_backend: String,
+    #[serde(skip)]
+    pub setup_remote_url: String,
+    #[serde(skip)]
+    pub setup_error: Option<String>,
+    #[serde(skip)]
+    pub setup_busy: bool,
     /// The frozen save candidate. Confirmed retries re-send the SAME change;
     /// unknown outcomes are looked up and stale candidates are reconciled,
     /// never replayed. Boxing breaks the Model → Session → operation cycle.
@@ -552,8 +575,36 @@ pub enum Event {
     },
     RetrySave,
     CancelSave,
-    // Sync (local-only adapters: no remote in this milestone)
+    // Sync: pull → reconcile → push, with one re-pull on PushRejected.
     Sync,
+    SyncPulled {
+        attempt_id: u64,
+        remote_changed: bool,
+        version: u64,
+        pending: Vec<Uuid>,
+        model: Option<Box<Model>>,
+        error: Option<String>,
+    },
+    SyncPushed {
+        attempt_id: u64,
+        pushed: bool,
+        rejected: bool,
+        error: Option<String>,
+    },
+    /// `data.synced` — a sync finished (possibly with unresolved conflicts).
+    DataSynced {
+        remote_changed: bool,
+        pushed: bool,
+    },
+    // Backend setup (first run / change backend)
+    EnterBackendSetup,
+    SetSetupBackendKind(String),
+    SetSetupRemoteUrl(String),
+    SubmitBackendSetup,
+    BackendOpened {
+        ok: bool,
+        error: Option<String>,
+    },
     // Entities
     AddEntity {
         display_name: String,
@@ -759,6 +810,37 @@ impl Operation for NotifyOperation {
     type Output = ();
 }
 
+/// Operation asking the shell to pull remote changes and re-read storage.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncPullOperation {
+    pub attempt_id: u64,
+}
+
+impl Operation for SyncPullOperation {
+    type Output = ();
+}
+
+/// Operation asking the shell to push queued local changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncPushOperation {
+    pub attempt_id: u64,
+}
+
+impl Operation for SyncPushOperation {
+    type Output = ();
+}
+
+/// Operation asking the shell to create/open the configured backend and write
+/// the app-state file. `config` is the `{"backend", "backend_config"}` value.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OpenBackendOperation {
+    pub config: serde_json::Value,
+}
+
+impl Operation for OpenBackendOperation {
+    type Output = ();
+}
+
 /// Side effects the core requests from the shell.
 #[effect]
 pub enum Effect {
@@ -769,6 +851,9 @@ pub enum Effect {
     ReadHistory(ReadHistoryOperation),
     ReadLedger(ReadLedgerOperation),
     Notify(NotifyOperation),
+    SyncPull(SyncPullOperation),
+    SyncPush(SyncPushOperation),
+    OpenBackend(OpenBackendOperation),
 }
 
 // ---------------------------------------------------------------------------
@@ -2575,8 +2660,129 @@ impl App for BorrowChecker {
                 command
             }
             Event::Sync => {
-                // Local adapters' pull/push are honest no-ops. Pending stays 0.
-                notify("Already up to date — no remote in this build.".to_string())
+                if model.session.syncing {
+                    return render::render();
+                }
+                model.session.syncing = true;
+                model.session.sync_error = None;
+                model.session.sync_retries = 0;
+                model.session.sync_attempt = model.session.sync_attempt.wrapping_add(1);
+                let attempt_id = model.session.sync_attempt;
+                Command::notify_shell(SyncPullOperation { attempt_id }).into()
+            }
+            Event::SyncPulled {
+                attempt_id,
+                remote_changed,
+                version,
+                pending,
+                model: pulled,
+                error,
+            } => {
+                if !model.session.syncing || attempt_id != model.session.sync_attempt {
+                    return render::render();
+                }
+                if let Some(error) = error {
+                    model.session.syncing = false;
+                    model.session.sync_error = Some(error.clone());
+                    return notify(error);
+                }
+                model.session.pending_sync = pending.len() as u32;
+                if remote_changed
+                    && let Some(pulled) = pulled
+                {
+                    // Storage is authoritative after a clean merge; the core
+                    // validates the combined result. Session stays device-local.
+                    model.entities = pulled.entities;
+                    model.ledgers = pulled.ledgers;
+                    model.expenses = pulled.expenses;
+                    model.settlements = pulled.settlements;
+                    model.last_event = pulled.last_event;
+                    model.set_authoritative_version(version);
+                }
+                let attempt_id = model.session.sync_attempt;
+                Command::notify_shell(SyncPushOperation { attempt_id }).into()
+            }
+            Event::SyncPushed {
+                attempt_id,
+                rejected,
+                error,
+                ..
+            } => {
+                if !model.session.syncing || attempt_id != model.session.sync_attempt {
+                    return render::render();
+                }
+                if let Some(error) = error {
+                    model.session.syncing = false;
+                    model.session.sync_error = Some(error.clone());
+                    return notify(error);
+                }
+                if rejected {
+                    // PushRejected: pull once more, then push again.
+                    if model.session.sync_retries == 0 {
+                        model.session.sync_retries += 1;
+                        let attempt_id = model.session.sync_attempt;
+                        return Command::notify_shell(SyncPullOperation { attempt_id }).into();
+                    }
+                    model.session.syncing = false;
+                    model.session.sync_error =
+                        Some("The remote moved again; sync once more.".to_string());
+                    return notify("The remote moved again; sync once more.".to_string());
+                }
+                model.session.syncing = false;
+                render::render()
+            }
+            Event::DataSynced {
+                remote_changed,
+                pushed,
+            } => {
+                model.session.last_sync = Some((remote_changed, pushed));
+                render::render()
+            }
+            Event::EnterBackendSetup => {
+                model.session.screen = Screen::BackendSetup;
+                model.session.setup_error = None;
+                render::render()
+            }
+            Event::SetSetupBackendKind(kind) => {
+                model.session.setup_backend = kind;
+                render::render()
+            }
+            Event::SetSetupRemoteUrl(url) => {
+                model.session.setup_remote_url = url;
+                render::render()
+            }
+            Event::SubmitBackendSetup => {
+                let backend = if model.session.setup_backend.is_empty() {
+                    "git"
+                } else {
+                    model.session.setup_backend.as_str()
+                };
+                let remote_url = model.session.setup_remote_url.trim().to_string();
+                if backend == "git" && remote_url.is_empty() {
+                    model.session.setup_error =
+                        Some("Enter a remote URL or a local repository path.".to_string());
+                    return render::render();
+                }
+                model.session.setup_busy = true;
+                model.session.setup_error = None;
+                let backend_config = if backend == "git" {
+                    serde_json::json!({ "remote_url": remote_url })
+                } else {
+                    serde_json::json!({})
+                };
+                let config =
+                    serde_json::json!({ "backend": backend, "backend_config": backend_config });
+                Command::notify_shell(OpenBackendOperation { config }).into()
+            }
+            Event::BackendOpened { ok, error } => {
+                model.session.setup_busy = false;
+                if ok {
+                    model.session.screen = Screen::Onboarding;
+                    model.session.setup_error = None;
+                } else {
+                    model.session.setup_error = error;
+                }
+                render::render()
             }
             Event::Navigate(screen) => {
                 if model.session.screen == Screen::Dispute && screen != Screen::Dispute {
@@ -6096,16 +6302,115 @@ mod tests {
     }
 
     #[test]
-    fn sync_is_a_local_noop_with_zero_pending() {
+    fn sync_runs_pull_then_push_and_reports_pending() {
         let core = setup_two_entities();
         let effects = core.process_event(Event::Sync);
+        let pull = effects.iter().find_map(|effect| match effect {
+            Effect::SyncPull(op) => Some(op.operation.attempt_id),
+            _ => None,
+        });
+        let attempt_id = pull.expect("sync emits SyncPull");
+        assert!(core.view().screen != Screen::BackendSetup);
+
+        // Local adapter: pull reports no remote change, no pending.
+        let effects = core.process_event(Event::SyncPulled {
+            attempt_id,
+            remote_changed: false,
+            version: 1,
+            pending: Vec::new(),
+            model: None,
+            error: None,
+        });
+        assert!(effects.iter().any(|effect| matches!(effect, Effect::SyncPush(_))));
+        assert_eq!(core.view().pending, 0);
+
+        let effects = core.process_event(Event::SyncPushed {
+            attempt_id,
+            pushed: false,
+            rejected: false,
+            error: None,
+        });
+        assert!(!effects.iter().any(|effect| matches!(effect, Effect::SyncPull(_) | Effect::SyncPush(_))));
+
+        core.process_event(Event::DataSynced {
+            remote_changed: false,
+            pushed: false,
+        });
+    }
+
+    #[test]
+    fn sync_repulls_once_on_push_rejected() {
+        let core = setup_two_entities();
+        let effects = core.process_event(Event::Sync);
+        let attempt_id = effects.iter().find_map(|effect| match effect {
+            Effect::SyncPull(op) => Some(op.operation.attempt_id),
+            _ => None,
+        }).unwrap();
+        core.process_event(Event::SyncPulled {
+            attempt_id,
+            remote_changed: false,
+            version: 1,
+            pending: vec![Uuid::new_v4()],
+            model: None,
+            error: None,
+        });
+        assert_eq!(core.view().pending, 1);
+        // Push rejected: core re-pulls once.
+        let effects = core.process_event(Event::SyncPushed {
+            attempt_id,
+            pushed: false,
+            rejected: true,
+            error: None,
+        });
+        assert!(effects.iter().any(|effect| matches!(effect, Effect::SyncPull(_))));
+        // Second rejection gives up with an error.
+        let effects = core.process_event(Event::SyncPushed {
+            attempt_id,
+            pushed: false,
+            rejected: true,
+            error: None,
+        });
         assert!(effects.iter().any(|effect| match effect {
-            Effect::Notify(operation) => {
-                operation.operation.message == "Already up to date — no remote in this build."
-            }
+            Effect::Notify(op) => op.operation.message.contains("sync once more"),
             _ => false,
         }));
-        assert_eq!(core.view().pending, 0);
+    }
+
+    #[test]
+    fn backend_setup_roundtrip() {
+        let core = core();
+        let effects = core.process_event(Event::EnterBackendSetup);
+        assert!(effects.iter().any(|effect| matches!(effect, Effect::Render(_))));
+        assert_eq!(core.view().screen, Screen::BackendSetup);
+
+        // Empty remote URL is rejected locally.
+        core.process_event(Event::SetSetupBackendKind("git".to_string()));
+        core.process_event(Event::SetSetupRemoteUrl("   ".to_string()));
+        core.process_event(Event::SubmitBackendSetup);
+        assert!(core.view().setup.error.is_some());
+
+        // Valid submission emits OpenBackend with the tagged config.
+        core.process_event(Event::SetSetupRemoteUrl("git@example.com:group/repo.git".to_string()));
+        let effects = core.process_event(Event::SubmitBackendSetup);
+        let config = effects.iter().find_map(|effect| match effect {
+            Effect::OpenBackend(op) => Some(op.operation.config.clone()),
+            _ => None,
+        }).expect("OpenBackend effect");
+        assert_eq!(config["backend"], "git");
+        assert_eq!(
+            config["backend_config"]["remote_url"],
+            "git@example.com:group/repo.git"
+        );
+
+        // Failure keeps us on the setup screen; success proceeds to onboarding.
+        core.process_event(Event::BackendOpened {
+            ok: false,
+            error: Some("clone failed".to_string()),
+        });
+        assert_eq!(core.view().screen, Screen::BackendSetup);
+        assert_eq!(core.view().setup.error.as_deref(), Some("clone failed"));
+        core.process_event(Event::BackendOpened { ok: true, error: None });
+        assert_eq!(core.view().screen, Screen::Onboarding);
     }
 
     #[test]
