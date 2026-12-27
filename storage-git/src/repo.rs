@@ -254,7 +254,29 @@ pub fn force_commit_change(
     Ok(new_version)
 }
 
+/// Flattened path set of a commit's tree, cached per commit so merge parents
+/// are walked at most once.
+fn tree_paths(
+    repo: &Repository,
+    commit_id: &ObjectId,
+    cache: &mut std::collections::HashMap<String, std::collections::BTreeSet<Vec<u8>>>,
+) -> GitResult<std::collections::BTreeSet<Vec<u8>>> {
+    let hex = commit_id.to_hex();
+    if let Some(paths) = cache.get(&hex) {
+        return Ok(paths.clone());
+    }
+    let payload = repo.objects().read(commit_id)?.1;
+    let commit = Commit::parse(repo.algo(), &payload)?;
+    let paths: std::collections::BTreeSet<Vec<u8>> =
+        flatten_tree(repo.objects(), &commit.tree)?.into_keys().collect();
+    cache.insert(hex, paths.clone());
+    Ok(paths)
+}
+
 /// Change IDs committed on `branch` but not present on the remote-tracking ref.
+/// A change counts as pending only if a *pending commit introduces* its file:
+/// union-merge commits absorb change files from the remote parent, and those
+/// are already synced — walking full trees would wrongly re-report them.
 pub fn pending_change_ids(repo: &Repository, branch: &str) -> GitResult<Vec<Uuid>> {
     let Some(head_id) = head(repo, branch) else {
         return Ok(Vec::new());
@@ -277,12 +299,18 @@ pub fn pending_change_ids(repo: &Repository, branch: &str) -> GitResult<Vec<Uuid
             .map(|hex| ObjectId::from_hex(repo.algo(), hex.as_str()))
             .collect::<GitResult<_>>()?;
     }
+    let mut tree_cache = std::collections::HashMap::new();
     let mut ids = Vec::new();
     for commit_id in pending_commits {
         let payload = repo.objects().read(&commit_id)?.1;
         let commit = Commit::parse(repo.algo(), &payload)?;
-        for (path, (_mode, _blob)) in flatten_tree(repo.objects(), &commit.tree)? {
-            let name = String::from_utf8_lossy(&path).to_string();
+        let own = tree_paths(repo, &commit_id, &mut tree_cache)?;
+        let mut inherited = std::collections::BTreeSet::new();
+        for parent in &commit.parents {
+            inherited.extend(tree_paths(repo, parent, &mut tree_cache)?);
+        }
+        for path in own.difference(&inherited) {
+            let name = String::from_utf8_lossy(path).to_string();
             if let Some(file) = name
                 .strip_prefix(CHANGES_DIR)
                 .and_then(|rest| rest.strip_prefix('/'))

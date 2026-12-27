@@ -137,6 +137,27 @@ fn concurrent_expense_versions_both_survive_sync() {
 }
 
 #[test]
+fn pending_after_union_merge_pull_counts_only_locally_introduced_changes() {
+    // After a union-merge pull, change files absorbed from the remote parent
+    // are already synced and must not be reported as pending.
+    let (dir, d1, d2) = setup("pending-merge");
+    let a = testing::change(Uuid::new_v4(), 0, vec![testing::entry(Uuid::new_v4(), "expense.created", None)]);
+    let b = testing::change(Uuid::new_v4(), 0, vec![testing::entry(Uuid::new_v4(), "expense.created", None)]);
+    d1.commit(&a).unwrap();
+    d2.commit(&b).unwrap();
+    d1.push().unwrap();
+    d2.pull().unwrap(); // union merge: HEAD = merge(b, a), tracking = a
+
+    assert_eq!(d2.load().unwrap().unwrap().pending, vec![b.change_id]);
+
+    // After pushing the merge, nothing is pending.
+    assert!(d2.push().unwrap().pushed);
+    assert!(d2.load().unwrap().unwrap().pending.is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn export_import_switches_between_git_and_git() {
     let (dir, d1, _d2) = setup("switch");
     let a = testing::change(Uuid::new_v4(), 0, vec![testing::entry(Uuid::new_v4(), "expense.created", None)]);
