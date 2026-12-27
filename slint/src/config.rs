@@ -167,7 +167,6 @@ mod tests {
     use uuid::Uuid;
 
     #[test]
-    #[test]
     fn json_state_base_prefers_xdg_data_home_and_is_persistent() {
         use std::ffi::OsString;
         let base = json_state_base(

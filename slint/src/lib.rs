@@ -21,6 +21,8 @@ use borrowchecker_core::{
     RecoveryAction, SaveFailure, SaveOutcome, SaveState, StagedPersonVm, ViewModel, YourShareKind,
 };
 use borrowchecker_storage::{LookupOutcome, Storage, StorageError};
+// Only used by the debug-only `testing` module below.
+#[cfg(debug_assertions)]
 use borrowchecker_storage_json::JsonFile;
 use crux_core::Core;
 use slint::Model as _;
