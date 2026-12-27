@@ -45,3 +45,9 @@ pub struct RemoteCredentials {
     /// HTTPS user name (defaults to the URL user or "x-access-token").
     pub https_user: Option<String>,
 }
+
+impl RemoteCredentials {
+    pub fn is_empty(&self) -> bool {
+        self.ssh_key.is_none() && self.https_token.is_none() && self.https_user.is_none()
+    }
+}
