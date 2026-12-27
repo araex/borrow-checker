@@ -1,8 +1,8 @@
 # Technology Decisions — Candidate Matrix
 
-**Status: candidates documented, NO decision made yet.** This document collects the
-candidate technologies for each decision area and evaluates them against the agreed
-requirements. The actual decision happens in a separate step.
+**Status: candidate matrix with decisions recorded in the relevant sections.**
+This document collects the candidate technologies for each decision area and
+evaluates them against the agreed requirements.
 
 - Date: 2026-12 (written while preparing for 40C3)
 - Scope: greenfield re-implementation of BorrowChecker per [spec/](spec/index.md)
@@ -185,46 +185,83 @@ Android-blocked. The proven Crux integrations are the official TS/Kotlin/Swift s
 | Android distribution | **F-Droid** (R7): FOSS-only, reproducible builds, own metadata repo; sideload APK for v1 | No Google Play services (R6) — F-Droid forbids proprietary deps | f-droid.org docs |
 | CI | **GitHub Actions**: jobs for `cargo test`, frontend build, Android APK + emulator smoke test (KVM), Flatpak build via flatpak-builder, F-Droid metadata lint | Upstream-CI-coverage criterion (R9) applies to candidates, our own CI mirrors it | docs.github.com/actions |
 
-### D6 — Git library for the storage backend (decided 2026-12-27)
+### D6 — Git library for the storage backend (revised 2026-12-27)
 
-**Decision: `git2`.** The storage backend is built on `git2` (0.22.0, which
-wraps libgit2 2.0.0). The [spike](../spikes/README.md) compared it with `gix`
-(0.91.0) against the criteria of the [storage protocol](storage-protocol.md).
-The tables of the runs are in `spikes/results/`.
+**Decision: `puregit` 0.0.2, used as it is.** Its own SSH transport stays;
+there is no workaround through `puressh`. This supersedes the original
+rule-based `git2` outcome. The original `git2`/`gix` comparison and the later
+`puregit` evidence are retained in the [spike](../spikes/README.md) and
+`spikes/results/`.
 
-| Probe | `git2` on Android API 33 | `git2` on Linux | `gix`, both |
+| Probe | `puregit`, current dev-machine run | Android API 33, historical pre-HTTPS binary | Linux, historical pre-HTTPS binary |
 |---|---|---|---|
-| Host key checked before authentication | pass | pass | fail |
-| Key supplied in memory | pass | pass | fail |
-| One URL for fetch and push | pass | pass | fail |
-| Push by object ID | pass | pass | fail |
-| Exact confirmation by the remote | pass | pass | fail |
-| Local ref moves only from an expected commit | pass | pass | pass |
+| Host key checked before authentication | fail | fail | fail |
+| Key supplied in memory | fail | fail | fail |
+| One URL for fetch and push | pass | pass | pass |
+| Push by object ID | pass | pass | pass |
+| Exact confirmation by the remote | pass | pass | pass |
+| Local ref moves only from an expected commit | fail | fail | fail |
 | Sync to disk in order | pass | pass | pass |
 | Free disk space | pass | pass | pass |
-| Counts after a fetch | pass | pass | fail |
-| Reproducible build | pass | pass | pass |
+| Counts after a fetch | pass | pass | pass |
+| Reproducible build (historical binary for all columns) | not a release target: different | pass | pass |
+| HTTPS certificate checked | fail | not run | not run |
 
-- The Android results for `git2` were taken with `OPENSSL_armcap=0` set. See
-  "Open before a release".
-- `gix` 0.91.0 has no code to push. Its stock blocking SSH transport starts an
-  external `ssh` program. That interface gives a backend no callback for the
-  host key before authentication and no way to pass a private key as bytes.
-  The spike did not try another transport with `gix`.
-- OpenSSL is compiled into the `git2` client on every target. On Android the
-  client needs `libz.so`, `libdl.so` and `libc.so` from the system. On Linux it
-  needs `libz.so.1`, `libgcc_s.so.1` and `libc.so.6`.
-- **Open before a release.** On the API 33 emulator, the client crashes at
-  startup in the CPU detection of OpenSSL. The emulator reports the SVE2
-  feature, and the SVE instruction then faults. A real device must be tested.
-  The spike has the trace.
-- The Linux run used Rust 1.100.1 in a container, because no image for 1.101
-  existed. The other runs used 1.101.0.
-- Not shown: the Android app sandbox, Flatpak, and a real Android device.
+The owner accepted these consequences instead of requiring the original probe
+criteria to pass:
 
-Licenses, checked in the crate sources: `git2` is MIT or Apache-2.0. libgit2
-is GPLv2 with a linking exception. The licenses of libssh2 and OpenSSL were
-not checked here.
+- The QR invitation supplies the complete host public key, its declared
+  algorithm, the host and port, and its fingerprint. Before changing a pin or
+  connecting, the app requires the normalized URL endpoint (including default
+  port 22), declared and decoded algorithms, and base64-without-padding SHA-256
+  fingerprint of the decoded key blob to agree. A mismatch is `InvalidData`.
+  Only then does it write the host-specific entry to `known_hosts` inside the
+  app-owned `HOME` initialized at startup. Separately, during initialization
+  before workers start, the app points `HOME` once at its private directory and
+  removes `SSH_AUTH_SOCK` once; invitation handling never mutates either
+  variable. A valid key conflicting with an existing pin is `HostKeyChanged`;
+  the pin is never silently replaced. There is no
+  first-contact prompt. A missing or changed pin is `HostKeyChanged`.
+- For SSH, the private key is written to an exclusively created temporary 0600
+  file for every connection and removed afterwards. Next-start crash recovery
+  must also remove abandoned temporary keys before the no-persistent-key claim
+  is considered shown. Changed host keys and refused logins are recognized from
+  library error text.
+- HTTPS with a token is offered next to SSH and recommended with a valid
+  certificate. Plain `http://` is disabled. Certificate-validation failure is
+  `Network`, with the cause preserved. Discovery must be authoritative:
+  ambiguous or fallback emptiness is `InvalidData` and cannot authorize
+  publication or `RemoteRewritten`; HTTPS remains unavailable until reliable.
+- The remote layout, event bytes and export file use our formats: one canonical
+  file per event named by type and event ID, SHA-256 content identity, and the
+  specified events file. Each event carries `change_id`; one commit holds one
+  change and may contain several event files. Each independent input forms
+  complete change groups with shared actor and time. Identical complete-group
+  retries are no-ops; different content under one event or change ID is
+  `IdConflict`, checked before core validation.
+- Fetched events are validated in core before they are merged. The port starts
+  from `origin/rewrite` and keeps its equivalent architectural choices.
+
+Current limitations and open evidence:
+
+- Probes 1, 2 and 6 fail by the original criteria: there is no host-key
+  callback, the key path uses a file, and conditional ref update is implemented
+  by the adapter rather than the library. These failures are accepted for the
+  design, not reclassified as passes.
+- The current probe 5 control requires strict report-status v1 evidence and
+  records the exact update in case g. Post-send incomplete or contradictory
+  evidence is `Uncertain`.
+- The current probe 11 fails. The public control repository has `master` at
+  `7fd1a60b01f91b314f59955a4e4d4e80d8edf11d`, but `puregit` returns no refs
+  after GitHub's service-banner/`version 2` ordering falls through to its dumb
+  HTTP parser. The untrusted endpoint sees a connection and no HTTP request or
+  token, but generic `HandshakeFailure` is not certificate-specific evidence.
+- Android, Linux and reproducibility rows are historical pre-HTTPS measurements,
+  not evidence for the current binary. The Android app sandbox, Flatpak, a real
+  device, and current-target HTTPS behavior remain unshown.
+
+Licenses checked in the crate sources: `puregit` is MIT; `puressh` is MIT or
+Apache-2.0. Other dependency licenses were not checked in this decision step.
 
 ## 3. Coupled candidate stacks (combinations of D0–D4; A–G are U1, H is U2)
 
@@ -244,8 +281,8 @@ not checked here.
 Each proposal is a full combination across D0–D5. All four share the same non-UI
 infrastructure: **Crux core** (the main architect's inspiration; R5 prefers the
 event/effect model, and `docs/spec` OD-1 names Crux — so Crux is the **default** in
-every proposal, hand-rolled remains only a D4 fallback), **git-over-SSH backend**
-(`git2`, per spec R8), **packaging** = sideload APK for v1 →
+every proposal, hand-rolled remains only a D4 fallback), **Git backend on
+`puregit` over SSH or HTTPS** (D6, per spec R8), **packaging** = sideload APK for v1 →
 F-Droid + Flatpak later (R7), **CI** = GitHub Actions with `cargo test`, build of the
 UI, Android emulator smoke test on KVM arm64/x86_64 images, flatpak-builder, F-Droid
 metadata lint (D5). Reproducible Rust+NDK APK builds for F-Droid are documented and
@@ -310,7 +347,7 @@ flowchart TB
     UI["Slint UI (.slint) — shell renders"] -.->|event| Core["Crux core (Rust)<br/>Event in → fold → Effect out"]
     Core -.->|"effect: render"| UI
   end
-  Core -->|"effect: persist / sync"| Git[("group git repo over SSH")]
+  Core -->|"effect: persist / sync"| Git[("group git repo over SSH/HTTPS")]
   Core -->|"effect: http"| FX[FX rates API]
   Core -->|"effect: qr / ssh"| QR[QR onboarding / SSH keys]
 ```
@@ -351,7 +388,7 @@ flowchart TB
   end
   UI -.->|"event (serde JSON over invoke)"| Core["Crux core (Rust)<br/>Event in → fold → Effect out"]
   Core -.->|"effect: render / notify"| UI
-  Core -->|"effect: persist / sync"| Git[("group git repo over SSH")]
+  Core -->|"effect: persist / sync"| Git[("group git repo over SSH/HTTPS")]
 ```
 
 - **Pros:** most familiar pattern, huge ecosystems (Tauri ~111k stars, Svelte ~90k, React
@@ -386,7 +423,7 @@ flowchart TB
     UI["GPUI (Rust) — shell renders"] -.->|event| Core["Crux core (Rust)<br/>Event in → fold → Effect out"]
     Core -.->|"effect: render"| UI
   end
-  Core -->|"effect: persist / sync"| Git[("group git repo over SSH")]
+  Core -->|"effect: persist / sync"| Git[("group git repo over SSH/HTTPS")]
 ```
 
 - **Pros:** fastest rendering of all candidates; true native feel; Rust-only, no FFI, no
@@ -421,7 +458,7 @@ low-complexity direction (R13). Retained for reference only — do not build on 
 flowchart TB
   UI["Flutter UI (Dart)"] -.->|"event via FRB codegen"| Core["Crux core (Rust)<br/>Event in → fold → Effect out"]
   Core -.->|"effect: render"| UI
-  Core -->|"effect: persist / sync"| Git[("group git repo over SSH")]
+  Core -->|"effect: persist / sync"| Git[("group git repo over SSH/HTTPS")]
 ```
 
 - **Pros:** biggest adoption of all candidates (Flutter ~181k stars, Google-backed);
@@ -462,7 +499,7 @@ flowchart TB
     L["GPUI (or iced) UI (Rust)"] -.->|event, in-process| Core
     Core -.->|"effect: render"| L
   end
-  Core["Crux core (Rust)<br/>Event in → fold → Effect out"] -->|"effect: persist / sync"| Git[("group git repo over SSH")]
+  Core["Crux core (Rust)<br/>Event in → fold → Effect out"] -->|"effect: persist / sync"| Git[("group git repo over SSH/HTTPS")]
 ```
 
 - **Pros:** best native feel per platform — Material on Android, GPUI/iced on Linux;
@@ -483,8 +520,12 @@ flowchart TB
 
 ## 5. Identified but deferred (out of scope for this doc, per agreement)
 
-- On-disk storage format & git merge strategy (spec leaves open; OD-1 migration) — later doc
-- QR generation/scanning & SSH-key handling stack on Android/Linux — later doc
+The on-disk format and merge strategy are now recorded in
+[storage-design.md](storage-design.md) and [storage-protocol.md](storage-protocol.md);
+D6 selects `puregit`. Their implementation and hardening remain deferred.
+
+- QR generation/scanning implementation stack on Android/Linux — later doc; the
+  invitation and credential formats are decided in D6 and the storage design
 - Testing strategy beyond "core unit tests + emulator smoke in CI" — later doc
 - FX rates provider for `fetch_fx_rates` fallback — later doc
 - Logging / crash reporting (F-Droid-compatible only) — later doc

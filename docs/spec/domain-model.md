@@ -73,6 +73,8 @@ For a same-currency payment the amounts match and the rate is one. Validate
 Every domain event (see [events.md](events.md)) is wrapped in an envelope:
 
 - `id`: UUID — unique per event
+- `change_id`: UUID — identifies the complete command/change that produced the
+  event. Events from one command share it, their actor and their timestamp.
 - `type`: string — the event name, e.g. `"expense.created"`
 - `payload`: the event-specific data, referencing the types above
 - `at`: datetime — when the event was recorded
@@ -83,7 +85,9 @@ Every domain event (see [events.md](events.md)) is wrapped in an envelope:
   initial import, one entry for an ordinary change (the version the author saw),
   and all reviewed versions for an explicit [expense resolution](history.md#expense-conflicts).
   List order gives no version priority.
-- `corrects`: optional UUID of the change explicitly corrected or reversed
+- `corrects`: optional change UUID (`change_id`) of the complete change
+  explicitly corrected or reversed. It does not reference an event ID;
+  `previous` separately references event IDs.
 
 The payload identifies the affected record. History must expose the values before
 and after the change, whether stored directly or reconstructed. See [history.md](history.md).
