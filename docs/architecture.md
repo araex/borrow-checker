@@ -56,7 +56,7 @@ exchange bound to that log.
 |---|---|---|
 | Log | Load | Return every event, which of them are pending, and a log revision, read at one point in time. |
 | Log | Append | Add events in one step, only if the log revision is current. An event already present with the same content is skipped. The same ID with different content rejects the whole batch. |
-| Exchange | Fetch | Download the remote's events within limits, for the log revision the core loaded. The local log does not change. |
+| Exchange | Fetch | Download the remote's events for the log revision the core loaded. The local log does not change. |
 | Exchange | Integrate | Add fetched events to the local log by ID, only if the log is still at that revision. |
 | Exchange | Push | Send the local events the remote is missing. |
 

@@ -62,7 +62,7 @@ One sync runs four stages. Every adapter, Git or not, runs the same four.
 
 | Stage | Run by | What happens |
 |---|---|---|
-| 1. Fetch | Adapter | Download the remote tip within limits, for the log revision the core loaded. If the log is not at that revision, return `StaleLog`. Run the checks under "Checks on every fetch". Hand the core the events it does not have yet. The local log is unchanged. |
+| 1. Fetch | Adapter | Download the remote tip for the log revision the core loaded. If the log is not at that revision, return `StaleLog`. Run the checks under "Checks on every fetch". Hand the core the events it does not have yet. The local log is unchanged. |
 | 2. Validate | Core | Fold local plus fetched events. Accept, or refuse with the core's own reason. |
 | 3. Integrate | Adapter | Build the union of both tips by event ID. Move the local log to it and record the fetched tip as accepted, unless the log is no longer at that revision (`StaleLog`). |
 | 4. Push | Adapter | Push the integrated log with the expected remote tip. Read the result for that branch. If the remote moved, start again at fetch, a bounded number of times. If the outcome is unclear, reconcile by event ID and content. |
@@ -174,8 +174,8 @@ accepted tip runs three steps.
   README, a `.gitignore` or a license. The remote is authoritative for them:
   a tree the adapter builds takes these files unchanged from the latest fetched
   tip, or from the parent commit when nothing was fetched.
-- `events` must be a directory. Any other path outside `events/`, and any
-  symlink, is refused.
+- `events` must be a directory. The adapter refuses every other path outside
+  `events/`, every symlink, and every submodule.
 
 ### Integrating
 
@@ -200,27 +200,11 @@ The adapter never relies on `git merge`.
 - If a push or a ref update has no clear result, the adapter reconciles by event
   ID and content before it retries.
 
-### Limits
-
-- Limits protect the device from a remote or a file that is too large. They
-  apply to incoming data. They never reject a local append and never reject an
-  outgoing push on their own. A successful sync still needs an acceptable
-  fetch.
-- Three limits on incoming data: file size, event count per fetch and history
-  depth per fetch. The protocol sets the numbers, far above hundreds of
-  events.
-- Data beyond a limit is refused with `LimitExceeded`, never truncated.
-  Nothing is integrated.
-- A group that outgrows a limit cannot sync until a newer version of the app
-  raises the limit. Local work is kept and can be exported.
-- Symlinks, submodules and unexpected paths are refused.
-
 ### Recovery
 
 - Integrity check on demand.
 - Export of the pending events that are still readable from a damaged store.
   Events that cannot be read are reported.
-- Free-disk-space check before a fetch.
 - A store is replaced only after its readable pending events were exported.
   The old store is kept until the user confirms its removal.
 
@@ -279,7 +263,6 @@ The Git library, `git2` or `gix`, is chosen by a spike, not in advance.
 | `Io` | A local file system operation failed. |
 | `StaleLog` | The local log is not at the revision the core loaded. |
 | `RemoteRewritten` | The remote lost its branch, the ancestry of an accepted tip, or an accepted event unchanged. |
-| `LimitExceeded` | A fetch or an incoming file is beyond a limit. |
 | `Cancelled` | The host or the user cancelled the operation. |
 | `Rejected` | The remote refused a push for another reason than a moved tip. |
 | `RemoteBusy` | The remote moved too often. The sync stopped; nothing is lost. |
@@ -304,8 +287,6 @@ is frozen:
   leaves this [open](spec/features.md#offline-first-sync-and-backends).
 - A resolution that arrives before the versions it references. Storage keeps
   such events.
-- The size of the events the core produces. They stay below the adapter's
-  file-size limit, or other devices refuse to fetch them.
 
 ## Other providers
 

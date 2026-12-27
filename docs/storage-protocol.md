@@ -131,7 +131,7 @@ their canonical bytes are equal.
 | Optional key | `corrects` |
 | Unknown keys | Kept with their values |
 
-The size of an event is not part of its validity. Section 3 has the limits.
+The size of an event is not part of its validity.
 
 The shared events are the types listed as shared in
 [events.md](spec/events.md), and unknown types. A file of a type listed there
@@ -182,26 +182,6 @@ remote.
 A **complete** set of events has exactly one `group.created` when it has any
 event. The set is complete at a log tip, at a fetched remote tip and in an
 events file. Commits between two tips are not checked.
-
-### Limits
-
-Limits apply to data that comes in: a fetch or an events file.
-
-| Limit | Value | Applies to |
-|---|---|---|
-| File size | 256 KiB | Each event file that comes in |
-| New events per fetch | 10,000 | One fetch |
-| New commits per fetch | 50,000 | One fetch |
-| Events file size | 64 MiB | One import |
-| Events in a file | 100,000 | One import |
-
-New commits are those reachable from the fetched tip and not from the accepted
-remote tip. Without an accepted remote tip, all are new. New events are those
-in the fetched tree and not in the accepted remote tip's tree.
-
-Limits are counted after the download. The adapter checks free disk space
-before a fetch. Data beyond a limit is `LimitExceeded`. Nothing is integrated.
-Section 13 lists the part of this that is open.
 
 ## 4. Local store
 
@@ -356,19 +336,17 @@ The four stages are in the [storage design](storage-design.md#remote-exchange).
 
 4. The log must be at the revision the core loaded. Otherwise `StaleLog`.
 5. Without a remote tip: return an empty remote. No integration follows.
-6. Check free disk space. Download the objects.
-7. Count new commits and new events. A count beyond a limit is `LimitExceeded`.
-8. Check the structure of the fetched tree against section 3, and each event
+6. Download the objects.
+7. Check the structure of the fetched tree against section 3, and each event
    against section 2, without the group invariant. Every event ID must occur
-   once in the tree. An event file beyond the file-size limit is
-   `LimitExceeded`. Any other failure is `InvalidData`.
-9. With an accepted remote tip: it must be an ancestor of the fetched tip, and
+   once in the tree. Any failure is `InvalidData`.
+8. With an accepted remote tip: it must be an ancestor of the fetched tip, and
    every event of its tree must be in the fetched tree with equal bytes.
    Otherwise `RemoteRewritten`. Block with `rewritten`.
-10. The fetched tree must satisfy the group invariant. Otherwise `InvalidData`.
-11. If the log and the fetched tree both have events and their group IDs
+9. The fetched tree must satisfy the group invariant. Otherwise `InvalidData`.
+10. If the log and the fetched tree both have events and their group IDs
     differ, the result is `GroupMismatch`. Block with `group-mismatch`.
-12. Return the fetched tip and the whole fetched tree. The core takes the
+11. Return the fetched tip and the whole fetched tree. The core takes the
     events whose ID is not in the log.
 
 A blocked remote is not contacted until the user binds a remote again.
@@ -538,17 +516,16 @@ The array here is empty only to keep the example short.
 
 Import:
 
-1. Check the size and the count. A failure is `LimitExceeded`.
-2. Check the header and the structure. A failure is `InvalidData` or
+1. Check the header and the structure. A failure is `InvalidData` or
    `Unsupported`.
-3. Check the events against each other, by the table under "Duplicates". The
+2. Check the events against each other, by the table under "Duplicates". The
    events must satisfy the group invariant. `group_id` must equal the
    `group_id` of the `group.created`. A failure is `InvalidData` or
    `IdConflict`.
-4. Check the group ID against the local log. A mismatch is `GroupMismatch`. An
+3. Check the group ID against the local log. A mismatch is `GroupMismatch`. An
    empty local log adopts the group of the file.
-5. The core validates the local events together with the events of the file.
-6. Append all events of the file with the append procedure of section 5.
+4. The core validates the local events together with the events of the file.
+5. Append all events of the file with the append procedure of section 5.
 
 Import never starts a sync.
 
@@ -691,8 +668,6 @@ A sync is one call. Cases use two devices, A and B, with the same group.
 | 68 | A `group.created` without `group_id` | `InvalidData`. | G, M |
 | 69 | Events, but no `group.created` | `InvalidData`. | G, M |
 | 70 | A remote of another group | `GroupMismatch`. Blocked until the user binds a remote again. | G, M |
-| 71 | A fetch beyond a limit | `LimitExceeded`. Nothing is integrated. | G |
-| 72 | An event file beyond the file-size limit | `LimitExceeded`. | G |
 | 73 | A `master` branch, no `main` | `Unsupported`. | G |
 | 74 | `main` and another branch | The other branch is ignored. | G |
 | 75 | The host key changed | `HostKeyChanged`. No credentials and no data are sent. | G |
@@ -725,7 +700,6 @@ A sync is one call. Cases use two devices, A and B, with the same group.
 | 97 | A stale revision | `StaleLog`. Nothing is appended. | G, M |
 | 98 | New events, into a log with a confirmed remote | The new events are pending. The next sync pushes them. | G, M |
 | 99 | Import | No sync starts. | G, M |
-| 100 | 100,001 events | `LimitExceeded`. Nothing is appended. | G, M |
 
 ### Core decisions
 
@@ -745,7 +719,6 @@ These block interoperability between two implementations of version 1:
 - How an expense resolution says that the outcome is a deletion.
 - The one form of `at`.
 - How the envelope marks an event without a known actor.
-- The maximum size of an event. It stays below the file-size limit.
 
 ## 13. Spike and hardening criteria
 
@@ -762,7 +735,8 @@ On Android and Linux, with the chosen library:
    from other refusals.
 6. A local ref moves only from one expected commit.
 7. Free disk space can be read before a fetch.
-8. New commits and new events can be counted after a fetch.
+8. New commits and new events can be counted after a fetch, with "new" as
+   defined by [spike probe 9](../spikes/README.md#probes).
 9. Each write of section 4 is durable in order: objects, then a journal, then
    the state it protects, then the removal of the journal.
 
