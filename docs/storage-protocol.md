@@ -642,6 +642,12 @@ token of the new state. That token becomes the accepted remote tip. Its
 baseline is the set of events of the pushed state. A local token is never
 compared with a remote token.
 
+This compare-and-set is the cross-device lock for a non-Git adapter; a
+device-local mutex is not a substitute. When two devices write from one expected
+state, including expected absence, at most one succeeds. The other receives a
+movement indication and restarts with a fresh fetch and validation. Git applies
+the same rule through the conditional `refs/heads/main` update in section 6.
+
 Two more replacements:
 
 | Git rule | Replacement |
@@ -689,8 +695,8 @@ A sync is one call. Cases use two devices, A and B, with the same group.
 | 22 | Both hold one ID with different content | Sync | `IdConflict`. Nothing pushed. Local events stay pending. | G, M |
 | 23 | A remote tree holds one ID under two types | Sync | `InvalidData`. | G |
 | 24 | Two `group.created` with one group ID, on two devices | Sync | `InvalidData`. Nothing pushed. | G, M |
-| 25 | A and B | B's tip moves while A syncs | A starts again and converges. | G |
-| 26 | A and B | B's tip moves four times | `RemoteBusy`. Local events stay pending. | G |
+| 25 | A and B | B's tip moves while A syncs | A starts again and converges. | G, M |
+| 26 | A and B | B's tip moves four times | `RemoteBusy`. Local events stay pending. | G, M |
 | 27 | A, B | The remote confirms A's push. The answer is lost | The next sync confirms it. Pending: 0. | G, M |
 | 28 | A, B | The remote confirms B's commit, not A's. A's answer is lost | A's push did not hold. A syncs again and converges. | G |
 | 29 | A, B | A descendant of A's push removes A's event. A's answer is lost | `RemoteRewritten`. The remote is blocked. A's event stays pending. | G |

@@ -94,6 +94,14 @@ One sync runs four stages. Every adapter, Git or not, runs the same four.
   reported. The protocol defines how.
 - **Retries.** A failed push leaves local events pending. A later sync tries
   again, if the checks pass and the core accepts.
+- **Cross-device write exclusion.** Storage, not only the host, must serialize
+  successful writes to one shared remote state. The backend provides an atomic
+  compare-and-set against the expected remote state, including expected absence,
+  or an equivalent lock. For Git, the conditional update of `refs/heads/main`
+  from exactly the expected tip or expected absence is this lock: one push wins,
+  and the other starts again at fetch. A
+  device-local mutex alone does not satisfy this rule. Every adapter passes the
+  concurrent two-device push contract.
 
 ### Checks on every fetch
 

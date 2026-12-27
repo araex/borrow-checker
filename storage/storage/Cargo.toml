@@ -1,0 +1,9 @@
+[package]
+name = "storage"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "BorrowChecker storage API and reference in-memory adapter"
+
+[dependencies]
+sha2 = "0.10"

@@ -1,0 +1,31 @@
+{
+  "at": "2026-12-27T09:15:30Z",
+  "by": "11111111-1111-4111-8111-111111111111",
+  "corrects": "0a0b0c0d-0000-4000-8000-000000000008",
+  "id": "0a0b0c0d-0000-4000-8000-000000000001",
+  "payload": {
+    "expense": {
+      "amount": "12.5",
+      "emoji": "😀",
+      "flags": true,
+      "note": "line1\nline2 \u0001\u001f \"quoted\" \\ back",
+      "splits": []
+    },
+    "x_future": {
+      "nested": [
+        true,
+        false,
+        {
+          "": "empty key",
+          "é": "e-acute",
+          "�": "U+FFFD. By code point it sorts before the non-BMP key.",
+          "😀": "non-BMP key"
+        }
+      ]
+    }
+  },
+  "previous": [
+    "0a0b0c0d-0000-4000-8000-000000000009"
+  ],
+  "type": "expense.created"
+}

@@ -1,0 +1,48 @@
+{
+  "at": "2026-12-27T10:15:30Z",
+  "by": "11111111-1111-4111-8111-111111111111",
+  "id": "cccccccc-cccc-4ccc-8ccc-ccccccccccc3",
+  "payload": {
+    "expense_id": "55555555-5555-4555-8555-555555555555",
+    "outcome": {
+      "expense": {
+        "amount": "120",
+        "currency": "CHF",
+        "datetime": "2026-12-27T09:00:00Z",
+        "description": "Dinner resolved",
+        "id": "55555555-5555-4555-8555-555555555555",
+        "ledger_id": "44444444-4444-4444-8444-444444444444",
+        "paid_by": "11111111-1111-4111-8111-111111111111",
+        "splits": [
+          {
+            "amount": "20",
+            "entity_id": "11111111-1111-4111-8111-111111111111",
+            "kind": "fixed"
+          },
+          {
+            "entity_id": "22222222-2222-4222-8222-222222222222",
+            "fraction": {
+              "denominator": "2",
+              "numerator": "1"
+            },
+            "kind": "ratio"
+          },
+          {
+            "entity_id": "33333333-3333-4333-8333-333333333333",
+            "fraction": {
+              "denominator": "2",
+              "numerator": "1"
+            },
+            "kind": "ratio"
+          }
+        ]
+      },
+      "kind": "replacement"
+    }
+  },
+  "previous": [
+    "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1",
+    "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbb2"
+  ],
+  "type": "expense.resolved"
+}
