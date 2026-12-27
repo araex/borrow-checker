@@ -586,6 +586,8 @@ mod tests {
                     );
                 }
                 Effect::Render(_) | Effect::Notify(_) => {}
+                // Sync/backend effects are driven by the shell, not these tests.
+                Effect::SyncPull(_) | Effect::SyncPush(_) | Effect::OpenBackend(_) => {}
             }
         }
     }

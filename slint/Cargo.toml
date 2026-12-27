@@ -14,8 +14,10 @@ crate-type = ["cdylib", "rlib"]
 borrowchecker-core = { path = "../core" }
 borrowchecker-storage = { path = "../storage" }
 borrowchecker-storage-json = { path = "../storage-json" }
+borrowchecker-storage-git = { path = "../storage-git" }
 chrono.workspace = true
 crux_core.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
 
@@ -47,6 +49,7 @@ slint = { version = "=1.19.1", default-features = false, features = [
 # Internal Slint crate, pinned to the exact runtime/compiler version so
 # ElementHandle and the generated AppWindow ABI stay in lockstep.
 i-slint-backend-testing = "=1.19.1"
+borrowchecker-storage = { path = "../storage", features = ["testkit"] }
 
 [build-dependencies]
 slint-build.workspace = true

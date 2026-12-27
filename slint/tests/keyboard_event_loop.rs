@@ -7,8 +7,7 @@ use std::task::{Poll, Waker};
 use std::time::Duration;
 
 use borrowchecker_core::{Event, Model};
-use borrowchecker_slint::{AppWindow, FormContext, SharedCore, testing};
-use borrowchecker_storage_json::JsonFile;
+use borrowchecker_slint::{AppWindow, FormContext, SharedCore, SharedStorage, testing};
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
 use slint::ComponentHandle as _;
 use slint::platform::PointerEventButton;
@@ -65,7 +64,7 @@ struct ManagementApp {
     app: AppWindow,
     core: SharedCore,
     context: Rc<RefCell<FormContext>>,
-    _storage: JsonFile,
+    _storage: SharedStorage,
     second: Uuid,
     bo: Uuid,
     cy: Uuid,

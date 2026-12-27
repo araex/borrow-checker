@@ -92,6 +92,6 @@ allowed: no backward-compat layer.
 - [x] storage-json crate (JsonFile moved out, contract suite via testkit)
 - [x] slint adapted: `reducer()` folds via core apply path, `&dyn Storage`/`Arc<dyn Storage>` plumbing, fail-fast prepare
 - [x] storage-git crate on puregit 0.0.2 (`repo`/`sync`/`transport`/`creds`): bare repo of `changes/<change_id>.json`, union-merge pull, FF-checked push, pending from remote-tracking ref, session sidecar; contract + two-device sync + git-CLI interop tests all green
-- [ ] core: sync flow pull→push with `PushRejected` retry, storage-less boot/setup events
-- [ ] slint: `BackendConfig` + app-state, `open_storage()`, setup screen
-- [ ] workspace green
+- [x] core: sync flow pull→push with `PushRejected` retry (`SyncPulled`/`SyncPushed` events, `data.synced` recorded), storage-less boot + `BackendSetup` screen with `OpenBackend` effect round trip
+- [x] slint: `config.rs` (`BackendConfig` tagged enum `{"backend","backend_config"}`, app-state file 0600, `BORROWCHECKER_CONFIG` override, `open_storage()` factory, repo dir `repos/<hash(url)>/`), `SharedStorage` slot swapped on `OpenBackend` (export→import on switch), setup page in `app.slint`, sync effects wired in dispatch
+- [x] workspace green (228 tests)
