@@ -139,12 +139,7 @@ pub fn backend_config_from_setup(
             // wiped on reboot — and inside a Flatpak sandbox — which would lose
             // all state. Persistent on desktop and under ~/.var/app/<id>/data
             // in a Flatpak.
-            let base = std::env::var_os("XDG_DATA_HOME")
-                .map(PathBuf::from)
-                .or_else(|| {
-                    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share"))
-                })
-                .unwrap_or_else(std::env::temp_dir);
+            let base = json_state_base(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"));
             Ok(BackendConfig::Json(JsonBackendConfig {
                 path: base.join("borrowchecker").join("state.json"),
             }))
@@ -153,11 +148,40 @@ pub fn backend_config_from_setup(
     }
 }
 
+/// Base directory for the default JSON state file: `$XDG_DATA_HOME`, else
+/// `~/.local/share`, else the temp dir. Pure so tests don't touch the env.
+fn json_state_base(
+    xdg_data_home: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> PathBuf {
+    xdg_data_home
+        .map(PathBuf::from)
+        .or_else(|| home.map(|h| PathBuf::from(h).join(".local").join("share")))
+        .unwrap_or_else(std::env::temp_dir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use borrowchecker_storage::testing as storage_testing;
     use uuid::Uuid;
+
+    #[test]
+    #[test]
+    fn json_state_base_prefers_xdg_data_home_and_is_persistent() {
+        use std::ffi::OsString;
+        let base = json_state_base(
+            Some(OsString::from("/run/user/1000/app-data")),
+            Some(OsString::from("/home/u")),
+        );
+        assert_eq!(base, PathBuf::from("/run/user/1000/app-data"));
+        // HOME fallback: ~/.local/share, never the tmpfs runtime dir
+        let base = json_state_base(None, Some(OsString::from("/home/u")));
+        assert_eq!(base, PathBuf::from("/home/u/.local/share"));
+        // last resort: temp dir (Android e2e seeding relies on this)
+        let base = json_state_base(None, None);
+        assert_eq!(base, std::env::temp_dir());
+    }
 
     #[test]
     fn setup_fields_build_a_git_config_with_hashed_repo_dir() {

@@ -116,5 +116,6 @@ jobs:
         run: |
           sed -e "s|^        url: https://github.com/araex/borrow-checker.git|        url: file://${GITHUB_WORKSPACE}|" \
               -e "s|^        commit: .*|        commit: ${GITHUB_SHA}|" \
+              -e "s|^      - cargo-sources.json|      - ${GITHUB_WORKSPACE}/flathub/cargo-sources.json|" \
               flathub/io.github.araex.BorrowChecker.yml > /tmp/manifest-ci.yml
           flatpak-builder --user --force-clean build/flatpak-ci /tmp/manifest-ci.yml

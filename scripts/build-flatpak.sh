@@ -36,8 +36,12 @@ flatpak install --user -y flathub \
 
 # --- local manifest variant: file:// source at HEAD -------------------------
 SHA=$(git rev-parse HEAD)
+# NOTE: the `- cargo-sources.json` string source resolves relative to the
+# manifest file's directory, so the local variant (in build/) needs an
+# absolute path.
 sed -e "s|^        url: https://github.com/araex/borrow-checker.git|        url: $REPO_URL|" \
     -e "s|^        commit: .*|        commit: $SHA|" \
+    -e "s|^      - cargo-sources.json|      - $PWD/flathub/cargo-sources.json|" \
     "$MANIFEST" > "$LOCAL_MANIFEST"
 
 # --- build + install per-user ------------------------------------------------
