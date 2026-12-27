@@ -1,9 +1,16 @@
 # Git storage adapter + pluggable backends — design
 
-**Status: decided (grilled & confirmed), implementation in progress on `feat/git-storage-adapter`.**
-Branch: `feat/git-storage-adapter`. Supersedes the single-backend MVP wiring
-(`persist::storage()` returning a hardcoded `JsonFile`). Breaking changes are
-allowed: no backward-compat layer.
+**Status: implemented on `feat/git-storage-adapter`, workspace green (228 tests, 0 warnings).**
+Branch: `feat/git-storage-adapter` (5 commits). Supersedes the single-backend MVP
+wiring. Breaking changes were allowed: no backward-compat layer, format v2.
+
+## Open TODOs
+
+- Credential helper / Android Keystore bridge (secrets currently plaintext in the
+  0600 app-state file; never in repo/export).
+- Android app-private dirs for app-state/repos via the activity context.
+- Emulator e2e for the setup screen and two-device sync.
+- In-backend snapshot caching if replay-on-load ever gets slow (contract unchanged).
 
 ## Decisions (confirmed)
 
@@ -94,4 +101,16 @@ allowed: no backward-compat layer.
 - [x] storage-git crate on puregit 0.0.2 (`repo`/`sync`/`transport`/`creds`): bare repo of `changes/<change_id>.json`, union-merge pull, FF-checked push, pending from remote-tracking ref, session sidecar; contract + two-device sync + git-CLI interop tests all green
 - [x] core: sync flow pull→push with `PushRejected` retry (`SyncPulled`/`SyncPushed` events, `data.synced` recorded), storage-less boot + `BackendSetup` screen with `OpenBackend` effect round trip
 - [x] slint: `config.rs` (`BackendConfig` tagged enum `{"backend","backend_config"}`, app-state file 0600, `BORROWCHECKER_CONFIG` override, `open_storage()` factory, repo dir `repos/<hash(url)>/`), `SharedStorage` slot swapped on `OpenBackend` (export→import on switch), setup page in `app.slint`, sync effects wired in dispatch
-- [x] workspace green (228 tests)
+- [x] workspace green (228 tests, 0 warnings)
+
+## Crate map
+
+```
+storage/         borrowchecker-storage: trait, types, adapter_ops, Memory, testkit
+storage-json/    borrowchecker-storage-json: JsonFile (single-file event log)
+storage-git/     borrowchecker-storage-git: puregit bare-repo adapter
+                 src/{lib,repo,sync,transport,creds}.rs + tests/{contract,sync,interop}.rs
+core/            single apply path (apply_domain_event), Model::replay, sync flow, BackendSetup
+slint/           src/config.rs (BackendConfig + app-state + factory), persist.rs (reducer,
+                 dyn Storage glue), app.slint backend-setup page
+```
