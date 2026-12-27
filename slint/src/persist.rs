@@ -6,6 +6,7 @@
 //! the adapter from the history through [`reducer`], which folds events into a
 //! [`Model`] via the core's single apply path.
 
+#[cfg(test)]
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -15,6 +16,7 @@ use borrowchecker_storage::{
     Change, HistoryEntry, HistoryScope, LookupOutcome, Reducer, Storage, StorageError,
     VersionedState,
 };
+#[cfg(test)]
 use borrowchecker_storage_json::JsonFile;
 #[cfg(test)]
 use uuid::Uuid;
@@ -54,14 +56,14 @@ pub fn envelope_from_entry(e: &HistoryEntry) -> Result<EventEnvelope, String> {
     })
 }
 
-/// The default local backend used by the app: a [`JsonFile`] in
-/// `$XDG_RUNTIME_DIR/borrowchecker/state.json` (falls back to the system temp
-/// dir when `XDG_RUNTIME_DIR` is unset).
-pub fn storage() -> JsonFile {
+/// The default local backend path: `$XDG_RUNTIME_DIR/borrowchecker/state.json`
+/// (falls back to the system temp dir when `XDG_RUNTIME_DIR` is unset).
+#[cfg(test)]
+pub fn default_json_path() -> PathBuf {
     let base = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    JsonFile::open(base.join("borrowchecker").join("state.json"), reducer())
+    base.join("borrowchecker").join("state.json")
 }
 
 /// Load the full persisted model from the backend (lenient: any problem → `None`).

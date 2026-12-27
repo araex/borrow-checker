@@ -18,9 +18,7 @@ use borrowchecker_storage::{
     Change, Document, HistoryEntry, HistoryScope, LookupOutcome, PullResult, PushResult, Reducer,
     Storage, StorageError, VersionedState,
 };
-use puregit::object::{FileMode, ObjectType, Signature};
-use puregit::refs::Reference;
-use puregit::tree_builder::write_tree_from_entries;
+use puregit::object::Signature;
 use puregit::Repository;
 
 use creds::RemoteCredentials;
@@ -178,7 +176,7 @@ impl Storage for GitStorage {
             by_change.entry(entry.change_id).or_default().push(entry.clone());
         }
 
-        let mut repo = self.repo.lock().expect("git storage lock");
+        let repo = self.repo.lock().expect("git storage lock");
         let author = self.author();
         let branch = self.config.branch.clone();
         // One commit per imported change, in the document's change order.
