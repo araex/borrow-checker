@@ -5,6 +5,14 @@ import {
     SettingsMemberItem, SplitSegment, StagedPersonItem
 } from "model.slint";
 
+// Focus rings are a keyboard affordance: they appear once the user navigates or
+// types with a keyboard and disappear again on the next pointer press. Focus the
+// app hands back after a flow (e.g. returning to the group chooser) inherits the
+// last input, so touch users never see a permanent ring.
+export global Input {
+    in-out property <bool> keyboard: false;
+}
+
 component Body inherits Text {
     font-size: 14px;
     color: Colors.ink;
@@ -82,7 +90,8 @@ component Target inherits Rectangle {
     accessible-enabled: root.enabled;
     accessible-action-default => { if root.enabled { root.clicked(); } }
     out property <bool> pressed: touch.pressed;
-    out property <bool> hovered: touch.has-hover || keys.has-focus;
+    out property <bool> focused: keys.has-focus && Input.keyboard;
+    out property <bool> hovered: touch.has-hover || root.focused;
     forward-focus: keys;
     public function request-focus() {
         if root.enabled {
@@ -96,7 +105,16 @@ component Target inherits Rectangle {
     }
     keys := FocusScope {
         enabled: root.enabled;
+        focus-gained(reason) => {
+            if reason == FocusReason.tab-navigation {
+                Input.keyboard = true;
+            }
+            if reason == FocusReason.pointer-click {
+                Input.keyboard = false;
+            }
+        }
         key-pressed(event) => {
+            Input.keyboard = true;
             if root.enabled && (event.text == Key.Space || event.text == Key.Return) {
                 root.clicked();
                 return accept;
@@ -107,11 +125,12 @@ component Target inherits Rectangle {
     touch := TouchArea {
         enabled: root.enabled;
         mouse-cursor: pointer;
+        pointer-event(event) => { Input.keyboard = false; }
         clicked => { if root.enabled { root.clicked(); } }
     }
     Rectangle {
         width: 100%; height: 100%;
-        border-width: keys.has-focus ? 2px : 0px;
+        border-width: root.focused ? 2px : 0px;
         border-color: Colors.focus;
         border-radius: Metrics.radius-card;
         accessible-role: none;

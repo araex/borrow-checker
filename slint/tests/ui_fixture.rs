@@ -2620,6 +2620,43 @@ fn group_chooser_is_content_sized_and_clears_sync() {
 }
 
 #[test]
+fn focus_ring_is_shown_for_keyboard_input_only() {
+    i_slint_backend_testing::init_no_event_loop();
+    let app = fixture("home.json");
+    assert!(
+        !app.global::<borrowchecker_slint::Input>().get_keyboard(),
+        "focus ring visible before any input"
+    );
+
+    // Touch: tapping, then focus handed back programmatically, shows no ring.
+    click(&button(&app, "Choose group: Home group"));
+    app.set_focus_target("group-chooser".into());
+    app.set_focus_generation(app.get_focus_generation() + 1);
+    assert!(
+        !app.global::<borrowchecker_slint::Input>().get_keyboard(),
+        "tap must not show the focus ring"
+    );
+
+    // Keyboard: Tab navigation shows the ring...
+    app.set_sheet("".into());
+    app.window()
+        .dispatch_event(slint::platform::WindowEvent::KeyPressed { text: "\t".into() });
+    app.window()
+        .dispatch_event(slint::platform::WindowEvent::KeyReleased { text: "\t".into() });
+    assert!(
+        app.global::<borrowchecker_slint::Input>().get_keyboard(),
+        "keyboard navigation must show the focus ring"
+    );
+
+    // ...until the next pointer press.
+    click(&button(&app, "Sync"));
+    assert!(
+        !app.global::<borrowchecker_slint::Input>().get_keyboard(),
+        "pointer press must hide the focus ring"
+    );
+}
+
+#[test]
 fn duplicate_person_offers_select_existing_in_creation_and_settings() {
     i_slint_backend_testing::init_no_event_loop();
     {
