@@ -405,6 +405,8 @@ pub enum RecoveryAction {
 pub struct BackendSetupVm {
     pub backend: String,
     pub remote_url: String,
+    pub secret: String,
+    pub passphrase: String,
     pub error: Option<String>,
     pub busy: bool,
 }
@@ -1865,6 +1867,8 @@ pub fn build(model: &Model) -> ViewModel {
         setup: BackendSetupVm {
             backend: model.session.setup_backend.clone(),
             remote_url: model.session.setup_remote_url.clone(),
+            secret: model.session.setup_secret.clone(),
+            passphrase: model.session.setup_passphrase.clone(),
             error: model.session.setup_error.clone(),
             busy: model.session.setup_busy,
         },

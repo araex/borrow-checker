@@ -576,6 +576,8 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
         vm.setup.backend.as_str()
     }));
     ui.set_setup_remote_url(ss(&vm.setup.remote_url));
+    ui.set_setup_secret(ss(&vm.setup.secret));
+    ui.set_setup_passphrase(ss(&vm.setup.passphrase));
     ui.set_setup_error(ss(vm.setup.error.clone().unwrap_or_default()));
     ui.set_setup_busy(vm.setup.busy);
     let recovery_visible = vm.recovery_action.is_some()
@@ -1071,12 +1073,11 @@ fn handle_open_backend(
             .get("backend")
             .and_then(|v| v.as_str())
             .unwrap_or("git");
-        let remote_url = config_value
+        let raw_backend_config = config_value
             .get("backend_config")
-            .and_then(|c| c.get("remote_url"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let parsed = config::backend_config_from_setup(backend_kind, remote_url)?;
+            .cloned()
+            .unwrap_or(serde_json::json!({}));
+        let parsed = config::backend_config_from_setup(backend_kind, &raw_backend_config)?;
         // Switching backends: carry all data over via export/import.
         if let Some(old) = shared.borrow().clone() {
             let exported = old.export().map_err(|e| e.to_string())?;
@@ -1754,6 +1755,8 @@ fn wire_callbacks(
     wire!(on_sync_clicked, (), { Event::Sync });
     wire!(on_setup_backend_changed, (kind), { Event::SetSetupBackendKind(kind.to_string()) });
     wire!(on_setup_remote_url_changed, (text), { Event::SetSetupRemoteUrl(text.to_string()) });
+    wire!(on_setup_secret_changed, (text), { Event::SetSetupSecret(text.to_string()) });
+    wire!(on_setup_passphrase_changed, (text), { Event::SetSetupPassphrase(text.to_string()) });
     wire!(on_submit_backend_setup, (), { Event::SubmitBackendSetup });
     wire!(on_resume_draft_clicked, (), { Event::ResumeDraft });
     wire!(on_save_clicked, (), { Event::SubmitExpense });
