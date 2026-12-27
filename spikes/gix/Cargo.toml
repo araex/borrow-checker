@@ -9,6 +9,9 @@ description = "Backend on gix for the Git library spike"
 spike-common = { path = "../common" }
 gix = { version = "0.91", features = ["blocking-network-client"] }
 
+[dev-dependencies]
+tempfile = "3.27"
+
 [[bin]]
 name = "spike-gix"
 path = "src/main.rs"

@@ -307,27 +307,26 @@ mod tests {
 
     type TestResult<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-    struct TestDir(PathBuf);
+    /// An exclusively allocated test directory, removed when dropped. The
+    /// guard owns only the directory tempfile allocated; pre-existing data in
+    /// the shared temporary directory is never touched.
+    struct TestDir {
+        path: PathBuf,
+        _guard: tempfile::TempDir,
+    }
 
     impl TestDir {
         fn new() -> TestResult<Self> {
-            let nonce = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_nanos();
-            let path = std::env::temp_dir()
-                .join(format!("spike-gix-local-{}-{nonce}", std::process::id()));
-            std::fs::create_dir(&path)?;
-            Ok(Self(path))
+            let guard = tempfile::TempDir::new()?;
+            let path = guard.path().to_path_buf();
+            Ok(Self {
+                path,
+                _guard: guard,
+            })
         }
 
         fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TestDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            &self.path
         }
     }
 

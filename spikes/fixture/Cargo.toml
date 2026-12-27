@@ -12,6 +12,9 @@ russh = "=0.67.1"
 spike-common = { path = "../common" }
 tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "sync"] }
 
+[dev-dependencies]
+tempfile = "3.27"
+
 [[bin]]
 name = "spike-fixture"
 path = "src/main.rs"

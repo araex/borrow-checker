@@ -14,6 +14,7 @@ A Cargo workspace at the root of the repository:
 | `spikes/common` | Host and target | The probes, written once, and the small backend trait they use. |
 | `spikes/git2` | Host and target | A backend on `git2`. |
 | `spikes/gix` | Host and target | A backend on `gix`. |
+| `spikes/puregit` | Host and target | A backend on `puregit` 0.0.2. Added for the second decision, see below. |
 
 The fixture and the candidates are separate processes. A candidate never
 contains server code. The candidates get an endpoint and a fixture ID.
@@ -52,8 +53,9 @@ experiment. It is not proof that no other implementation exists.
 | 6 | Local ref moves only from an expected commit | The candidate uses a conditional update of the library, not a read followed by a write. From the expected commit it succeeds. From another commit it fails and changes nothing. From an absent ref it creates the ref. Over an existing ref it fails. |
 | 7 | Sync to disk in order | The candidate runs one sequence: objects, a config entry, a ref, a second ref, the removal of the first ref, the removal of the config entry. After each step it stops until every file it changed and the directory of every entry it changed are synced to disk. A removed entry needs its directory synced, and any file that the removal changed. It reports how: by an option of the library, or by the adapter syncing them. An option of the library counts only when the spike shows that it covers the file and the directory. Otherwise the step is "not shown". A step with neither is a fail. A power loss is not tested here. That stays in the hardening tests. |
 | 8 | Free disk space | The free bytes can be read at the directory of the bare repository, before a fetch. |
-| 9 | Counts after a fetch | A fixture with one merge commit, a commit that changes only a root file, one event that is local but not accepted, and an accepted remote tip. The probe states the expected counts with and without the accepted tip. They come from reachability and from the difference of the trees, not from transfer statistics. |
+| 9 | Counts after a fetch | A fixture with one merge commit, a commit that changes only a root file, event-file changes, and an accepted remote tip. The probe states the expected counts with and without the accepted tip. They come from reachability and from the difference of the trees, not from transfer statistics. It does not build a separate local log with a pending event; the deletion-counting limitation is listed below. |
 | 10 | Reproducible build | Per target: a release build with locked inputs, from two clean build directories at different paths. The stripped client artifacts have the same SHA-256. |
+| 11 | HTTPS: the certificate of the server is checked | A known public repository returns its expected ref and a valid object ID over HTTPS. A server whose certificate is not trusted, with a token offered, produces a certificate-specific rejection after reaching the intended TCP endpoint. It answers no HTTP request and receives no token; generic handshake, connectivity and protocol errors do not count. The runner proves the connection, request and Authorization counters with a positive control. A redirect to another server with a valid certificate is not tried. |
 
 ### Probe 5: the seven cases
 
@@ -87,6 +89,12 @@ the push alone is not enough.
 - A lost reply to a push, and a power loss.
 - The acceptance matrix of the protocol.
 - The app sandbox on Android, and Flatpak on Linux.
+- Arbitrary non-cooperating same-user filesystem swaps. The accepted boundary
+  is cooperating Git writers plus accidental replacement and tamper detection:
+  Git lockfiles and descriptor identity are checked before destructive steps,
+  and observed tampering is reported. Check-then-act is not atomic against a
+  writer that ignores those locks, and post-operation checks cannot roll back a
+  completed deletion.
 
 ## Platforms
 
@@ -135,16 +143,119 @@ platform that counts.
 (a) The Android results for `git2` were taken with `OPENSSL_armcap=0` set.
 Without that variable, its client does not start on the emulator.
 
-### How each platform was run
+## Third candidate: `puregit`
 
-| Platform | Where | Without `OPENSSL_armcap` |
+`origin/rewrite` built its Git adapter on `puregit` 0.0.2, a library in pure
+Rust with no C dependency. The original SSH probes ran against it on all three
+platforms on 2026-12-27. The current client, including probe 11, was rerun on
+the development machine only.
+
+| # | Probe | `puregit`, dev machine | `puregit`, Android API 33 | `puregit`, Linux |
+|---|---|---|---|---|
+| 1 | Host key before authentication | fail | fail | fail |
+| 2 | Key from memory | fail | fail | fail |
+| 3 | One URL for fetch and push | pass | pass | pass |
+| 4 | Push by object ID | pass | pass | pass |
+| 5 | Exact confirmation by the remote | pass | pass | pass |
+| 6 | Local ref from an expected commit | fail | fail | fail |
+| 7 | Sync to disk in order | pass | pass | pass |
+| 8 | Free disk space | pass | pass | pass |
+| 9 | Counts after a fetch | pass | pass | pass |
+| 10 | Reproducible build (historical binary) | not a release target: different | pass | pass |
+| 11 | HTTPS certificate checked | fail | not run | not run |
+
+The tables are in `results/spike-puregit-*.md`. A run of this candidate alone
+is started with `SPIKE_CANDIDATES=spike-puregit python3 spikes/run.py <platform>`.
+The Android, Linux and reproducibility tables are historical pre-HTTPS runs:
+their binaries predate probe 11 and the current dependency feature set. They
+are not evidence for the current client. Probe 11 has only a development-machine
+result; the current result and its controls are in `spike-puregit-local.md`.
+
+Candidate exit 0 means a complete all-pass run, 1 means a complete run with a
+probe failure, and 2 means incomplete or infrastructure failure. The Python
+runner independently checks exact probe rows, verdicts, exit-code consistency,
+child health and HTTPS handler errors. Incomplete evidence uses an
+`infrastructure-failure` filename and never replaces a complete table. A run
+with no public HTTPS control exited 2 and is saved as
+`results/spike-puregit-local-only-11-tag-missing-public--infrastructure-failure.md`.
+Empty-ref and plain-HTTP configurations also exited 2, preserved separately as
+`results/spike-puregit-local-only-11-tag-empty-ref--infrastructure-failure.md`
+and
+`results/spike-puregit-local-only-11-tag-plain-http--infrastructure-failure.md`.
+`SPIKE_RESULT_TAG` keeps those control artifacts distinct. Two further local
+controls were observed but not preserved as tagged artifacts: OPTIONS with
+Authorization was counted once with `handler_errors=0`, and killing the HTTPS
+child forced exit 2 with an infrastructure-only filename.
+
+Runner regression tests: `python3 spikes/tests/test_run_regressions.py` from
+the repository root. They import `spikes/run.py` as a module and use mocks, a
+mock `adb`, and local temporary directories; no emulator, device, or Docker is
+involved. One test performs a real host `cargo` build of a tiny
+dependency-free fixture. `SPIKE_TEST_SCRATCH` overrides the scratch directory
+and `CARGO` the cargo binary used by that test.
+
+Each run creates an exclusively owned temporary root for fixture data, candidate
+HOME and repro builds; cleanup never recursively deletes an unowned path.
+Setup and launch failures, fixture control errors, invalid control configuration,
+and per-candidate child or handler failures are infrastructure, not candidate
+failures. Health is checked after every candidate so a later reset cannot erase
+an earlier error. Infrastructure artifacts include the reasons and any partial
+candidate output.
+
+- **Probe 1.** `SshTransport` checks the key of the server against
+  `$HOME/.ssh/known_hosts` and has no callback. The backend wrote the pinned
+  key into that file, in the owned home directory the runner made. Symlinked
+  HOME, `.ssh` and `known_hosts` paths are rejected. A changed key was refused
+  before any authentication. The client cannot see a key before it is pinned,
+  so nobody can be asked at a first contact.
+- **Probe 2.** `SshTransport::with_key` takes a file path. The backend writes
+  the key to an exclusively created `NamedTempFile` with mode 0600 for each
+  connection. The behavioral control authenticated with the fresh key, offered
+  the wrong key once with a matching recorded fingerprint, and saw no verified
+  wrong-key authentication or Git command. Fingerprint count must equal the
+  offer count. The probe still fails because the key path uses a file.
+- **Probe 6.** The library has no conditional update of a ref. The backend
+  compares under a lock file of its own. The six updates behaved as expected
+  and the result does not count. Cleanup is disarmed after a rename so it
+  cannot remove another writer's lock. Deletion rejects every ref present in
+  `packed-refs` and holds `packed-refs.lock` through checking and unlinking, so
+  a packed value cannot reappear.
+- **Probe 5.** The backend compares the advertised tip with the expected one
+  and builds the update from the protocol parts of the library. It negotiates
+  report-status v1 and requires one unambiguous unpack and branch result;
+  incomplete or contradictory evidence after sending is `Uncertain`. Case g
+  also requires the fixture to record the exact A-to-C update. `client::push`
+  of the library is not used: a control with remote B and expected A showed
+  that it applies C from the unexpected tip.
+- **Android, historical binary.** The client started without
+  `OPENSSL_armcap` and needed `libdl.so` and `libc.so`. The current client has
+  not been rerun on Android.
+- **HTTPS, current local result: fail.** The earlier pass is withdrawn. An
+  independent `git ls-remote` found `refs/heads/master` at
+  `7fd1a60b01f91b314f59955a4e4d4e80d8edf11d` in the public control repository,
+  but `puregit` returned an empty advertisement. GitHub sends a service banner
+  before `version 2`; the library's v2 parser rejects that ordering and its
+  dumb-HTTP fallback turns the body into an empty result. The untrusted server
+  saw one TCP connection and answered no HTTP request and no token, but the
+  client returned generic `HandshakeFailure`, not a certificate-specific
+  error. That does not prove certificate checking. The runner's positive
+  control proved the connection, request and Authorization counters. A
+  separate plain-HTTP configuration was rejected as infrastructure in
+  `results/spike-puregit-local-only-11-tag-plain-http--infrastructure-failure.md`.
+- **git2 HTTPS.** An earlier run failed because that build had no TLS stream.
+  It was not investigated and has not been rerun with the current probe.
+
+### How each historical platform run was made
+
+| Platform | Where | Startup without `OPENSSL_armcap` |
 |---|---|---|
-| Development machine | macOS on Apple silicon, Rust 1.101.0 | Not used. The probes ran without it. |
-| Android API 33 | Emulator `BorrowChecker_API_33`, arm64-v8a, the shell user, Rust 1.101.0, NDK 30.0.16248370 | The client crashes at startup. The probes ran with `OPENSSL_armcap=0`. |
-| Linux | Container `debian:trixie-slim`, linux/aarch64, built in `rust:1.100.1`. No `git` and no `ssh` in the container | The client starts. The probes ran without it. |
+| Development machine | macOS on Apple silicon, Rust 1.101.0 | Not used. The original SSH probes ran without it. |
+| Android API 33 | Emulator `BorrowChecker_API_33`, arm64-v8a, the shell user, Rust 1.101.0, NDK 30.0.16248370 | The recorded startup check said yes. The original SSH probes ran with `OPENSSL_armcap=0`. |
+| Linux | Container `debian:trixie-slim`, linux/aarch64, built in `rust:1.100.1`. No `git` and no `ssh` in the container | The client started. The original SSH probes ran without it. |
 
-- The Android column holds results for the configuration with
-  `OPENSSL_armcap=0`. They do not show that the client starts without it.
+- These rows describe the earlier binaries, not the current HTTPS-capable
+  client. Android and Linux have not been rerun since probe 11 and the feature
+  changes were added.
 - Rust 1.100.1 was used on Linux because no image for 1.101 existed.
 - The control with the `git` command for probe 3 ran on the development
   machine and reached the decoy 6 of 6 times. Android and the Linux container
@@ -198,7 +309,8 @@ an illegal instruction. The trace is in `results/android-startup-crash.md`.
   call the SVE instruction with no guard.
 - The emulator reports `sve2` in `/proc/cpuinfo`. The emulator `bc-test` with
   the same image reports the same.
-- With `OPENSSL_armcap=0` set, the client starts and passes every probe.
+- With `OPENSSL_armcap=0` set, the `git2` client started and passed the nine
+  probes of the original spike. Probe 11 did not exist in that run.
 - Not shown: whether a device does this. A device must be tested before a
   release. If it does, the app has to set `OPENSSL_armcap` before OpenSSL
   starts, or OpenSSL has to be built without that detection.
@@ -214,11 +326,15 @@ an illegal instruction. The trace is in `results/android-startup-crash.md`.
   does not build a separate local log with a pending event. The fixture holds
   five commits and three events. The expected counts are 5 and 3 without a
   baseline, 3 and 2 from the accepted tip, and 0 and 0 from the fetched tip.
-  The git2 backend counts a path that exists only on one side as a new event.
-  The protocol counts only paths in the fetched tree. That difference must be
-  settled before the counting code is reused.
+  The `git2` and `puregit` backends count a path that exists on only one side,
+  including a deleted path, as a new event. The protocol counts only paths in
+  the fetched tree. That difference must be settled before the counting code is
+  reused.
 
-## Decision
+## Original two-candidate decision (historical)
+
+These rules and this outcome cover the original `git2`/`gix` comparison. They
+do not include the later `puregit` candidate or probe 11.
 
 The platforms that count are Android API 33 and Linux.
 
@@ -240,9 +356,19 @@ The fixture and its dependencies are never counted.
 
 - `gix` does not qualify. On Android and on Linux, probes 1, 2, 3, 4, 5 and 9
   failed for it.
-- `git2` qualifies on Linux. It qualifies on Android in the configuration
-  with `OPENSSL_armcap=0`. Without that variable its client does not start on
-  the emulator.
-- By rule 2, the spike selects `git2`. The decision is in
-  [technology-decisions.md](../docs/technology-decisions.md), section D6. The
-  startup crash on the emulator is open there.
+- `git2` qualified on Linux under the original rules. It qualified on Android
+  in the configuration with `OPENSSL_armcap=0`. Without that variable its
+  client did not start on the emulator.
+- By rule 2, the original spike selected `git2`. That outcome is historical.
+
+## Later owner decision: `puregit`
+
+On 2026-12-27 the owner selected `puregit` 0.0.2 as it is, including its own
+SSH transport, despite probes 1, 2 and 6 failing. The accepted consequences
+are an app-written `known_hosts` file under an app-owned `HOME`, the complete
+server public key and its verified fingerprint in the QR invitation instead of
+a first-contact prompt, a temporary private-key file for each connection, and
+recognition of changed host keys and refused logins from library error text. HTTPS with a token is
+offered next to SSH and recommended with a valid certificate; plain HTTP is
+disabled. This later decision supersedes the original rule-based outcome.
+See [technology-decisions.md](../docs/technology-decisions.md), section D6.

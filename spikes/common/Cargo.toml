@@ -10,3 +10,6 @@ libc = "0.2"
 ssh-key = { version = "0.6", features = ["ed25519", "getrandom", "std"] }
 sha2 = "0.10"
 base64 = "0.22"
+
+[dev-dependencies]
+tempfile = "3.27"

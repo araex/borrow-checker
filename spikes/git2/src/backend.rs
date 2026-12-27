@@ -56,6 +56,19 @@ impl Backend {
     }
 }
 
+fn https_setup_failure(e: impl std::fmt::Display) -> HttpsError {
+    HttpsError::Infrastructure(e.to_string())
+}
+
+fn https_failure(e: git2::Error) -> HttpsError {
+    let message = e.to_string();
+    if e.code() == ErrorCode::Certificate {
+        HttpsError::Certificate(message)
+    } else {
+        HttpsError::Other(message)
+    }
+}
+
 trait GitResultExt<T> {
     fn spike(self) -> Result<T>;
 }
@@ -731,6 +744,55 @@ impl spike_common::Backend for Backend {
         }
     }
 
+    fn https_observe(
+        &self,
+        url: &str,
+        user: Option<&str>,
+        token: Option<&str>,
+    ) -> std::result::Result<Vec<(String, Option<Oid>)>, HttpsError> {
+        // The certificate of the server is left to libgit2, which checks it
+        // against the trust store of the platform before any credentials.
+        // The remote belongs to an exclusively created temporary repository:
+        // git2 registers its TLS streams when a repository is opened. tempfile
+        // removes only the directory it created, after the connection and
+        // repository have been dropped, on success or error.
+        let dir = tempfile::Builder::new()
+            .prefix("spike-git2-https-")
+            .tempdir()
+            .map_err(https_setup_failure)?;
+        let owner = Repository::init_bare(dir.path()).map_err(https_setup_failure)?;
+        let mut remote = isolated_remote(Some(&owner), url).map_err(https_setup_failure)?;
+        let mut callbacks = RemoteCallbacks::new();
+        let user = user.map(str::to_string);
+        let token = token.map(str::to_string);
+        callbacks.credentials(move |_url, _name, allowed| match (&user, &token) {
+            (Some(user), Some(token)) if allowed.is_user_pass_plaintext() => {
+                Cred::userpass_plaintext(user, token)
+            }
+            _ => Err(git2::Error::from_str(
+                "Auth: the server asked for credentials that were not given",
+            )),
+        });
+        let connection = remote
+            .connect_auth(Direction::Fetch, Some(callbacks), None)
+            .map_err(https_failure)?;
+        let heads = connection.list().map_err(https_failure)?;
+        Ok(heads
+            .iter()
+            .map(|head| {
+                let oid = head.oid();
+                (
+                    head.name().to_string(),
+                    if oid.is_zero() {
+                        None
+                    } else {
+                        Some(oid.to_string())
+                    },
+                )
+            })
+            .collect())
+    }
+
     fn key_path(&self) -> &'static str {
         "RemoteCallbacks::credentials calls Cred::ssh_key_from_memory with the supplied OpenSSH private-key bytes and public-key line; no key file, agent, or credential helper is used."
     }
@@ -754,30 +816,24 @@ mod tests {
     use spike_common::Backend as _;
     use std::path::PathBuf;
     use std::process::Output;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
-    struct TestDir(PathBuf);
+    /// An exclusively allocated test directory, removed when dropped. The
+    /// guard owns only the directory tempfile allocated; pre-existing data in
+    /// the shared temporary directory is never touched.
+    struct TestDir {
+        path: PathBuf,
+        _guard: tempfile::TempDir,
+    }
 
     impl TestDir {
         fn new() -> Self {
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let path = std::env::temp_dir().join(format!(
-                "spike-git2-test-{}-{nanos}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            std::fs::create_dir_all(&path).unwrap();
-            TestDir(path)
-        }
-    }
-
-    impl Drop for TestDir {
-        fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.0).ok();
+            let guard = tempfile::TempDir::new()
+                .expect("could not allocate the test directory exclusively");
+            let path = guard.path().to_path_buf();
+            Self {
+                path,
+                _guard: guard,
+            }
         }
     }
 
@@ -821,9 +877,45 @@ mod tests {
     }
 
     #[test]
+    fn https_setup_failures_are_infrastructure() {
+        let missing_tmpdir = std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "the configured TMPDIR does not exist",
+        );
+        assert!(matches!(
+            https_setup_failure(missing_tmpdir),
+            HttpsError::Infrastructure(_)
+        ));
+
+        // A URL which cannot be converted to a C string fails while creating
+        // the isolated remote, before any connection is attempted.
+        let result =
+            Backend::new().https_observe("https://example.invalid/\0/repository", None, None);
+        assert!(matches!(result, Err(HttpsError::Infrastructure(_))));
+    }
+
+    #[test]
+    fn https_transport_classification_uses_the_native_certificate_code() {
+        let certificate = git2::Error::new(
+            ErrorCode::Certificate,
+            ErrorClass::Ssl,
+            "server certificate is invalid",
+        );
+        assert!(matches!(
+            https_failure(certificate),
+            HttpsError::Certificate(_)
+        ));
+
+        for code in [ErrorCode::GenericError, ErrorCode::Auth] {
+            let transport = git2::Error::new(code, ErrorClass::Ssl, "the transport failed");
+            assert!(matches!(https_failure(transport), HttpsError::Other(_)));
+        }
+    }
+
+    #[test]
     fn remote_creation_ignores_repository_url_rewrites() {
         let temp = TestDir::new();
-        let repo_path = temp.0.join("bare");
+        let repo_path = temp.path.join("bare");
         std::fs::create_dir(&repo_path).unwrap();
         let backend = Backend::new();
         backend.init_bare(&repo_path).unwrap();
@@ -845,7 +937,7 @@ mod tests {
     #[test]
     fn local_operations_match_git_cli() {
         let temp = TestDir::new();
-        let repo_path = temp.0.join("bare");
+        let repo_path = temp.path.join("bare");
         std::fs::create_dir(&repo_path).unwrap();
         let backend = Backend::new();
         backend.init_bare(&repo_path).unwrap();

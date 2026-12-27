@@ -1,3 +1,4 @@
+Historical pre-probe-11 run: this row set predates probe 11, and its probe 3 rows predate the host Git controls. The current runner cannot reproduce it. Superseded by the puregit decision (docs/technology-decisions.md, section D6); it is not evidence for the current client.
 
 ### git2 on local
 

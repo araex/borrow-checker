@@ -1,3 +1,5 @@
+Historical pre-probe-11 run: this row set predates probe 11, and its probe 3 rows predate the host Git controls. The current runner cannot reproduce it. Superseded by the puregit decision (docs/technology-decisions.md, section D6); it is not evidence for the current client.
+
 needs:
   	libz.so.1 => /lib/aarch64-linux-gnu/libz.so.1 (0x0000ffffa8640000)
   	libgcc_s.so.1 => /lib/aarch64-linux-gnu/libgcc_s.so.1 (0x0000ffffa8600000)

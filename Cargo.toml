@@ -5,6 +5,7 @@ members = [
     "spikes/fixture",
     "spikes/git2",
     "spikes/gix",
+    "spikes/puregit",
 ]
 
 [workspace.package]

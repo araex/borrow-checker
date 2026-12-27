@@ -1,3 +1,5 @@
+Historical pre-probe-11 run: this row set predates probe 11, and its probe 3 rows predate the host Git controls. The current runner cannot reproduce it. Superseded by the puregit decision (docs/technology-decisions.md, section D6); it is not evidence for the current client.
+
 spike-git2 needs: libz.so libdl.so libc.so. spike-git2 starts without OPENSSL_armcap: no (exit-code 132). The probes ran with `OPENSSL_armcap=0`.
 spike-gix needs: libdl.so libc.so. spike-gix starts without OPENSSL_armcap: yes. The probes ran with `OPENSSL_armcap=0`.
 

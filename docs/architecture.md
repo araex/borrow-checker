@@ -28,7 +28,7 @@ a particular language or framework. A frontend can start with saved examples.
 
 | Request | Result |
 |---|---|
-| Query · `GetLedger(id)` | Expenses, balances by currency, disputes and pending sync status |
+| Query · Group by ID | Expenses, balances by currency, disputes and pending sync status |
 | Query · `ReadHistory(scope)` | Changes with authors, times and before/after values |
 | Command · `CreateExpense(change_id, expense)` | Saved change ID or a structured error |
 | Command · `ResolveExpense(change_id, expense_id, reviewed_ids, outcome)` | Saved change ID or updated versions to review |
@@ -47,36 +47,39 @@ stable so each frontend can explain a problem in its own words.
 
 ## Storage API
 
-Storage keeps an append-only log of [events](spec/events.md). The core folds
-the log into current records each time it loads. Nothing else is stored as
-truth. The API has two capabilities: a log and, once a remote is attached, an
-exchange bound to that log.
+Storage keeps an append-only log of [events](spec/events.md) and a persistent
+storage manifest. Events are the only source of truth for accounting; the core
+folds them into Group records each time it loads. The API has two capabilities:
+a dataset-wide log and, once a remote is attached, an exchange bound to it.
 
 | Capability | Operation | Contract |
 |---|---|---|
-| Log | Load | Return every event, which of them are pending, and a log revision, read at one point in time. |
-| Log | Append | Add events in one step, only if the log revision is current. An event already present with the same content is skipped. The same ID with different content rejects the whole batch. |
-| Exchange | Fetch | Download the remote's events for the log revision the core loaded. The local log does not change. |
-| Exchange | Integrate | Add fetched events to the local log by ID, only if the log is still at that revision. |
-| Exchange | Push | Send the local events the remote is missing. |
+| Log | `load` | Return the reduced state, manifest if initialized, local version and pending event IDs. |
+| Log | `commit` | Atomically save the command-validated change against `expected_version`. Identical complete changes are no-ops; differing content under the same ID rejects the batch. |
+| Exchange | `sync` | Fetch, validate the entire candidate in core, integrate and push conditionally. Report partial progress if a later stage fails. |
 
-Storage unions events by ID. It never decides conflicts or validates domain
-rules; the core does. Pending means local events missing from the last
+Storage checks structure and unions events by ID. It never decides domain
+conflicts or validates financial rules; the core does. Pending means local events missing from the last
 accepted remote tip. Without an accepted remote tip, every local event is
 pending.
 
-Export and import move events through an [events file](spec/events.md#events-file).
+Explicit [Group transfer and dataset backup/restore](spec/events.md#export-and-restore)
+preserve event history; opening a different backend transfers nothing. A
+backend switch is staged: the new backend is opened and its hydration validated
+before the handle is replaced, dataset-specific revision, history and selection
+are reset and old callbacks invalidated, unresolved saves block the switch, and
+credentials never carry over across endpoints.
 The [storage design](storage-design.md) has the details.
 
-The core answers `read_history` from the folded log. Storage has no history
-operation of its own.
+Storage's `read_history` provides shared events by dataset, Group or record
+within a Group. The core turns them into history views.
 
 Device settings and credentials stay local. The core requests device services through the host,
 which returns results or errors tied to the original request.
 
 ## Working in parallel
 
-Start with one shared test case. In an empty ledger Ana pays CHF 12 for
+Start with one shared test case. In a Group with no expenses Ana pays CHF 12 for
 herself and Bo, split equally, while offline. Expect Ana at +6, Bo at −6,
 one history entry and one pending change. After sync only the pending count
 drops to zero.
@@ -86,5 +89,5 @@ drops to zero.
 - **Storage** runs the same [history cases](spec/history.md) against each adapter.
 
 To check that the parts fit, save through one frontend, read through a second,
-then switch storage and repeat. Balances and history must agree without changing
+then explicitly transfer the Group to a different store and repeat. Balances and history must agree without changing
 the core. No particular UI toolkit, transport or file format is required.

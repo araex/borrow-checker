@@ -17,8 +17,8 @@ describe the planned app. Start with the [user flows](user-flows.md) for a tour.
 
 ### OD-1 — How should current state be maintained? (closed)
 
-**Event sourcing** is chosen. The event log is the only stored source of truth.
-The core rebuilds the current records from it on every load. Direct state is
-not stored.
+**Event sourcing** is chosen. The event log is the only stored source of truth
+for Group records. The core rebuilds them on every load. Dataset binding and
+device-local session state are separate from that history.
 
 [Differences from the current app](working/divergences.md) are background notes.

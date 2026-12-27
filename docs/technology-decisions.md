@@ -232,14 +232,17 @@ criteria to pass:
   `Network`, with the cause preserved. Discovery must be authoritative:
   ambiguous or fallback emptiness is `InvalidData` and cannot authorize
   publication or `RemoteRewritten`; HTTPS remains unavailable until reliable.
-- The remote layout, event bytes and export file use our formats: one canonical
-  file per event named by type and event ID, SHA-256 content identity, and the
-  specified events file. Each event carries `change_id`; one commit holds one
+- The remote layout and event bytes use our formats: a storage-only dataset
+  manifest and one canonical file per event named by type and event ID, with
+  SHA-256 content identity. Group export/import and dataset backup/restore are
+  separate. Each event carries `group_id` and `change_id`; one commit holds one
   change and may contain several event files. Each independent input forms
-  complete change groups with shared actor and time. Identical complete-group
+  complete changes with shared Group, actor, time and causal basis. Identical complete-change
   retries are no-ops; different content under one event or change ID is
   `IdConflict`, checked before core validation.
-- Fetched events are validated in core before they are merged. The port starts
+- Fetched events are validated in core before they are merged, with causal
+  closure enforced on the complete candidate regardless of file or time order.
+  The port starts
   from `origin/rewrite` and keeps its equivalent architectural choices.
 
 Current limitations and open evidence:

@@ -8,9 +8,9 @@ label 1:1 as an estimate. Ask the user to accept it explicitly or enter a rate.
 
 ## Settlement optimization
 
-Find the fewest transfers that settle a ledger, separately for each original
+Find the fewest transfers that settle a Group, separately for each original
 currency. Count only [nonzero payable balances](accounting.md#payable-balances).
-Group and ledger sizes are unrestricted.
+Group sizes are unrestricted.
 
 | People | Action |
 |---|---|
@@ -29,26 +29,25 @@ stale results when balances change. [Examples](accounting.md#settlement-optimiza
 
 Check every shared change before saving.
 
-- Entity names are unique within the group and non-empty.
-- Ledger participants belong to the group.
-- Payer and split participants belong to the ledger.
+- Member names are nonempty. Duplicate names are allowed; distinguish members by UUID.
+- Payer and split participants belong to the Group.
 - Expenses have a positive amount, an ISO 4217 currency and complete splits.
 
 On failure show the error and save nothing.
 
 ## QR onboarding
 
-Transfer the group URL and SSH keys to another device by QR code.
+Transfer the storage URL and SSH invitation by QR code. Repository access
+normally exposes every Group there; membership is not access control.
 
 ## Offline-first sync and backends
 
-Once connected to a group, save locally even when offline. On sync, pull remote
-changes and push queued ones. Validate the combined result even after a clean
-merge. Keep all [disputed versions](history.md#expense-conflicts) for review.
-
-Handling conflicts outside expenses, such as duplicate names, remains open.
+Save locally even when offline. On sync, pull remote changes, validate the
+whole dataset before integration and push queued changes. Keep all
+[disputed versions](history.md#expense-conflicts) for review.
 
 ### Backend interface
 
 Git is the primary backend. Every [storage adapter](../architecture.md#storage-api)
-must preserve the same data and history when syncing or switching backends.
+must preserve data and history when syncing or explicitly transferring data.
+Opening another backend does not transfer data.

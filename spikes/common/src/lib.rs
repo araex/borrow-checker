@@ -39,6 +39,70 @@ pub fn err<T, M: std::fmt::Display>(message: M) -> Result<T> {
 
 pub type Result<T> = std::result::Result<T, SpikeError>;
 
+/// Explicit marker carried through the string-based error and evidence types.
+///
+/// Infrastructure errors can be wrapped by a backend or joined into aggregate
+/// probe evidence, so the marker is significant wherever it occurs, not only at
+/// the beginning of a string. Ordinary candidate errors do not get this marker.
+pub const INFRASTRUCTURE_MARKER: &str = "INFRASTRUCTURE: ";
+
+pub fn has_infrastructure_marker(text: &str) -> bool {
+    text.contains(INFRASTRUCTURE_MARKER)
+}
+
+pub fn infrastructure_error(message: impl std::fmt::Display) -> SpikeError {
+    let message = message.to_string();
+    if message.starts_with(INFRASTRUCTURE_MARKER) {
+        SpikeError(message)
+    } else {
+        SpikeError(format!("{INFRASTRUCTURE_MARKER}{message}"))
+    }
+}
+
+pub fn is_infrastructure(error: &SpikeError) -> bool {
+    has_infrastructure_marker(&error.0)
+}
+
+pub fn is_git_environment_variable(name: &std::ffi::OsStr) -> bool {
+    name.to_string_lossy().starts_with("GIT_")
+}
+
+/// Remove inherited Git process state before a candidate or host helper starts.
+/// Probe-specific `GIT_CONFIG_*` values are installed afterwards.
+pub fn remove_git_environment() {
+    let names: Vec<std::ffi::OsString> = std::env::vars_os()
+        .map(|(name, _)| name)
+        .filter(|name| is_git_environment_variable(name))
+        .collect();
+    for name in names {
+        std::env::remove_var(name);
+    }
+}
+
+/// Why an HTTPS observation failed. Certificate rejection is distinct from
+/// connectivity, protocol and unsupported-transport failures so a probe cannot
+/// turn an arbitrary error into evidence that a certificate was checked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HttpsError {
+    Certificate(String),
+    Other(String),
+    NotShown(String),
+    /// The observation could not be set up or the fixture is unhealthy.
+    /// This is not evidence about the candidate's certificate checking.
+    Infrastructure(String),
+}
+
+impl std::fmt::Display for HttpsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HttpsError::Certificate(message)
+            | HttpsError::Other(message)
+            | HttpsError::NotShown(message)
+            | HttpsError::Infrastructure(message) => f.write_str(message),
+        }
+    }
+}
+
 /// Where the fixture listens, and which repository it serves.
 #[derive(Clone, Debug)]
 pub struct Endpoint {
@@ -111,6 +175,21 @@ pub enum PushOutcome {
     HostKeyChanged,
     Cancelled,
     Uncertain(String),
+}
+
+/// Do not let an infrastructure error hidden in an `Ok` push outcome become a
+/// successful candidate observation merely because its variant was expected.
+pub fn preserve_push_infrastructure(outcome: PushOutcome) -> Result<PushOutcome> {
+    let message = match &outcome {
+        PushOutcome::Rejected(message) | PushOutcome::Uncertain(message) => Some(message),
+        _ => None,
+    };
+    if let Some(message) = message.filter(|message| has_infrastructure_marker(message)) {
+        return Err(infrastructure_error(format!(
+            "push outcome contained infrastructure evidence: {message}"
+        )));
+    }
+    Ok(outcome)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -231,6 +310,34 @@ pub trait Backend: Send {
 
     /// How the backend tells `Moved` from `Rejected` after a push.
     fn push_classification(&self) -> &'static str;
+
+    /// Whether the key bytes reach the authentication without a file on the
+    /// way. A backend that writes the key to a file answers `false`, and probe
+    /// 2 is a fail whatever its run showed.
+    fn key_from_memory(&self) -> bool {
+        true
+    }
+
+    /// Lists the refs of a repository over HTTPS. With `user` and `token`,
+    /// both are offered as authentication. The certificate of the server
+    /// must be checked by the library.
+    fn https_observe(
+        &self,
+        _url: &str,
+        _user: Option<&str>,
+        _token: Option<&str>,
+    ) -> std::result::Result<Vec<(String, Option<Oid>)>, HttpsError> {
+        Err(HttpsError::NotShown(
+            "this backend has no HTTPS".to_string(),
+        ))
+    }
+
+    /// Whether the library itself offers the conditional ref update of probe
+    /// 6. A backend that compares under a lock file of its own answers
+    /// `false`, and probe 6 is a fail whatever its run showed.
+    fn conditional_update_in_library(&self) -> bool {
+        true
+    }
 }
 
 /// Fingerprint of a public key line: SHA-256 over the key blob, base64.

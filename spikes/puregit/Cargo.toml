@@ -1,0 +1,26 @@
+[package]
+name = "spike-puregit"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Backend on puregit for the Git library spike"
+
+[dependencies]
+spike-common = { path = "../common" }
+# The same SSH library version puregit 0.0.2 depends on; only std is needed for KnownHosts.
+puressh = { version = "0.1.11", default-features = false, features = ["std"] }
+base64 = "0.22"
+tempfile = "3.27"
+
+# Normal client dependencies keep ssh/http; LocalTransport tests add server below.
+[dependencies.puregit]
+version = "0.0.2"
+features = ["ssh", "http"]
+
+[dev-dependencies.puregit]
+version = "0.0.2"
+features = ["server"]
+
+[[bin]]
+name = "spike-puregit"
+path = "src/main.rs"

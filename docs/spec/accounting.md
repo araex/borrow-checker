@@ -20,7 +20,7 @@ order. Editing the total keeps the split choices and recalculates the shares.
 
 ## Exact balances
 
-Calculate separately for each ledger and original currency.
+Calculate separately for each Group and original currency.
 
 **Balance = expenses paid − own shares + debt paid off − repayments received.**
 
@@ -34,11 +34,11 @@ Use the smallest payment unit, such as CHF 0.01. Round individual shares for
 display to the nearest unit, with ties to even. Mark them as approximate if
 the displayed shares no longer add up.
 
-For ledger balances and suggested transfers, keep the total at zero.
+For Group balances and suggested transfers, keep the total at zero.
 
 1. Express exact balances in payment units. Round down toward negative infinity.
 2. Give one unit each to the largest fractional remainders until the sum is zero.
-   Break ties by ascending entity UUID bytes.
+   Break ties by ascending member UUID bytes.
 3. Accept only positive whole units for payments. Recalculate after each payment.
    When payable balances reach zero, show settled and keep the exact fractions.
 

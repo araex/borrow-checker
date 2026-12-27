@@ -1,6 +1,6 @@
 # Storage design
 
-How BorrowChecker stores and syncs a group's events. The [behavior spec](spec/index.md)
+How BorrowChecker stores and syncs a dataset's Group histories. The [behavior spec](spec/index.md)
 is the source of truth. This document records the storage decisions behind it,
 against requirements R1 to R13 in [technology-decisions.md](technology-decisions.md).
 
@@ -9,12 +9,12 @@ Status: design, not implemented. The exact rules are in the
 
 ## Goals
 
-- The event log is the only source of truth. The core folds it on every load.
+- The event log is the only source of truth for accounting. The core folds it on every load.
   v1 keeps no snapshot cache.
 - Storage unions events by ID. It never decides conflicts or validates domain
   rules.
 - Ship-ready on Android and Linux.
-- Hundreds of events per group. One group per device in v1; several later.
+- Hundreds of events per Group. Several Groups per storage dataset.
 - Writers are trusted. Files are readable JSON, not hand-editable, plaintext.
 
 ## Two capabilities
@@ -23,50 +23,53 @@ A store is built from two capabilities:
 
 | Capability | Holds | Used for |
 |---|---|---|
-| Event log | The group's events on this device | Load and append |
+| Event log | The dataset's events on this device | Load and append |
 | Remote exchange | The remote bound to that log | Fetch, integrate, push |
 
 Both are blocking. The host runs them on a worker thread, one operation at a
 time per store. Nothing in the API assumes a single group per device.
 
-The following trait is a conceptual capability example, not the port's literal
-API. The port keeps the rewrite's `Storage` trait names and `expected_version`
-counter where they are equivalent.
+These are capabilities of the object-safe `Storage` trait, not separate public
+interfaces. The API keeps a monotonic local version and conditional `commit`
+with `expected_version`; Git refs also have their own expected object IDs.
 
-```rust
-pub trait EventLog: Send + Sync {
-    /// All events, which of them are pending, and a log revision,
-    /// read at one point in time.
-    fn load(&self) -> Result<LogSnapshot, StorageError>;
-    /// Atomic and idempotent, conditional on the revision.
-    fn append(&self, revision: &LogRevision, events: &[Envelope]) -> Result<AppendReport, StorageError>;
-}
-```
-
-- `LogRevision` identifies the log as it was when loaded. An append with an
-  older revision fails with `StaleLog` and changes nothing.
-- The same event ID with the same content is a no-op. The same ID with different
-  content rejects the whole batch with `IdConflict`.
-- Each independent input forms complete change groups with shared `by` and
-  `at`. Different complete groups under one `change_id`, or reassignment of an
+- A stale save fails with `VersionMismatch` and changes nothing. Save
+  acknowledgment covers shared history, local session state and the durable
+  operation receipt. Session-only changes create no Git commits or pending
+  entries.
+- An identical complete change is a no-op. Reusing an event or change ID
+  with different content rejects the whole batch with `IdConflict`.
+- Each independent input forms complete changes with shared `group_id`, `by`,
+  `at` and causal `basis`. Different complete changes under one `change_id`, or reassignment of an
   event ID to another change, is `IdConflict` before duplicates are dropped or
-  core is called. Mixed metadata within one group is `InvalidData`.
+  core is called. Mixed metadata within one change is `InvalidData`.
 - Append receives an already command-validated batch from core. Storage repeats
   structural and identity checks but does not call core again; fetch and import
   have their own pre-merge core gates. Incremental batches need no
   `group.created`.
-- Every non-empty log has exactly one `group.created`. An append that would
-  break this is refused with `InvalidData`.
+- Storage checks that every Group represented in a full snapshot or candidate
+  union has exactly one distinct `group.created`. Invalid scope is
+  `InvalidData`. Core validates the causal graph and Group-local actor, member,
+  record, predecessor and correction references, and enforces causal closure on
+  the complete candidate: all causal dependencies must be present regardless of
+  file or time order, and genuinely incomplete history is rejected before
+  integration. Storage's coverage checks are opaque structural checks only,
+  labeled as such. Event and change identities
+  are dataset-wide.
 - An envelope keeps unknown fields with their values. The content identity of
   an event is the hash of the canonical encoding of all its fields, known and
   unknown. It does not depend on spelling or whitespace. This lets a later
   version add fields to new events. Existing events are never extended, because
-  any change alters their identity.
-- A group gets its ID from the app at creation (`group.created`). A remote is
-  attached later and is never the group's identity.
+  any change alters their identity. Canonical bytes are authoritative across
+  all adapters and transfer paths: deep unknown values are kept as exact
+  standalone bytes (Envelope-only persistence with a flat canonical value),
+  never reparsed recursively through `serde_json::Value`.
+- A Group gets its ID from the app at creation (`group.created`). The dataset's
+  persistent UUID is storage metadata, not a Group ID, a credential or part of
+  event content. Repository access normally exposes all Groups in the dataset.
 
-The remote exchange has one operation for each adapter stage below: fetch,
-integrate and push.
+Fetch, integration and push are internal stages of the adapter's public
+`sync()` operation. It calls the injected core reducer before integration.
 
 ## Remote exchange
 
@@ -74,13 +77,17 @@ One sync runs four stages. Every adapter, Git or not, runs the same four.
 
 | Stage | Run by | What happens |
 |---|---|---|
-| 1. Fetch | Adapter | Download the remote tip for the log revision the core loaded. If the log is not at that revision, return `StaleLog`. Run the checks under "Checks on every fetch". Hand the core the checked, deduplicated candidate events. The local log is unchanged. |
+| 1. Fetch | Adapter | Download the remote tip for the selected local revision. Reject a stale revision with `VersionMismatch`. Hand the core the checked, deduplicated candidate events. The local log is unchanged. |
 | 2. Validate | Core | Fold local plus fetched candidates. Accept, or refuse with the core's own reason. |
-| 3. Integrate | Adapter | Build the union of both tips by event and change identity. Move the local log to it and record the fetched tip as accepted, unless the log is no longer at that revision (`StaleLog`). |
+| 3. Integrate | Adapter | Build the union of both tips by event and change identity. Move the local log to it and record the fetched tip as accepted, unless the log is no longer at that revision (`VersionMismatch`). |
 | 4. Push | Adapter | Push the integrated log with the expected remote tip. Read the result for that branch. If the remote moved, start again at fetch, a bounded number of times. If the outcome is unclear, reconcile by event ID and content. |
 
-- **One bound remote.** A store has at most one bound remote. The host binds a
-  remote when the user attaches it. This replaces the previous one. Every
+- **One bound remote.** A store has at most one bound remote. Opening another
+  backend selects its own dataset, not an implicit transfer. A backend switch
+  is staged: the new backend is opened and its hydration validated before the
+  handle is replaced, dataset-specific revision, history and selection are
+  reset and old callbacks invalidated, unresolved saves block the switch, and
+  credentials never carry over across endpoints. Every
   operation of a sync belongs to one binding. The host does not attach a remote
   while a sync runs on that store.
 - **Validation is bound to what was read.** The core's decision covers the
@@ -88,10 +95,9 @@ One sync runs four stages. Every adapter, Git or not, runs the same four.
   the integration result built from them. If the log moved, the core loads
   again and checks its command against the new state before it retries.
 - **Push gate.** Storage checks structure only: paths, event and change
-  identities, shared change metadata, a single group and canonical encoding.
-  The core applies its own rules. How the core
-  handles conflicts outside expenses is [open](spec/features.md#offline-first-sync-and-backends);
-  storage does not block them.
+  identities, shared change metadata, Group scope and canonical encoding.
+  Core validates the whole candidate before integration. A failure can block
+  sync for every Group in the dataset; Group badges only filter pending events.
 - **Accepted remote tip.** The last tip confirmed on the bound remote. After
   integrate it is the fetched tip. After a confirmed push it is the pushed tip.
   It only moves forward. It is dropped when another remote is bound.
@@ -99,7 +105,10 @@ One sync runs four stages. Every adapter, Git or not, runs the same four.
   Without an accepted remote tip, every local event is pending.
 - **Partial sync.** If events were integrated and the push then failed, the
   fetched events stay saved, the fetched tip stays accepted and local events
-  stay pending. The result is `FetchedNotPushed` plus the cause.
+  stay pending. The result is `Ok` with `failure` set to the cause and
+  `pushed` false — success-with-failure, not an error — and the caller
+  hydrates from the retained integration even on failed publication. `pushed`
+  means confirmed delivery of the outgoing events, not an attempted update.
 - **Crash during an integration.** Afterwards the adapter presents the local
   log and the accepted remote tip either as they were before that integration
   or as they were after it. In both cases everything acknowledged before the
@@ -134,74 +143,52 @@ fetched event.
 | Post-download order | Check | Result |
 |---|---|---|
 | 1 | A path, ref, encoding, raw event, snapshot group invariant or shared change metadata breaks the structural rules. Incremental append batches are not snapshots | `InvalidData` |
-| 2 | An accepted tip is no longer an ancestor, or an accepted event is missing or changed | `RemoteRewritten` |
-| 3 | Both sides have events and their group IDs differ | `GroupMismatch` |
-| 4 | A nonempty candidate union has other than exactly one `group.created`, counting each distinct event ID once, regardless of byte equality, for this structural check. An empty union is allowed | `InvalidData`, before identity classification or core |
+| 2 | An accepted tip is no longer an ancestor, an accepted event is missing or changed, or valid source structure no longer contains an accepted manifest | `RemoteRewritten` |
+| 3 | The manifest's valid UUID differs from the expected dataset UUID | `DatasetMismatch` |
+| 4 | A represented Group in the candidate union does not have exactly one distinct creation event ID | `InvalidData`, before identity classification or core |
 | 5 | An event ID has different content or a different `change_id`, or a `change_id` has different complete event groups across the full union | `IdConflict`, before duplicates are dropped or core is called |
 
 Duplicate IDs are recorded without an early identity return, so they cannot
-mask the structural and group checks above.
+mask structural or dataset-binding checks.
 
-- The ancestry check is for Git. An adapter without ancestry checks only that
-  every accepted event is still present, unchanged.
-- After `GroupMismatch`, the adapter stops syncing with that remote. Syncing
+- The ancestry check is for Git. An adapter without ancestry still checks for
+  loss of accepted metadata or event bytes.
+- After `DatasetMismatch`, the adapter stops syncing with that remote. Syncing
   continues only after the user attaches a remote again.
 
-### Attaching a remote
+### Opening or initializing a remote
 
-Attaching binds a remote. The first sync with a bound remote that has no
-accepted tip runs five steps.
+A new connection fetches and adopts an existing valid manifest and history
+after validation. An existing dataset binding requires the expected UUID,
+even if the repository has no events. Validate local snapshot structure and
+complete identities before any preparation or publication.
 
-1. **Validate the local snapshot before preparation.** Check raw structure,
-   group invariant and complete event/change identities. A malformed local
-   snapshot stops before preparation, ref moves or publication, including when
-   the remote is absent.
-2. **Prepare the history.** For every new binding, the adapter builds a new
-   local history from the events alone. It contains only the group's events.
-   Nothing from the history of the previous remote is carried over. The
-   protocol defines how it is built.
-3. **Fetch and check.** The checks under "Checks on every fetch" run.
-4. **Compare without moving refs.** The first row that applies decides the
-   candidate action:
+An uninitialized remote authoritatively has neither a manifest nor events.
+Allowed root files such as a README do not prevent initialization. An explicit
+initialization publishes only the manifest, preserving those root files and
+using compare-and-set against the observed tip or expected branch absence.
+Initialization has its own journal, distinct from the push journal: the
+expected old tip or absence, the proposed tip and the manifest. Zero event
+equality cannot confirm manifest publication; confirmation requires the
+proposed tip or a descendant retaining the exact manifest. An unknown reply
+retains the journal and blocks Group writes. An unbound client losing that
+race fetches and adopts the winner's UUID before publishing any Group events,
+and a definite race loser adopts only from a pristine cache. An already
+identified dataset never changes its UUID or implicitly transfers events to a
+different dataset. Ambiguous discovery or events without a valid manifest
+cannot authorize initialization. Ordinary sync never initializes a remote.
+An established cached backend reopens offline: load and append work with an
+unresolved push journal, sync does not.
 
-| Remote | Local log | Result |
-|---|---|---|
-| No events | No events | Refuse (`NotFound`). Nothing to adopt. |
-| No events | Events | Publish the local log. |
-| Events | No events | Adopt the remote's events. |
-| Events of another group | Events | Refuse (`GroupMismatch`). |
-| Events of the same group | Events | Sync as usual. |
-
-5. **Validate, then apply.** Before any adoption, integration or publication,
-   core validates the local log together with the deduplicated candidate
-   union. A refusal leaves the log and accepted tip unchanged. The `NotFound`
-   row for two empty logs needs no validation.
-
-- An authoritatively **empty remote** has no files under `events/`. A README or
-  `.gitignore` does not make it non-empty. Local-only candidates still pass the
-  local structure and identity gate before publication.
-- **Publishing** uses the normal integrate and push. There is one exception.
-  When the remote has no branch yet, the adapter pushes the prepared local tip
-  as it is. This is the only case in which a branch is created.
-- Provision a remote for one group. If two groups publish to one empty remote
-  at once, the slower push is rejected, but its events may have reached the
-  server. On its next fetch, the slower device gets `GroupMismatch`.
-- **Later syncs do not publish.** Once a tip was accepted, a missing branch,
-  rewritten history and missing or changed accepted events are refused with
-  `RemoteRewritten`.
-- If a step before integrate fails, the remote stays bound without an
-  accepted tip. Every local event stays pending. A later sync repeats the
-  first step that has not completed for this binding, then continues from
-  there. Preparation is repeated until it has completed. Nothing is published
-  before the history was prepared for the bound remote.
-- Once integrate has succeeded, the partial-sync rule applies, also while
-  attaching.
+Once a tip is accepted, a missing branch or lost accepted history is
+`RemoteRewritten`; neither reopening nor the no-migration decision authorizes
+replacing a remote. After integration, the normal partial-sync rule applies.
 
 ## Git adapter
 
 ### Local store
 
-- A bare repository (no working tree) in app data, one per group.
+- A bare repository (no working tree) in app data, one per dataset.
 - One file per event: `events/<event-type>/<event-id>.json`. The event ID
   identifies the event across the whole tree. The path must match the
   envelope's type. The envelope's `change_id` groups the events of one command;
@@ -228,8 +215,9 @@ accepted tip runs five steps.
   `Unsupported` rule for that advertisement, and reconciliation independently
   uses `Uncertain` for authoritative absence. The adapter never force-pushes
   and never rewrites history that was pushed to its bound remote.
-- Files directly in the root, other than `events/`, are allowed, for example a
-  README, a `.gitignore` or a license. The remote is authoritative for them:
+- The manifest is a reserved root file and must not change the dataset's
+  identity. Other regular root files are allowed, for example a
+  README, a `.gitignore` or a license. The remote is authoritative for those files:
   a tree the adapter builds takes these files unchanged from the latest fetched
   tip, or from the parent commit when nothing was fetched.
 - `events` must be a directory. The adapter refuses every other path outside
@@ -239,11 +227,10 @@ accepted tip runs five steps.
 
 1. The checks under "Checks on every fetch" pass. This happens before any ref
    moves.
-2. Every raw source satisfies the structural rules. Different group IDs give
-   `GroupMismatch`. Otherwise a nonempty candidate union must have exactly one
-   `group.created`, counting each distinct event ID once, regardless of byte equality, for this structural check;
-   otherwise `InvalidData`. An empty union is allowed. Nothing is pushed and no
-   ref moves.
+2. Every raw source satisfies the structural rules. A different valid dataset
+   UUID gives `DatasetMismatch`. Every represented Group in the union must have
+   exactly one distinct creation event ID (`InvalidData` otherwise). An empty
+   union is allowed. A failed check prevents integration and push.
 3. Complete event and change identities are compared across the full union
    before duplicates are dropped. Different content or reassigned IDs abort
    the sync with `IdConflict`. Nothing is pushed and local events stay pending.
@@ -258,6 +245,14 @@ The adapter never relies on `git merge`.
 ### Durability
 
 - The adapter writes the objects first and moves the branch second.
+- A local save is its own durable transaction: objects, then a save journal
+  recording the old and new log object IDs, the old and new local revisions
+  and the exact receipt and session intent, then the conditional log ref move,
+  then the durable metadata, then the journal removal. Recovery accepts only
+  matching old or new states and fails closed otherwise. A session-only save
+  atomically updates local metadata without creating a shared commit.
+  Recovery and mutations are serialized across handles, and receipts are
+  never inferred from the remote.
 - A save acknowledged to the core survives a process crash. Whether it survives
   a power loss depends on file-system syncing. The spike must show it.
 - If a push or a ref update has no clear result, the adapter reconciles by event
@@ -277,39 +272,21 @@ change. Incomplete changes must be reported explicitly, and partial recovery
 must never be presented as a valid backup or imported through the events-file
 procedure.
 
-## Events file
+## Transfer formats
 
-- Export writes one versioned JSON file with a format version, the group ID and
-  the group's events. Export requires a nonempty log and refuses an empty log
-  with `InvalidData`, producing no file. The file contains at least one event
-  and exactly one `group.created`; its header `group_id` equals that of every
-  raw creation. The file is the interchange format between backends and the
-  backup format. An empty events file is `InvalidData` and is never accepted.
-- The events file is a complete group snapshot, not an incremental append
-  batch. Import checks, in order:
-  - the format version (`Unsupported`) and every raw envelope, source metadata
-    and shared change `by` and `at` (`InvalidData`);
-  - a nonempty file, its group invariant, and the header group ID against every
-    raw `group.created`, plus the local log snapshot's raw structure and
-    invariant (`InvalidData`), recording duplicates in both without an early
-    identity return;
-  - the group ID against the local log (`GroupMismatch`);
-  - the candidate union's group invariant, counting each distinct event ID once,
-    regardless of byte equality, for this structural check (`InvalidData`);
-  - complete event and change identities within the file and against the local
-    log before duplicates are dropped (`IdConflict`).
-- The core validates the local log together with the deduplicated events of the
-  file. Whether it accepts a file with gaps in the event links is the core's
-  decision.
-- Import appends in one step, conditional on the log revision. The resulting
-  nonempty log has exactly one `group.created` (`InvalidData` otherwise). Events
-  already present with the same content are skipped. The same event ID or
-  `change_id` with different content rejects the whole file; an identical
-  change retry is a no-op.
-- Import never starts a sync by itself. Imported events stay pending until a
-  sync confirms them on the remote.
+- **Group export/import** transfers one Group's complete history without
+  changing the destination dataset's ID. Import validates the source and the
+  whole destination union, including dataset-wide event and change identities,
+  before a conditional save. Identical complete changes are no-ops; conflicting
+  identities reject the whole operation.
+- **Dataset backup/restore** transfers the manifest and all Group histories.
+  Restore requires a pristine, unbound target and preserves the backed-up
+  dataset ID. It does not replace remote history.
+- Both preserve canonical event bytes and IDs. Both reject empty event files
+  and empty exports (`InvalidData`). Imports and restores do not start a sync.
+  Transferred events are pending until confirmed on a bound remote.
 
-See [events file](spec/events.md#events-file).
+See [transfer formats](storage-protocol.md#8-transfer-formats).
 
 ## Credentials and transports
 
@@ -360,42 +337,35 @@ The spike and its accepted limitations are recorded in D6 of
 
 | Code | Meaning |
 |---|---|
-| `NotFound` | The store or the remote does not exist, or an attach found nothing to adopt. |
+| `NotFound` | The requested store, remote or record does not exist. |
 | `InvalidData` | A file, ref, path, invitation or discovery result breaks the structural rules, including an absence claim without authoritative evidence. |
 | `IdConflict` | One event ID or `change_id` has two different contents. |
-| `GroupMismatch` | The events belong to another group. |
+| `DatasetMismatch` | A valid dataset UUID differs from the expected dataset UUID. Malformed Group scope is `InvalidData`, not a binding mismatch. |
 | `Auth` | Authentication failed. |
 | `Network` | The remote cannot be reached, or HTTPS certificate validation fails; the cause is preserved. |
 | `HostKeyChanged` | No host-key pin exists, or the host key differs from the pinned one. |
 | `Unsupported` | The data or remote uses a format this version does not handle. |
 | `Io` | A local file system operation failed. |
-| `StaleLog` | The local log is not at the revision the core loaded. |
-| `RemoteRewritten` | The remote lost its branch, the ancestry of an accepted tip, or an accepted event unchanged. |
+| `VersionMismatch` | `expected_version` is not the current local version. |
+| `RemoteRewritten` | The remote lost its branch, the ancestry of an accepted tip, an accepted manifest, or an accepted event unchanged. |
 | `Cancelled` | The host or the user cancelled the operation. |
 | `Rejected` | The remote refused a push for another reason than a moved tip. |
 | `RemoteBusy` | The remote moved too often. The sync stopped; nothing is lost. |
 | `Uncertain` | The outcome is unknown. Reconcile before a retry. |
-| `FetchedNotPushed` | Not an error. A sync integrated events, and delivery of the local events is not confirmed. |
 
 - On fetch, a branch that is missing after its tip was accepted is
   `RemoteRewritten`, never `NotFound`. Pre-send push and reconciliation use
   their separate rules in the protocol.
-- A refusal by the core in stage 2 is not a storage error. The core gives its
-  own reason.
+- A refusal by the core in stage 2 preserves the reducer's reason in the API failure.
 - A sync result reports progress separately from the cause of a failure.
 - A failed step keeps the last acknowledged state.
 
 ## Depends on the core
 
-Storage does not decide these. They must be settled before the event envelope
-is frozen:
-
-- Which name an author saw during a concurrent rename. History must show
-  historical names. The envelope does not record them.
-- What a union does to duplicate names and removed participants. The spec
-  leaves this [open](spec/features.md#offline-first-sync-and-backends).
-- A resolution that arrives before the versions it references. Storage keeps
-  such events.
+Core owns the semantic Group checks and the replay policy for
+[historical names](spec/history.md#what-to-keep). Per-record links cannot
+prove which label an author observed. Duplicate names are allowed and removed
+members remain in history.
 
 ## Other providers
 
@@ -410,10 +380,10 @@ The API must allow these without a change:
 
 ## Out of scope
 
-- Import of legacy TOML data. A separate tool writes an events file.
+- Migration or compatibility with legacy data formats.
 - A snapshot cache.
 - An authenticity layer. It may come later and is not a storage concern.
-- Several groups per device.
+- Multiple saved connections, Group transfer UI, and selective sync.
 
 ## Implementation base
 
@@ -457,4 +427,4 @@ one-off operator procedure, not an exception available to the storage adapter:
 ## Crates
 
 One Cargo workspace holds `core`, the UI, `storage` for the API and errors,
-`storage-json`, `storage-git`, conformance tests and `import-legacy`.
+`storage-json`, `storage-git` and conformance tests.

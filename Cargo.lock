@@ -251,6 +251,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "91f31660ea130ce1816a0025f078cc9805aa40e6d4bf9e6f464effaea7c4c6fc"
 
 [[package]]
+name = "cacrt"
+version = "0.1.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "de50c589220a5516d733d43e585df9489cd93f373e6f8deead9d16c50d3fa30d"
+
+[[package]]
 name = "cbc"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -341,6 +347,18 @@ name = "cmov"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
+
+[[package]]
+name = "compcol"
+version = "0.7.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fbe9a1760292869e621e78fe025e3588acfbf29b2947758aacd2eb31cc179dd3"
+
+[[package]]
+name = "compcol"
+version = "0.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbbbf6bd3532a52d89b1247fce23780714c161dbd6adbaca6760517e1d61bafc"
 
 [[package]]
 name = "const-oid"
@@ -2348,6 +2366,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "intl"
+version = "0.6.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fb4842b834ce672019651d2dab56a63cb3ab07d222d892eecbf90b45f21256b8"
+
+[[package]]
 name = "io-close"
 version = "0.3.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2578,6 +2602,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "memoffset"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
+dependencies = [
+ "autocfg",
+]
+
+[[package]]
 name = "miniz_oxide"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2654,6 +2687,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+ "memoffset",
 ]
 
 [[package]]
@@ -3129,6 +3163,57 @@ dependencies = [
 ]
 
 [[package]]
+name = "psl2"
+version = "0.1.69"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df6d10b890489c0b915518f173ee290bfc5fd15352eead44cdb4463de0c9d7bd"
+
+[[package]]
+name = "purecrypto"
+version = "0.10.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b731129add2ff5c383543ad98bbd081c58c71df3debb0bfa3ca8e27b7ffa5102"
+dependencies = [
+ "cacrt",
+ "compcol 0.8.3",
+]
+
+[[package]]
+name = "puregit"
+version = "0.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "15b014b6cb43d6068af94b1a0f546253d8aa3a96f0ad18d014b4957700156756"
+dependencies = [
+ "compcol 0.7.9",
+ "purecrypto",
+ "puressh 0.1.11",
+ "rsurl",
+]
+
+[[package]]
+name = "puressh"
+version = "0.1.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0fa440d8ed3b7a7e6f89ce2007039d4876936f8d0e62e1ed0ef5a2c7c68dbe80"
+dependencies = [
+ "libc",
+ "nix",
+ "purecrypto",
+ "zeroize",
+]
+
+[[package]]
+name = "puressh"
+version = "0.2.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c145b4dc74a9d0c671b7c6f2e5d5ed10b510eb3e026230b79b39dfbe0ad839f"
+dependencies = [
+ "compcol 0.7.9",
+ "libc",
+ "purecrypto",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3295,6 +3380,26 @@ dependencies = [
  "sha2 0.11.3",
  "signature 3.0.0",
  "spki 0.8.1",
+ "zeroize",
+]
+
+[[package]]
+name = "rsurl"
+version = "0.1.24"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9bb8fb2397d85057c97342596efe80e9fd98394677eb9e6067c3a09769e4bc76"
+dependencies = [
+ "compcol 0.8.3",
+ "futures-channel",
+ "futures-util",
+ "intl",
+ "js-sys",
+ "psl2",
+ "purecrypto",
+ "puressh 0.2.10",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
  "zeroize",
 ]
 
@@ -3674,6 +3779,7 @@ dependencies = [
  "libc",
  "sha2 0.10.9",
  "ssh-key 0.6.7",
+ "tempfile",
 ]
 
 [[package]]
@@ -3684,6 +3790,7 @@ dependencies = [
  "rand 0.10.5",
  "russh",
  "spike-common",
+ "tempfile",
  "tokio",
 ]
 
@@ -3695,6 +3802,7 @@ dependencies = [
  "git2",
  "libgit2-sys",
  "spike-common",
+ "tempfile",
 ]
 
 [[package]]
@@ -3703,6 +3811,18 @@ version = "0.0.0"
 dependencies = [
  "gix",
  "spike-common",
+ "tempfile",
+]
+
+[[package]]
+name = "spike-puregit"
+version = "0.0.0"
+dependencies = [
+ "base64",
+ "puregit",
+ "puressh 0.1.11",
+ "spike-common",
+ "tempfile",
 ]
 
 [[package]]
@@ -4132,6 +4252,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "web-sys"
+version = "0.3.108"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9c9d4be7b2cd23cc3846041f92aad9858065ac34a8c384770c82e5f6a5a2f937"
+dependencies = [
+ "js-sys",
+ "wasm-bindgen",
+]
+
+[[package]]
 name = "web-time"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4403,6 +4533,20 @@ name = "zeroize"
 version = "1.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85ccff8a4805aba1eaa4cd4afcd49f7557dd2cf5fd79ffc37f8959466effc5aa"
+dependencies = [
+ "zeroize_derive",
+]
+
+[[package]]
+name = "zeroize_derive"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c50655cbb0fe3fc43170059e702f1ce5e19b84cec58dc87b037a09935c2f328"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "zerotrie"
