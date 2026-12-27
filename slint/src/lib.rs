@@ -1199,6 +1199,8 @@ fn dispatch_backend(
                     Err(StorageError::PushRejected) => (false, true, None),
                     Err(error) => (false, false, Some(error.to_string())),
                 };
+                // Re-read the queue after the push so the pending count clears.
+                let pending = backend.load().ok().flatten().map(|v| v.pending).unwrap_or_default();
                 let remote_changed = last_form_context.borrow().last_remote_changed;
                 dispatch(
                     ui,
@@ -1208,6 +1210,7 @@ fn dispatch_backend(
                         attempt_id,
                         pushed,
                         rejected,
+                        pending,
                         error: error.clone(),
                     },
                     last_form_context,
@@ -2711,6 +2714,15 @@ pub mod testing {
 
     pub fn core_with(model: borrowchecker_core::Model) -> SharedCore {
         Rc::new(RefCell::new(Core::new_with(BorrowChecker, model)))
+    }
+
+    pub fn core() -> SharedCore {
+        core_with(Default::default())
+    }
+
+    /// The app's storage reducer (folds history through the core apply path).
+    pub fn reducer() -> borrowchecker_storage::Reducer {
+        persist::reducer()
     }
 
     pub fn form_context() -> Rc<RefCell<FormContext>> {

@@ -594,6 +594,7 @@ pub enum Event {
         attempt_id: u64,
         pushed: bool,
         rejected: bool,
+        pending: Vec<Uuid>,
         error: Option<String>,
     },
     /// `data.synced` — a sync finished (possibly with unresolved conflicts).
@@ -2712,12 +2713,15 @@ impl App for BorrowChecker {
             Event::SyncPushed {
                 attempt_id,
                 rejected,
+                pending,
                 error,
                 ..
             } => {
                 if !model.session.syncing || attempt_id != model.session.sync_attempt {
                     return render::render();
                 }
+                // The queue shrank (or was confirmed empty) after the push.
+                model.session.pending_sync = pending.len() as u32;
                 if let Some(error) = error {
                     model.session.syncing = false;
                     model.session.sync_error = Some(error.clone());
@@ -6364,6 +6368,7 @@ mod tests {
             attempt_id,
             pushed: false,
             rejected: false,
+            pending: Vec::new(),
             error: None,
         });
         assert!(!effects.iter().any(|effect| matches!(effect, Effect::SyncPull(_) | Effect::SyncPush(_))));
@@ -6396,6 +6401,7 @@ mod tests {
             attempt_id,
             pushed: false,
             rejected: true,
+            pending: vec![Uuid::new_v4()],
             error: None,
         });
         assert!(effects.iter().any(|effect| matches!(effect, Effect::SyncPull(_))));
@@ -6404,6 +6410,7 @@ mod tests {
             attempt_id,
             pushed: false,
             rejected: true,
+            pending: Vec::new(),
             error: None,
         });
         assert!(effects.iter().any(|effect| match effect {

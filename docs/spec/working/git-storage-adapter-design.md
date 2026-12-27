@@ -42,10 +42,13 @@ wiring. Breaking changes were allowed: no backward-compat layer, format v2.
    are unique change IDs, so git-level conflicts are impossible by
    construction). No rebase. `version` = number of change files reachable from
    HEAD.
-5. **Sync flow** (`Event::Sync`): pull → reload + reconcile if `remote_changed`
-   → push → `data.synced { remote_changed, pushed }`. On `PushRejected`
-   (non-fast-forward): pull once more, retry push once, then report.
-   `pending` = change IDs in commits ahead of the remote-tracking ref.
+5. **Sync flow** (`Event::Sync`, sent by the sync button): pull → reload +
+   reconcile if `remote_changed` → push → `data.synced { remote_changed, pushed }`.
+   On `PushRejected` (non-fast-forward): pull once more, retry push once, then
+   report. `pending` = change IDs in commits ahead of the remote-tracking ref;
+   refreshed after pull **and** after push (so the badge clears once synced).
+   Covered by `slint/tests/git_sync_shell.rs` (shell-level sync against a bare
+   remote: expense committed locally lands on the remote, pending clears).
 6. **Trait** (`storage::Storage`): method set unchanged (`load`, `commit`,
    `lookup_change`, `current_version`, `read_history`, `pull`, `push`,
    `export`, `import`, `clear`); `VersionedState` gains `pending: Vec<Uuid>`;
