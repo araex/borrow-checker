@@ -24,17 +24,30 @@ Leave other currencies available. Discard stale results when balances change.
 ### Proven minimum with heuristic fallback
 
 The app tries to prove the minimum number of transfers first. When the exact
-search cannot finish within its time budget (typically 500 ms) or the group
-exceeds the solver's 32-member limit, the app falls back to a heuristic and
-clearly labels the plan as **not guaranteed minimal**. The user can still
-review and accept the heuristic plan. This is a deliberate product decision:
-realistic groups (under 10 nonzero balances) always get proven plans in
-milliseconds; the heuristic path only triggers for unusually large groups
+search cannot finish within its time budget, the app falls back to a
+heuristic and clearly labels the plan as **not guaranteed minimal**. The user
+can still review and accept the heuristic plan. This is a deliberate product
+decision: realistic groups (under 10 nonzero balances) always get proven plans
+in milliseconds; the heuristic path only triggers for unusually large groups
 where an unproven but close-to-optimal plan is more useful than no plan.
+
+The solver supports at most 32 nonzero balances per currency. Above that
+limit, no plan is produced and the user is asked to settle some balances
+manually first. (The 32-member limit comes from the solver's use of 32-bit
+bitmasks; lifting it requires a different algorithm and is future work.)
 
 Plans are bound to the ledger and balance snapshot they were computed from.
 Recording a stale plan (after a ledger switch or balance change) is rejected
-with a prompt to generate a new plan.
+with a prompt to generate a new plan. Every transfer is validated before a
+plan is shown and again before recording.
+
+### Known limitation: synchronous search
+
+Plan computation runs synchronously on the event path. A request-wide budget
+(caps total search time across all currencies) bounds the wait, but the UI
+thread is blocked during search. Moving search to a background worker with
+cancellation is planned follow-up work. Realistic groups (under 10 nonzero
+balances, single currency) complete in under a millisecond and are unaffected.
 
 ## Split types
 

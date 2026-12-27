@@ -31,7 +31,6 @@ use crux_core::{
     render::{self, RenderOperation},
 };
 use num_bigint::BigInt;
-use num_traits::ToPrimitive;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -892,13 +891,22 @@ fn settlement_plans_stale_error(model: &Model, ledger_id: Uuid) -> Option<String
     for plan in &model.session.settlement_plans {
         let current = accounting::payable_balances(&exact, &plan.currency);
         // Build a comparable snapshot: nonzero balances sorted by UUID.
-        let mut current_snapshot: Vec<(Uuid, i64)> = current
+        // Any balance that cannot be represented as i64 means the financial
+        // state has changed in a way the plan cannot account for — treat as
+        // stale rather than silently dropping the row.
+        let mut current_snapshot: Vec<(Uuid, BigInt)> = current
             .iter()
             .filter(|(_, cents)| *cents != BigInt::from(0))
-            .filter_map(|(id, cents)| cents.to_i64().map(|v| (*id, v)))
+            .map(|(id, cents)| (*id, cents.clone()))
             .collect();
         current_snapshot.sort_by_key(|a| a.0);
-        if current_snapshot != plan.input_balances {
+        // Convert plan's i64 snapshot to BigInt for comparison.
+        let plan_snapshot: Vec<(Uuid, BigInt)> = plan
+            .input_balances
+            .iter()
+            .map(|(id, cents)| (*id, BigInt::from(*cents)))
+            .collect();
+        if current_snapshot != plan_snapshot {
             return Some("Balances changed. Generate a new plan.".to_string());
         }
     }
@@ -1579,6 +1587,7 @@ fn persist_selection(model: &mut Model, ledger_id: Uuid) -> Command<Effect, Even
 }
 
 fn publish_staged_candidate(model: &mut Model, operation: &PersistOperation) {
+    let ledger_changed = model.session.current_ledger != operation.model.session.current_ledger;
     model.entities = operation.model.entities.clone();
     model.ledgers = operation.model.ledgers.clone();
     model.expenses = operation.model.expenses.clone();
@@ -1587,6 +1596,9 @@ fn publish_staged_candidate(model: &mut Model, operation: &PersistOperation) {
     model.session.selected_entity = operation.model.session.selected_entity;
     model.session.current_ledger = operation.model.session.current_ledger;
     model.restrict_to_current_ledger();
+    if ledger_changed {
+        clear_settlement_plans(model);
+    }
 }
 
 /// Consume a matching acknowledgment once and run its deferred publication.
@@ -1634,6 +1646,14 @@ fn acknowledge_save(
     model.session.recovery_error = None;
     if nav_matches {
         let pending = model.session.pending_nav.take().expect("matched above");
+        // Settlement plans are cleared on any matching ack, independent of
+        // draft revision checks. The plans were already invalidated by any
+        // intermediate mutation; if they still exist, they are the ones just
+        // recorded and must be cleared. Manual draft cleanup remains gated by
+        // revision checks to avoid destroying newer user input.
+        if pending.clear_settle {
+            clear_settlement_plans(model);
+        }
         let editor_changed =
             pending.clear_editor && pending.draft_revision != model.session.draft_revision;
         let settle_changed =
@@ -1662,7 +1682,6 @@ fn acknowledge_save(
             if pending.clear_settle {
                 model.session.settle = SettleDraft::default();
                 bump_settle_revision(model);
-                clear_settlement_plans(model);
             }
             if pending.clear_new_ledger && !new_ledger_changed {
                 model.session.new_ledger = NewLedgerDraft::default();
@@ -3568,6 +3587,21 @@ impl App for BorrowChecker {
                         Some("Resolve the open conflict before settling up.".to_string());
                     return render::render();
                 }
+                // Prevent reproposal while a previous batch save is unresolved.
+                // The optimistic mutation would make the new proposal see
+                // already-recorded settlements and compute wrong balances.
+                if save_unresolved(model) {
+                    model.session.error = Some(
+                        "Wait for the current save to finish before generating a new plan."
+                            .to_string(),
+                    );
+                    return render::render();
+                }
+                let Some(ledger) = model.ledgers.iter().find(|l| l.id == ledger_id).cloned() else {
+                    return notify(
+                        "This group is no longer available. Choose another group.".to_string(),
+                    );
+                };
                 let exact =
                     accounting::exact_balances(ledger_id, &model.expenses, &model.settlements);
                 // Collect all currencies that have at least one nonzero balance.
@@ -3579,6 +3613,12 @@ impl App for BorrowChecker {
                     .collect();
                 currencies.sort();
 
+                // Request-wide deadline: cap total search time across all
+                // currencies, not per currency. Realistic ledgers have one
+                // currency and <10 members, finishing in milliseconds.
+                let request_deadline =
+                    std::time::Instant::now() + settlement::DEFAULT_REQUEST_BUDGET;
+
                 // Collect results and errors per currency so one failure does
                 // not block successful plans for other currencies.
                 let mut plans = Vec::new();
@@ -3589,12 +3629,48 @@ impl App for BorrowChecker {
                     if !has_nonzero {
                         continue;
                     }
-                    match settlement::propose_plan(
-                        &payable,
-                        currency,
-                        settlement::DEFAULT_EXACT_BUDGET,
-                    ) {
-                        Ok(plan) => plans.push(plan),
+                    // Remaining time for this currency from the request budget.
+                    let remaining =
+                        request_deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        errors.push((
+                            currency.clone(),
+                            format!(
+                                "Search time exceeded for {currency}. Try settling some balances manually first."
+                            ),
+                        ));
+                        continue;
+                    }
+                    let currency_budget = remaining.min(settlement::DEFAULT_EXACT_BUDGET);
+                    match settlement::propose_plan(&payable, currency, currency_budget) {
+                        Ok(plan) => {
+                            // Validate every transfer before showing the plan.
+                            // An unrecordable plan is reported as a currency
+                            // error, not shown as a valid proposal.
+                            let mut validation_error = None;
+                            for transfer in &plan.transfers {
+                                let amount =
+                                    BigDecimal::from(transfer.amount_cents) / BigDecimal::from(100);
+                                if let Err(msg) = validation::validate_plan_transfer(
+                                    model,
+                                    &ledger,
+                                    transfer.from,
+                                    transfer.to,
+                                    &amount,
+                                    &plan.currency,
+                                ) {
+                                    validation_error = Some(format!(
+                                        "{currency}: {msg} Settle some balances manually first."
+                                    ));
+                                    break;
+                                }
+                            }
+                            if let Some(msg) = validation_error {
+                                errors.push((currency.clone(), msg));
+                            } else {
+                                plans.push(plan);
+                            }
+                        }
                         Err(e) => errors.push((currency.clone(), e.message(currency))),
                     }
                 }
@@ -6201,17 +6277,98 @@ mod tests {
 
     #[test]
     fn per_currency_errors_do_not_block_successful_plans() {
-        // This test verifies the per-currency error collection logic.
-        // In practice, all currencies in a ledger use the same solver and
-        // limits, so a per-currency failure is rare. The test verifies the
-        // data structure exists and is exposed in the ViewModel.
         let core = setup_two_entities();
         add_expense(&core, "12");
         core.process_event(Event::ProposeSettlementPlan);
         let vm = core.view();
-        // No errors for a normal single-currency ledger.
         assert!(vm.settlement_plan_errors.is_empty());
         assert_eq!(vm.settlement_plans.len(), 1);
+    }
+
+    #[test]
+    fn reproposal_blocked_during_pending_save() {
+        let core = setup_two_entities();
+        add_expense(&core, "12");
+        core.process_event(Event::ProposeSettlementPlan);
+        let persists = raw_persist_effects(&core, Event::RecordSettlementPlan);
+        assert_eq!(persists.len(), 1);
+
+        // Try to repropose while the save is unresolved.
+        core.process_event(Event::ProposeSettlementPlan);
+        assert_eq!(
+            core.view().error.as_deref(),
+            Some("Wait for the current save to finish before generating a new plan.")
+        );
+        // Original plan should still be visible.
+        assert_eq!(core.view().settlement_plans.len(), 1);
+    }
+
+    #[test]
+    fn plan_cleanup_on_ack_independent_of_draft_edit() {
+        let core = setup_two_entities();
+        add_expense(&core, "12");
+        core.process_event(Event::ProposeSettlementPlan);
+        let persists = raw_persist_effects(&core, Event::RecordSettlementPlan);
+        assert_eq!(persists.len(), 1);
+
+        // Edit the manual settle draft while the plan save is pending.
+        // This bumps the settle revision, which should NOT prevent plan
+        // cleanup on ack.
+        core.process_event(Event::OpenSettle);
+        core.process_event(Event::SetSettleAmount("5".to_string()));
+
+        // Acknowledge the plan save.
+        core.process_event(save_succeeded(&core, &persists[0]));
+
+        // Plan must be cleared regardless of the draft edit.
+        assert!(core.view().settlement_plans.is_empty());
+    }
+
+    #[test]
+    fn viewmodel_hides_plans_after_ledger_switch() {
+        let core = setup_two_entities();
+        add_expense(&core, "12");
+        core.process_event(Event::ProposeSettlementPlan);
+        assert_eq!(core.view().settlement_plans.len(), 1);
+
+        // Create a second ledger and switch to it.
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        core.process_event(Event::SetNewLedgerName("Second".to_string()));
+        for id in [ana, bo] {
+            core.process_event(Event::ToggleNewLedgerParticipant { id, checked: true });
+        }
+        core.process_event(Event::CreateLedger);
+        // Acknowledge the creation.
+        let persists = raw_persist_effects(&core, Event::CreateLedger);
+        if let Some(op) = persists.first() {
+            core.process_event(save_succeeded(&core, op));
+        }
+
+        // Switch to the second ledger.
+        let second_id = core.view().ledgers[1].id;
+        core.process_event(Event::SwitchLedger(second_id));
+        // Simulate the ledger load response.
+        let effects = core.process_event_raw(Event::SwitchLedger(second_id));
+        let generation = effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::ReadLedger(op) => Some(op.operation.generation),
+                _ => None,
+            })
+            .unwrap();
+        core.process_event(Event::LedgerLoaded {
+            ledger_id: second_id,
+            generation,
+            data: LedgerData {
+                expenses: vec![],
+                settlements: vec![],
+            },
+        });
+
+        // Plans from the first ledger must not be visible.
+        assert!(core.view().settlement_plans.is_empty());
+        assert!(!core.view().settlement_plan_requested);
     }
 
     #[test]

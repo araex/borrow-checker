@@ -84,6 +84,10 @@ impl PlanError {
 /// matters for pathological large groups.
 pub const DEFAULT_EXACT_BUDGET: Duration = Duration::from_millis(500);
 
+/// Default wall-clock budget for an entire plan proposal request across all
+/// currencies. Prevents multi-currency ledgers from multiplying the wait.
+pub const DEFAULT_REQUEST_BUDGET: Duration = Duration::from_millis(1000);
+
 /// Budget for the greedy matching fallback. Smaller than the exact budget
 /// since the fallback is a best-effort heuristic, not a proof.
 pub const DEFAULT_HEURISTIC_BUDGET: Duration = Duration::from_millis(200);

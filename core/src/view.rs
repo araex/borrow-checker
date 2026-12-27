@@ -1391,6 +1391,11 @@ fn build_settle(model: &Model) -> SettleVm {
 }
 
 fn build_settlement_plans(model: &Model) -> Vec<SettlementPlanVm> {
+    // Only project plans that belong to the current ledger. Plans from a
+    // previous ledger must not be shown after a ledger switch.
+    if model.session.settlement_plans_ledger != model.session.current_ledger {
+        return Vec::new();
+    }
     model
         .session
         .settlement_plans
@@ -1413,6 +1418,9 @@ fn build_settlement_plans(model: &Model) -> Vec<SettlementPlanVm> {
 }
 
 fn build_settlement_plan_errors(model: &Model) -> Vec<SettlementPlanErrorVm> {
+    if model.session.settlement_plans_ledger != model.session.current_ledger {
+        return Vec::new();
+    }
     model
         .session
         .settlement_plan_errors
@@ -1886,7 +1894,8 @@ pub fn build(model: &Model) -> ViewModel {
         dispute_review,
         dispute_return_screen: model.session.dispute_return_screen,
         settle: build_settle(model),
-        settlement_plan_requested: model.session.settlement_plans_ledger.is_some(),
+        settlement_plan_requested: model.session.settlement_plans_ledger.is_some()
+            && model.session.settlement_plans_ledger == model.session.current_ledger,
         settlement_plans: build_settlement_plans(model),
         settlement_plan_errors: build_settlement_plan_errors(model),
         activity: located_activity
