@@ -158,6 +158,31 @@ fn pending_after_union_merge_pull_counts_only_locally_introduced_changes() {
 }
 
 #[test]
+fn open_with_primed_remote_adopts_remote_state_without_manual_pull() {
+    let dir = temp_dir("open-primed");
+    let remote_dir = dir.join("remote.git");
+    borrowchecker_storage_git::repo::init_bare(&remote_dir).unwrap();
+
+    // First device primes the remote.
+    let d1 = open(config(dir.join("d1"), &remote_dir), testing::dummy_reducer()).unwrap();
+    let a = testing::change(Uuid::new_v4(), 0, vec![testing::entry(Uuid::new_v4(), "expense.created", None)]);
+    assert_eq!(d1.commit(&a).unwrap(), 1);
+    assert!(d1.push().unwrap().pushed);
+
+    // Second device joins: open must pull the primed remote by itself.
+    let d2 = open(config(dir.join("d2"), &remote_dir), testing::dummy_reducer()).unwrap();
+    let loaded = d2.load().unwrap().unwrap();
+    assert_eq!(loaded.version, 1);
+    assert!(loaded.pending.is_empty());
+    assert!(matches!(
+        d2.lookup_change(&a).unwrap(),
+        Some(borrowchecker_storage::LookupOutcome::CommittedIdentical)
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn export_import_switches_between_git_and_git() {
     let (dir, d1, _d2) = setup("switch");
     let a = testing::change(Uuid::new_v4(), 0, vec![testing::entry(Uuid::new_v4(), "expense.created", None)]);

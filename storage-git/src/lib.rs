@@ -72,7 +72,22 @@ pub struct GitStorage {
 
 impl GitStorage {
     pub fn open(config: GitConfig, reducer: Reducer) -> Result<Self, StorageError> {
-        let repo = repo::open_or_init(&config.repo_dir).map_err(repo::clone_error)?;
+        let mut repo = repo::open_or_init(&config.repo_dir).map_err(repo::clone_error)?;
+        // Initial sync: when a remote is configured and already has content
+        // (e.g. a repo primed by another device), adopt it right away instead
+        // of booting empty until the first manual sync. If the pull fails but
+        // we already have local commits, keep working offline (warn only); with
+        // nothing local, fail loudly so setup surfaces the bad remote/credentials.
+        if let Some(url) = &config.remote_url {
+            let remote = Remote::parse(url);
+            let author = repo::signature_for(&config.author_name, &config.author_email);
+            if let Err(e) = sync::pull(&mut repo, &config.branch, &remote, &config.credentials, &author) {
+                if repo::head(&repo, &config.branch).is_none() {
+                    return Err(e);
+                }
+                eprintln!("borrowchecker: initial pull failed, continuing with local state: {e}");
+            }
+        }
         Ok(GitStorage {
             repo: Mutex::new(repo),
             config,
