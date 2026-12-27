@@ -52,11 +52,11 @@
     </screenshot>
     <screenshot>
       <image type="source">https://raw.githubusercontent.com/araex/borrow-checker/main/flathub/screenshots/02-home.png</image>
-      <caption>Ledger home: groups, balances and recent activity at a glance</caption>
+      <caption>Group ledger: expenses, equal splits, and what you owe at a glance</caption>
     </screenshot>
     <screenshot>
-      <image type="source">https://raw.githubusercontent.com/araex/borrow-checker/main/flathub/screenshots/03-ledger.png</image>
-      <caption>Group ledger with expenses, splits and settlements</caption>
+      <image type="source">https://raw.githubusercontent.com/araex/borrow-checker/main/flathub/screenshots/03-new-group.png</image>
+      <caption>Create a group and add members</caption>
     </screenshot>
   </screenshots>
   <releases>
