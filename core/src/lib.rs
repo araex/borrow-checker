@@ -4040,13 +4040,12 @@ impl App for BorrowChecker {
 
                 // Keep the plan visible until the save is acknowledged, just
                 // like manual settlement keeps its form. The mutation only
-                // adds settlements; cleanup happens on ack via DeferredAction.
+                // adds settlements (via the shared apply path); cleanup happens
+                // on ack via DeferredAction.
                 domain_change_with_id(
                     model,
                     payloads,
-                    move |m| {
-                        m.settlements.extend(settlements);
-                    },
+                    |_| {},
                     Some(DeferredAction::Settlement),
                 )
                 .0
