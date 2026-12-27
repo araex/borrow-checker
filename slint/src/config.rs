@@ -100,21 +100,38 @@ pub fn open_storage(config: &BackendConfig, reducer: Reducer) -> Result<Box<dyn 
     }
 }
 
-/// Build a `BackendConfig` from the setup screen's raw fields.
-pub fn backend_config_from_setup(backend: &str, remote_url: &str) -> Result<BackendConfig, String> {
+/// Build a `BackendConfig` from the setup screen's raw `backend_config` value
+/// (`remote_url` + optional `credentials`).
+pub fn backend_config_from_setup(
+    backend: &str,
+    backend_config: &serde_json::Value,
+) -> Result<BackendConfig, String> {
     match backend {
         "git" => {
-            let remote_url = remote_url.trim().to_string();
+            let remote_url = backend_config
+                .get("remote_url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
             if remote_url.is_empty() {
                 return Err("Enter a remote URL or a local repository path.".to_string());
             }
+            let credentials = backend_config
+                .get("credentials")
+                .cloned()
+                .filter(|v| !v.is_null())
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| format!("invalid credentials: {e}"))?
+                .unwrap_or_default();
             Ok(BackendConfig::Git(GitConfig {
                 repo_dir: default_repo_dir(&remote_url),
                 remote_url: Some(remote_url),
                 branch: "main".to_string(),
                 author_name: "BorrowChecker".to_string(),
                 author_email: "borrowchecker@localhost".to_string(),
-                credentials: Default::default(),
+                credentials,
             }))
         }
         "json" => {
@@ -137,27 +154,56 @@ mod tests {
 
     #[test]
     fn setup_fields_build_a_git_config_with_hashed_repo_dir() {
-        let cfg = backend_config_from_setup("git", "git@example.com:group/repo.git").unwrap();
+        let cfg = backend_config_from_setup(
+            "git",
+            &serde_json::json!({
+                "remote_url": "git@example.com:group/repo.git",
+                "credentials": { "ssh_key": ["test-key-path", "test-passphrase"] }
+            }),
+        )
+        .unwrap();
         match cfg {
             BackendConfig::Git(git) => {
                 assert_eq!(git.remote_url.as_deref(), Some("git@example.com:group/repo.git"));
                 assert_eq!(git.branch, "main");
                 assert!(git.repo_dir.to_string_lossy().contains("repos"));
+                let (path, pass) = git.credentials.ssh_key.unwrap();
+                assert_eq!(path.to_string_lossy(), "test-key-path");
+                assert_eq!(pass.unwrap().expose(), "test-passphrase");
             }
             _ => panic!("expected git backend"),
         }
-        assert!(backend_config_from_setup("git", "  ").is_err());
-        assert!(backend_config_from_setup("nope", "x").is_err());
+        assert!(backend_config_from_setup("git", &serde_json::json!({ "remote_url": "  " })).is_err());
+        assert!(backend_config_from_setup("nope", &serde_json::json!({})).is_err());
         assert!(matches!(
-            backend_config_from_setup("json", ""),
+            backend_config_from_setup("json", &serde_json::json!({})),
             Ok(BackendConfig::Json(_))
         ));
+        // https token parses too
+        let cfg = backend_config_from_setup(
+            "git",
+            &serde_json::json!({
+                "remote_url": "https://example.com/g/r.git",
+                "credentials": { "https_token": "test-token" }
+            }),
+        )
+        .unwrap();
+        match cfg {
+            BackendConfig::Git(git) => {
+                assert_eq!(git.credentials.https_token.unwrap().expose(), "test-token")
+            }
+            _ => panic!("expected git backend"),
+        }
     }
 
     #[test]
     fn app_state_roundtrip_and_factory_switch_migrates_data() {
         let dir = std::env::temp_dir().join(format!("borrowchecker-config-test-{}", Uuid::new_v4()));
-        let git_cfg = backend_config_from_setup("git", dir.join("remote.git").to_str().unwrap()).unwrap();
+        let git_cfg = backend_config_from_setup(
+            "git",
+            &serde_json::json!({ "remote_url": dir.join("remote.git").to_str().unwrap() }),
+        )
+        .unwrap();
         // init the "remote" so the git backend can clone-less open locally
         borrowchecker_storage_git::repo::init_bare(&dir.join("remote.git")).unwrap();
 
@@ -166,7 +212,7 @@ mod tests {
         assert_eq!(git.commit(&change).unwrap(), 1);
 
         // Switch backend: export from git, import into json.
-        let json_cfg = backend_config_from_setup("json", "").unwrap();
+        let json_cfg = backend_config_from_setup("json", &serde_json::json!({})).unwrap();
         let json_path = dir.join("state.json");
         let json_cfg = BackendConfig::Json(JsonBackendConfig { path: json_path });
         let exported = git.export().unwrap();

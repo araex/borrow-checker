@@ -1419,6 +1419,8 @@ export component AppWindow inherits Window {
     in-out property <bool> write-locked: false;
     in-out property <string> setup-backend: "git";
     in-out property <string> setup-remote-url: "";
+    in-out property <string> setup-secret: "";
+    in-out property <string> setup-passphrase: "";
     in-out property <string> setup-error: "";
     in-out property <bool> setup-busy: false;
     in-out property <string> participant-overflow: "";
@@ -1599,6 +1601,8 @@ export component AppWindow inherits Window {
     callback back-pressed() -> bool;
     callback setup-backend-changed(kind: string);
     callback setup-remote-url-changed(text: string);
+    callback setup-secret-changed(text: string);
+    callback setup-passphrase-changed(text: string);
     callback submit-backend-setup();
 
     function record-event(name: string) {
@@ -1914,6 +1918,20 @@ export component AppWindow inherits Window {
                             enabled: !root.setup-busy;
                             edited(text) => { root.setup-remote-url-changed(text); }
                             accepted => { root.submit-backend-setup(); }
+                        }
+                        if root.setup-backend == "git": TextField {
+                            label: "Access token (https) or SSH key path";
+                            input-type: InputType.password;
+                            value <=> root.setup-secret;
+                            enabled: !root.setup-busy;
+                            edited(text) => { root.setup-secret-changed(text); }
+                        }
+                        if root.setup-backend == "git": TextField {
+                            label: "SSH key passphrase (optional)";
+                            input-type: InputType.password;
+                            value <=> root.setup-passphrase;
+                            enabled: !root.setup-busy;
+                            edited(text) => { root.setup-passphrase-changed(text); }
                         }
                         if root.setup-error != "": Body {
                             text: root.setup-error;

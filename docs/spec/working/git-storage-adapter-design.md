@@ -7,7 +7,7 @@ wiring. Breaking changes were allowed: no backward-compat layer, format v2.
 ## Open TODOs
 
 - Credential helper / Android Keystore bridge (secrets currently plaintext in the
-  0600 app-state file; never in repo/export).
+  0600 app-state file, collected on the setup screen; never in repo/export).
 - Android app-private dirs for app-state/repos via the activity context.
 - Emulator e2e for the setup screen and two-device sync.
 - In-backend snapshot caching if replay-on-load ever gets slow (contract unchanged).
@@ -66,9 +66,12 @@ wiring. Breaking changes were allowed: no backward-compat layer, format v2.
    app-state, constructs the backend (clone/init for git), reports
    `BackendOpened`/`BackendOpenFailed`. Reachable again from settings to
    **switch backend** via export → import → swap app-state (no data loss).
-9. **Secrets**: SSH key / PAT stored in the local app-state next to
-   `backend_config` (file mode 0600), never synced, never exported, never in
-   the repo. **TODO: proper credential helper / Android Keystore bridge.**
+9. **Secrets**: the setup screen collects a credential — PAT for `https://`
+   remotes, SSH key path (+ optional passphrase) for ssh remotes — and the core
+   puts it into `backend_config.credentials` (`{"https_token": …}` /
+   `{"ssh_key": [path, passphrase]}`). Stored in the local app-state file (mode
+   0600), never synced, never exported, never in the repo. **TODO: proper
+   credential helper / Android Keystore bridge.**
 10. **Transports**: `ssh://user@host/path`, scp-style `git@host:path`,
     `https://host/path` (PAT as password); tests use `file://`/bare paths.
 11. **Tests**: shared contract suite (`storage::testing` via `testkit`) run

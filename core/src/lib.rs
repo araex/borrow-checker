@@ -433,6 +433,11 @@ pub struct Session {
     pub setup_backend: String,
     #[serde(skip)]
     pub setup_remote_url: String,
+    /// PAT for https remotes, or SSH private-key path for ssh remotes.
+    #[serde(skip)]
+    pub setup_secret: String,
+    #[serde(skip)]
+    pub setup_passphrase: String,
     #[serde(skip)]
     pub setup_error: Option<String>,
     #[serde(skip)]
@@ -600,6 +605,8 @@ pub enum Event {
     EnterBackendSetup,
     SetSetupBackendKind(String),
     SetSetupRemoteUrl(String),
+    SetSetupSecret(String),
+    SetSetupPassphrase(String),
     SubmitBackendSetup,
     BackendOpened {
         ok: bool,
@@ -2751,6 +2758,14 @@ impl App for BorrowChecker {
                 model.session.setup_remote_url = url;
                 render::render()
             }
+            Event::SetSetupSecret(secret) => {
+                model.session.setup_secret = secret;
+                render::render()
+            }
+            Event::SetSetupPassphrase(passphrase) => {
+                model.session.setup_passphrase = passphrase;
+                render::render()
+            }
             Event::SubmitBackendSetup => {
                 let backend = if model.session.setup_backend.is_empty() {
                     "git"
@@ -2766,7 +2781,28 @@ impl App for BorrowChecker {
                 model.session.setup_busy = true;
                 model.session.setup_error = None;
                 let backend_config = if backend == "git" {
-                    serde_json::json!({ "remote_url": remote_url })
+                    // Credentials: PAT for https, key path + passphrase for ssh.
+                    // Stored only in the local app-state (TODO: credential helper).
+                    let secret = model.session.setup_secret.trim().to_string();
+                    let passphrase = model.session.setup_passphrase.trim().to_string();
+                    let credentials = if remote_url.starts_with("https://") {
+                        if secret.is_empty() {
+                            serde_json::Value::Null
+                        } else {
+                            serde_json::json!({ "https_token": secret })
+                        }
+                    } else if secret.is_empty() {
+                        serde_json::Value::Null
+                    } else {
+                        serde_json::json!({
+                            "ssh_key": [secret, if passphrase.is_empty() { serde_json::Value::Null } else { serde_json::json!(passphrase) }]
+                        })
+                    };
+                    let mut config = serde_json::json!({ "remote_url": remote_url });
+                    if !credentials.is_null() {
+                        config["credentials"] = credentials;
+                    }
+                    config
                 } else {
                     serde_json::json!({})
                 };
@@ -6391,6 +6427,8 @@ mod tests {
 
         // Valid submission emits OpenBackend with the tagged config.
         core.process_event(Event::SetSetupRemoteUrl("git@example.com:group/repo.git".to_string()));
+        core.process_event(Event::SetSetupSecret("test-key-path".to_string()));
+        core.process_event(Event::SetSetupPassphrase("test-passphrase".to_string()));
         let effects = core.process_event(Event::SubmitBackendSetup);
         let config = effects.iter().find_map(|effect| match effect {
             Effect::OpenBackend(op) => Some(op.operation.config.clone()),
@@ -6400,6 +6438,25 @@ mod tests {
         assert_eq!(
             config["backend_config"]["remote_url"],
             "git@example.com:group/repo.git"
+        );
+        // ssh URL + secret → ssh_key [path, passphrase] in backend_config
+        assert_eq!(
+            config["backend_config"]["credentials"]["ssh_key"],
+            serde_json::json!(["test-key-path", "test-passphrase"])
+        );
+
+        // https URL + secret → https_token
+        core.process_event(Event::SetSetupRemoteUrl("https://example.com/group/repo.git".to_string()));
+        core.process_event(Event::SetSetupSecret("test-token".to_string()));
+        core.process_event(Event::SetSetupPassphrase("".to_string()));
+        let effects = core.process_event(Event::SubmitBackendSetup);
+        let config = effects.iter().find_map(|effect| match effect {
+            Effect::OpenBackend(op) => Some(op.operation.config.clone()),
+            _ => None,
+        }).unwrap();
+        assert_eq!(
+            config["backend_config"]["credentials"]["https_token"],
+            "test-token"
         );
 
         // Failure keeps us on the setup screen; success proceeds to onboarding.
