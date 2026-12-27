@@ -4,8 +4,8 @@ How BorrowChecker stores and syncs a group's events. The [behavior spec](spec/in
 is the source of truth. This document records the storage decisions behind it,
 against requirements R1 to R13 in [technology-decisions.md](technology-decisions.md).
 
-Status: draft, nothing implemented. The storage protocol will define the
-encoding, limits and failure cases.
+Status: design, not implemented. The exact rules are in the
+[storage protocol](storage-protocol.md).
 
 ## Goals
 
@@ -167,8 +167,9 @@ accepted tip runs three steps.
   protocol lists the record ID of each event type. It also defines the author
   of an integration commit and of an event without a known actor. No commit
   contains a device user name.
-- The remote has one branch, `main`. The adapter never force-pushes and never
-  rewrites history that was pushed to its bound remote.
+- The adapter uses one branch, `main`. Other branches are ignored. The adapter
+  never force-pushes and never rewrites history that was pushed to its bound
+  remote.
 - Files directly in the root, other than `events/`, are allowed, for example a
   README, a `.gitignore` or a license. The remote is authoritative for them:
   a tree the adapter builds takes these files unchanged from the latest fetched
@@ -283,7 +284,7 @@ The Git library, `git2` or `gix`, is chosen by a spike, not in advance.
 | `Rejected` | The remote refused a push for another reason than a moved tip. |
 | `RemoteBusy` | The remote moved too often. The sync stopped; nothing is lost. |
 | `Uncertain` | The outcome is unknown. Reconcile before a retry. |
-| `FetchedNotPushed` | Fetched events were integrated. The push did not complete. |
+| `FetchedNotPushed` | Not an error. A sync integrated events, and delivery of the local events is not confirmed. |
 
 - A branch that is missing after its tip was accepted is `RemoteRewritten`,
   never `NotFound`.
