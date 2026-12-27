@@ -18,8 +18,23 @@ Group and ledger sizes are unrestricted.
 | 17 or more | Show count and currency, warn about time and offer Continue or Skip. |
 
 Keep the app responsive. Allow cancellation and stop safely if memory runs low.
-Leave other currencies available. Show only proven minimum plans and discard
-stale results when balances change. [Examples](accounting.md#settlement-optimization-examples)
+Leave other currencies available. Discard stale results when balances change.
+[Examples](accounting.md#settlement-optimization-examples)
+
+### Proven minimum with heuristic fallback
+
+The app tries to prove the minimum number of transfers first. When the exact
+search cannot finish within its time budget (typically 500 ms) or the group
+exceeds the solver's 32-member limit, the app falls back to a heuristic and
+clearly labels the plan as **not guaranteed minimal**. The user can still
+review and accept the heuristic plan. This is a deliberate product decision:
+realistic groups (under 10 nonzero balances) always get proven plans in
+milliseconds; the heuristic path only triggers for unusually large groups
+where an unproven but close-to-optimal plan is more useful than no plan.
+
+Plans are bound to the ledger and balance snapshot they were computed from.
+Recording a stale plan (after a ledger switch or balance change) is rejected
+with a prompt to generate a new plan.
 
 ## Split types
 

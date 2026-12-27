@@ -43,18 +43,40 @@ pub struct SettlementPlan {
     pub currency: String,
     pub transfers: Vec<PlannedTransfer>,
     /// True when the exact search proved this is the fewest possible
-    /// transfers. False when the heuristic fallback produced the plan.
+    /// transfers. False when a heuristic fallback produced the plan.
     pub proven: bool,
+    /// The input balances (nonzero, sorted by UUID) this plan was computed
+    /// from. Used to detect stale plans before recording.
+    pub input_balances: Vec<(Uuid, i64)>,
 }
 
-/// Why no plan could be produced.
+/// Why no plan could be produced for a currency.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlanError {
     /// A balance exceeds what `i64` cents can hold.
     AmountOverflow,
+    /// More nonzero balances than the solver supports (32).
+    TooManyMembers(usize),
     /// Balances do not sum to zero after rounding (should not happen with
     /// `payable_balances`, which largest-remainder rounds to zero).
     SumNotZero,
+}
+
+impl PlanError {
+    /// User-facing description of the error.
+    pub fn message(&self, currency: &str) -> String {
+        match self {
+            PlanError::AmountOverflow => {
+                format!("Amounts in {currency} are too large to compute a settlement plan.")
+            }
+            PlanError::TooManyMembers(n) => format!(
+                "{currency} has {n} members with nonzero balances. Settlement plans support at most 32. Settle some balances manually first."
+            ),
+            PlanError::SumNotZero => format!(
+                "Balances in {currency} do not sum to zero. This is a bug — please report it."
+            ),
+        }
+    }
 }
 
 /// Default wall-clock budget for the exact search. Realistic groups (<10
@@ -62,15 +84,22 @@ pub enum PlanError {
 /// matters for pathological large groups.
 pub const DEFAULT_EXACT_BUDGET: Duration = Duration::from_millis(500);
 
+/// Budget for the greedy matching fallback. Smaller than the exact budget
+/// since the fallback is a best-effort heuristic, not a proof.
+pub const DEFAULT_HEURISTIC_BUDGET: Duration = Duration::from_millis(200);
+
 /// Propose a settlement plan for one currency.
 ///
 /// `balances` is the output of `accounting::payable_balances` for one
 /// currency: `(entity_id, cents)` pairs. Zero balances are dropped.
 ///
-/// Tries the exact proven-minimum search first within `budget`. On timeout,
-/// too many members, or amount overflow, falls back to the greedy matching
-/// heuristic and returns `proven: false`. Amount overflow in the heuristic
-/// path too returns `Err`.
+/// Fallback chain, each with its own time budget:
+/// 1. Exact proven-minimum search (`budget`)
+/// 2. Greedy matching heuristic (`DEFAULT_HEURISTIC_BUDGET`)
+/// 3. Plain greedy baseline (always terminates, O(n log n))
+///
+/// Returns `proven: true` only when the exact search succeeded. All
+/// fallback paths return `proven: false`.
 pub fn propose_plan(
     balances: &[(Uuid, BigInt)],
     currency: &str,
@@ -95,39 +124,77 @@ pub fn propose_plan(
         amounts.push(value);
     }
 
+    // Check member count early so we return the right error type.
+    if amounts.len() > MAX_MEMBERS {
+        return Err(PlanError::TooManyMembers(amounts.len()));
+    }
+
+    // Check sum before any search.
+    let total: i128 = amounts.iter().map(|&b| i128::from(b)).sum();
+    if total != 0 {
+        return Err(PlanError::SumNotZero);
+    }
+
+    let input_balances: Vec<(Uuid, i64)> =
+        ids.iter().copied().zip(amounts.iter().copied()).collect();
+
     if amounts.is_empty() {
         return Ok(SettlementPlan {
             currency: currency.to_string(),
             transfers: Vec::new(),
             proven: true,
+            input_balances,
         });
     }
 
-    let deadline = Instant::now() + budget;
+    // Step 1: exact search.
+    let exact_deadline = Instant::now() + budget;
     let exact_budget = Budget {
-        deadline: Some(deadline),
+        deadline: Some(exact_deadline),
         ..Budget::default()
     };
 
-    match settle(&amounts, &exact_budget) {
-        Ok(transfers) => Ok(SettlementPlan {
+    if let Ok(transfers) = settle(&amounts, &exact_budget) {
+        return Ok(SettlementPlan {
             currency: currency.to_string(),
             transfers: resolve_transfers(&ids, &transfers),
             proven: true,
-        }),
-        Err(_) => {
-            // Exact search failed (timeout, too many members, etc.). Fall
-            // back to the greedy matching heuristic, which always finishes.
-            let heuristic_budget = Budget::unbounded();
-            let transfers = greedy_matching_2025(&amounts, &heuristic_budget)
-                .map_err(|_| PlanError::SumNotZero)?;
-            Ok(SettlementPlan {
-                currency: currency.to_string(),
-                transfers: resolve_transfers(&ids, &transfers),
-                proven: false,
-            })
-        }
+            input_balances,
+        });
     }
+
+    // Step 2: greedy matching heuristic, with its own bounded budget.
+    let heuristic_deadline = Instant::now() + DEFAULT_HEURISTIC_BUDGET;
+    let heuristic_budget = Budget {
+        deadline: Some(heuristic_deadline),
+        max_steps: Some(1_000_000),
+        ..Budget::default()
+    };
+
+    if let Ok(transfers) = greedy_matching_2025(&amounts, &heuristic_budget) {
+        return Ok(SettlementPlan {
+            currency: currency.to_string(),
+            transfers: resolve_transfers(&ids, &transfers),
+            proven: false,
+            input_balances,
+        });
+    }
+
+    // Step 3: plain greedy baseline. Always terminates in O(n log n).
+    // prepare() already validated sum and member count above.
+    let (bal, nonzero) = prepare(&amounts).map_err(|e| match e {
+        Error::MagnitudeOverflow => PlanError::AmountOverflow,
+        Error::TooManyMembers(n) => PlanError::TooManyMembers(n),
+        _ => PlanError::SumNotZero,
+    })?;
+    let members: Vec<usize> = (0..bal.len()).collect();
+    let transfers = restore(greedy_transfers(&bal, &members), &nonzero);
+    Ok(SettlementPlan {
+        currency: currency.to_string(),
+        transfers: resolve_transfers(&ids, &transfers),
+        proven: false,
+        input_balances,
+    })
 }
 
 fn resolve_transfers(ids: &[Uuid], transfers: &[Transfer]) -> Vec<PlannedTransfer> {
@@ -842,19 +909,23 @@ mod tests {
 
     #[test]
     fn fallback_to_heuristic_on_tight_budget() {
-        // A moderately complex instance that needs real search.
-        // With a zero budget, the exact search times out immediately and
-        // the heuristic fallback kicks in.
-        let ids = uuids(6);
-        let values = bigints(&[-500, -300, -200, 400, 350, 250]);
+        // This instance needs >256 exact-search ticks (deadline checks happen
+        // every 256 steps), so a zero-duration budget forces the exact search
+        // to time out and the heuristic fallback to produce the plan.
+        // Balances: [6, -5, 6, -5, 6, -5, 6, -5, 6, -10] — verified to need
+        // ~673 exact-search ticks.
+        let ids = uuids(10);
+        let values = bigints(&[6, -5, 6, -5, 6, -5, 6, -5, 6, -10]);
         let balances: Vec<(Uuid, BigInt)> = ids
             .iter()
             .zip(values.iter())
             .map(|(id, v)| (*id, v.clone()))
             .collect();
         let plan = propose_plan(&balances, "EUR", Duration::from_nanos(0)).unwrap();
-        // The plan should still zero all balances, but may not be proven.
+        // The fallback must have produced the plan (not proven).
+        assert!(!plan.proven, "zero budget must trigger fallback");
         assert!(!plan.transfers.is_empty());
+        // Verify the plan zeroes all balances.
         let mut net: HashMap<Uuid, i64> = HashMap::new();
         for (id, cents) in &balances {
             net.insert(*id, cents.to_i64().unwrap());
@@ -867,26 +938,75 @@ mod tests {
     }
 
     #[test]
-    fn too_many_members_falls_back_to_heuristic() {
-        // 33 nonzero balances exceeds the exact solver's 32-member limit.
-        // The heuristic also uses 32-bit masks, so this should fail.
-        // Actually, the heuristic also calls prepare() which checks the limit.
-        // So both fail — this tests that the error path works.
+    fn too_many_members_returns_typed_error() {
+        // 33 nonzero balances exceeds the 32-member limit. The error must be
+        // TooManyMembers, not a generic SumNotZero.
         let ids = uuids(33);
-        // 32 debtors of -1 each, 1 creditor of +32.
         let mut balances: Vec<(Uuid, BigInt)> = ids
             .iter()
             .take(32)
             .map(|id| (*id, BigInt::from(-1)))
             .collect();
         balances.push((ids[32], BigInt::from(32)));
-        // Both solvers reject >32 members. The fallback also fails.
-        // This is expected: the app should prevent >32 nonzero balances
-        // per currency at a higher level.
         let result = propose_plan(&balances, "EUR", DEFAULT_EXACT_BUDGET);
-        // The exact solver returns TooManyMembers, the fallback also fails.
-        // The error is mapped to SumNotZero (the fallback's error mapping).
-        assert!(result.is_err());
+        assert_eq!(result.unwrap_err(), PlanError::TooManyMembers(33));
+    }
+
+    #[test]
+    fn plan_includes_input_balances_snapshot() {
+        let ids = uuids(3);
+        let balances: Vec<(Uuid, BigInt)> = vec![
+            (ids[0], BigInt::from(-100)),
+            (ids[1], BigInt::from(-200)),
+            (ids[2], BigInt::from(300)),
+        ];
+        let plan = propose_plan(&balances, "EUR", DEFAULT_EXACT_BUDGET).unwrap();
+        // input_balances must be sorted by UUID and contain nonzero values.
+        assert_eq!(plan.input_balances.len(), 3);
+        let mut sorted_ids = ids.clone();
+        sorted_ids.sort();
+        for (i, (id, amount)) in plan.input_balances.iter().enumerate() {
+            assert_eq!(*id, sorted_ids[i]);
+            assert_ne!(*amount, 0);
+        }
+    }
+
+    #[test]
+    fn greedy_baseline_terminates_on_adversarial_input() {
+        // An input with no proper zero-sum subset forces the greedy matching
+        // heuristic to enumerate exponentially many subsets. With a tiny
+        // heuristic budget, it times out and the plain greedy baseline
+        // produces the plan. This verifies the fallback chain always
+        // terminates.
+        // [17, -16] x 15 + [17, -32] — no proper zero-sum subset exists.
+        let mut values = Vec::new();
+        for _ in 0..15 {
+            values.push(17i64);
+            values.push(-16i64);
+        }
+        values.push(17);
+        values.push(-32);
+        let ids = uuids(values.len());
+        let balances: Vec<(Uuid, BigInt)> = ids
+            .iter()
+            .zip(values.iter())
+            .map(|(id, &v)| (*id, BigInt::from(v)))
+            .collect();
+        // Zero budget for exact, and the heuristic will also time out on this
+        // adversarial input. The baseline must still produce a valid plan.
+        let plan = propose_plan(&balances, "EUR", Duration::from_nanos(0)).unwrap();
+        assert!(!plan.proven);
+        assert!(!plan.transfers.is_empty());
+        // Verify zeroing.
+        let mut net: HashMap<Uuid, i64> = HashMap::new();
+        for (id, cents) in &balances {
+            net.insert(*id, cents.to_i64().unwrap());
+        }
+        for t in &plan.transfers {
+            *net.get_mut(&t.from).unwrap() += t.amount_cents;
+            *net.get_mut(&t.to).unwrap() -= t.amount_cents;
+        }
+        assert!(net.values().all(|&v| v == 0));
     }
 
     #[test]

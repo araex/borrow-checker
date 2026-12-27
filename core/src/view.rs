@@ -463,13 +463,28 @@ pub struct ViewModel {
     #[serde(default)]
     pub dispute_return_screen: Option<Screen>,
     pub settle: SettleVm,
+    /// Whether a settlement plan was requested for the current ledger.
+    /// Distinguishes "not requested" from "requested but all balances zero".
+    #[serde(default)]
+    pub settlement_plan_requested: bool,
     /// Proposed settlement plans from `Event::ProposeSettlementPlan`, one per
-    /// currency with nonzero balances. Empty when no plan has been requested.
+    /// currency with nonzero balances.
     #[serde(default)]
     pub settlement_plans: Vec<SettlementPlanVm>,
+    /// Per-currency errors from the last plan proposal. Currencies that
+    /// failed are excluded from `settlement_plans`.
+    #[serde(default)]
+    pub settlement_plan_errors: Vec<SettlementPlanErrorVm>,
     /// Group-wide history for the Activity nav tab. `group.activity` is the
     /// same stable, newest-first data scoped to the open ledger.
     pub activity: Vec<ActivityVm>,
+}
+
+/// A per-currency error from settlement plan proposal.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SettlementPlanErrorVm {
+    pub currency: String,
+    pub message: String,
 }
 
 /// FNV-1a over the name's UTF-8 bytes, modulo the eight-color avatar palette.
@@ -1397,6 +1412,18 @@ fn build_settlement_plans(model: &Model) -> Vec<SettlementPlanVm> {
         .collect()
 }
 
+fn build_settlement_plan_errors(model: &Model) -> Vec<SettlementPlanErrorVm> {
+    model
+        .session
+        .settlement_plan_errors
+        .iter()
+        .map(|(currency, message)| SettlementPlanErrorVm {
+            currency: currency.clone(),
+            message: message.clone(),
+        })
+        .collect()
+}
+
 fn duplicate_group(
     model: &Model,
     name: &str,
@@ -1859,7 +1886,9 @@ pub fn build(model: &Model) -> ViewModel {
         dispute_review,
         dispute_return_screen: model.session.dispute_return_screen,
         settle: build_settle(model),
+        settlement_plan_requested: model.session.settlement_plans_ledger.is_some(),
         settlement_plans: build_settlement_plans(model),
+        settlement_plan_errors: build_settlement_plan_errors(model),
         activity: located_activity
             .into_iter()
             .map(|entry| entry.row)

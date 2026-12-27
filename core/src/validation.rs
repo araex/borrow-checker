@@ -595,6 +595,48 @@ pub fn validate_settlement(
     Ok((amount, currency))
 }
 
+/// Validate a single transfer from a computed settlement plan. Same rules as
+/// `validate_settlement` but takes pre-parsed values instead of text input.
+/// Used by batch plan recording to ensure every transfer meets the same
+/// membership, removed-member, and amount-limit rules as manual entry.
+pub fn validate_plan_transfer(
+    model: &Model,
+    ledger: &Ledger,
+    from: Uuid,
+    to: Uuid,
+    amount: &BigDecimal,
+    currency: &str,
+) -> Result<(), String> {
+    if from == to {
+        return Err("Payer and receiver must differ".to_string());
+    }
+    for p in [from, to] {
+        if !ledger.participants.contains(&p) {
+            return Err("Payer and receiver must be participants of the group".to_string());
+        }
+        if model
+            .entities
+            .iter()
+            .find(|e| e.id == p)
+            .is_some_and(|e| e.removed)
+        {
+            return Err("Removed members cannot settle new payments".to_string());
+        }
+    }
+    if amount <= &BigDecimal::from(0) {
+        return Err(format!(
+            "The amount must be a positive number in {currency}."
+        ));
+    }
+    if amount_too_large(amount) {
+        return Err("The amount is too large.".to_string());
+    }
+    if !is_whole_payment_unit(amount) {
+        return Err(payment_unit_error(currency));
+    }
+    Ok(())
+}
+
 /// Validate an existing snapshot with the same rules as editor input. This is
 /// used before applying a conflict version or injecting the e2e fixture.
 pub fn validate_expense(model: &Model, expense: &Expense) -> Result<(), String> {
