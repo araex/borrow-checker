@@ -135,8 +135,15 @@ pub fn backend_config_from_setup(
             }))
         }
         "json" => {
-            let base = std::env::var_os("XDG_RUNTIME_DIR")
+            // XDG_DATA_HOME (not XDG_RUNTIME_DIR): the runtime dir is tmpfs and
+            // wiped on reboot — and inside a Flatpak sandbox — which would lose
+            // all state. Persistent on desktop and under ~/.var/app/<id>/data
+            // in a Flatpak.
+            let base = std::env::var_os("XDG_DATA_HOME")
                 .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share"))
+                })
                 .unwrap_or_else(std::env::temp_dir);
             Ok(BackendConfig::Json(JsonBackendConfig {
                 path: base.join("borrowchecker").join("state.json"),

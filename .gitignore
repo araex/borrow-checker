@@ -6,3 +6,7 @@ android/app/build/
 android/.gradle/
 android/build/
 android/local.properties
+
+# Flatpak local build artifacts (scripts/build-flatpak.sh)
+build/
+.flatpak-builder/

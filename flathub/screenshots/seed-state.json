@@ -1,0 +1,289 @@
+{
+  "format_version": 2,
+  "version": 1,
+  "changes": [
+    {
+      "change_id": "2b98c9a6-eb26-4cc5-a36d-408959dda7f2",
+      "content_hash": 9436553470778819949
+    }
+  ],
+  "history": [
+    {
+      "id": "b721118e-bf27-45c6-aee0-1fffcd1e3e71",
+      "event_type": "entity.added",
+      "at": "2026-12-20T18:30:00+00:00",
+      "by": "3477a0f9-238e-4926-85b0-3c746cd22d4a",
+      "previous": [],
+      "payload": {
+        "payload": {
+          "entity": {
+            "display_name": "You",
+            "id": "3477a0f9-238e-4926-85b0-3c746cd22d4a",
+            "removed": false
+          }
+        },
+        "type": "EntityAdded"
+      },
+      "change_id": "2b98c9a6-eb26-4cc5-a36d-408959dda7f2"
+    },
+    {
+      "id": "67bbf757-5fee-4827-8d9d-6f36d5188f8f",
+      "event_type": "entity.added",
+      "at": "2026-12-20T18:30:00+00:00",
+      "by": "3477a0f9-238e-4926-85b0-3c746cd22d4a",
+      "previous": [],
+      "payload": {
+        "payload": {
+          "entity": {
+            "display_name": "Ana",
+            "id": "c3a04752-45c3-453f-90ca-261cd3bf9e64",
+            "removed": false
+          }
+        },
+        "type": "EntityAdded"
+      },
+      "change_id": "2b98c9a6-eb26-4cc5-a36d-408959dda7f2"
+    },
+    {
+      "id": "41373e0f-7acb-44ce-9669-be8d70e2c5e2",
+      "event_type": "entity.added",
+      "at": "2026-12-20T18:30:00+00:00",
+      "by": "3477a0f9-238e-4926-85b0-3c746cd22d4a",
+      "previous": [],
+      "payload": {
+        "payload": {
+          "entity": {
+            "display_name": "Bo",
+            "id": "885e5ee4-3f8a-4c02-a837-9868770a40cd",
+            "removed": false
+          }
+        },
+        "type": "EntityAdded"
+      },
+      "change_id": "2b98c9a6-eb26-4cc5-a36d-408959dda7f2"
+    },
+    {
+      "id": "8fdb1c71-6927-4b4c-86e4-3c4c513706aa",
+      "event_type": "ledger.created",
+      "at": "2026-12-20T18:30:00+00:00",
+      "by": "3477a0f9-238e-4926-85b0-3c746cd22d4a",
+      "previous": [],
+      "payload": {
+        "payload": {
+          "ledger": {
+            "display_name": "Lisbon trip",
+            "id": "657f1b35-fb3f-470e-8b8a-0a2afdc4bee8",
+            "participants": [
+              "3477a0f9-238e-4926-85b0-3c746cd22d4a",
+              "c3a04752-45c3-453f-90ca-261cd3bf9e64",
+              "885e5ee4-3f8a-4c02-a837-9868770a40cd"
+            ]
+          }
+        },
+        "type": "LedgerCreated"
+      },
+      "change_id": "2b98c9a6-eb26-4cc5-a36d-408959dda7f2"
+    },
+    {
+      "id": "fcc422cc-73b8-4e06-9126-e9023619548c",
+      "event_type": "expense.created",
+      "at": "2026-12-20T18:30:00+00:00",
+      "by": "3477a0f9-238e-4926-85b0-3c746cd22d4a",
+      "previous": [],
+      "payload": {
+        "payload": {
+          "expense": {
+            "amount": "84.50",
+            "currency": "EUR",
+            "datetime": "2026-12-20T18:30:00Z",
+            "description": "Dinner at Time Out Market",
+            "id": "ad327554-7dd9-4fe7-a00e-dc9f8d037d79",
+            "ledger_id": "657f1b35-fb3f-470e-8b8a-0a2afdc4bee8",
+            "paid_by": "c3a04752-45c3-453f-90ca-261cd3bf9e64",
+            "split_mode": "Equal",
+            "splits": [
+              {
+                "entity_id": "3477a0f9-238e-4926-85b0-3c746cd22d4a",
+                "kind": {
+                  "Ratio": {
+                    "denominator": "3",
+                    "numerator": "1"
+                  }
+                }
+              },
+              {
+                "entity_id": "c3a04752-45c3-453f-90ca-261cd3bf9e64",
+                "kind": {
+                  "Ratio": {
+                    "denominator": "3",
+                    "numerator": "1"
+                  }
+                }
+              },
+              {
+                "entity_id": "885e5ee4-3f8a-4c02-a837-9868770a40cd",
+                "kind": {
+                  "Ratio": {
+                    "denominator": "3",
+                    "numerator": "1"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "type": "ExpenseCreated"
+      },
+      "change_id": "2b98c9a6-eb26-4cc5-a36d-408959dda7f2"
+    },
+    {
+      "id": "fe920f6b-597f-4a8f-a470-8c9ac55368f9",
+      "event_type": "expense.created",
+      "at": "2026-12-20T18:30:00+00:00",
+      "by": "3477a0f9-238e-4926-85b0-3c746cd22d4a",
+      "previous": [],
+      "payload": {
+        "payload": {
+          "expense": {
+            "amount": "24.00",
+            "currency": "EUR",
+            "datetime": "2026-12-20T18:30:00Z",
+            "description": "Taxi to the airport",
+            "id": "d8f407dc-92a7-44f3-97f9-b80136eb93c6",
+            "ledger_id": "657f1b35-fb3f-470e-8b8a-0a2afdc4bee8",
+            "paid_by": "3477a0f9-238e-4926-85b0-3c746cd22d4a",
+            "split_mode": "Equal",
+            "splits": [
+              {
+                "entity_id": "3477a0f9-238e-4926-85b0-3c746cd22d4a",
+                "kind": {
+                  "Ratio": {
+                    "denominator": "3",
+                    "numerator": "1"
+                  }
+                }
+              },
+              {
+                "entity_id": "c3a04752-45c3-453f-90ca-261cd3bf9e64",
+                "kind": {
+                  "Ratio": {
+                    "denominator": "3",
+                    "numerator": "1"
+                  }
+                }
+              },
+              {
+                "entity_id": "885e5ee4-3f8a-4c02-a837-9868770a40cd",
+                "kind": {
+                  "Ratio": {
+                    "denominator": "3",
+                    "numerator": "1"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "type": "ExpenseCreated"
+      },
+      "change_id": "2b98c9a6-eb26-4cc5-a36d-408959dda7f2"
+    },
+    {
+      "id": "4e0c8a01-2bcd-4276-bdfa-a63b1f9e9f83",
+      "event_type": "expense.created",
+      "at": "2026-12-20T18:30:00+00:00",
+      "by": "3477a0f9-238e-4926-85b0-3c746cd22d4a",
+      "previous": [],
+      "payload": {
+        "payload": {
+          "expense": {
+            "amount": "36.00",
+            "currency": "EUR",
+            "datetime": "2026-12-20T18:30:00Z",
+            "description": "Museum tickets",
+            "id": "5a2f6e73-a64c-4fe4-a15a-20f5a122389d",
+            "ledger_id": "657f1b35-fb3f-470e-8b8a-0a2afdc4bee8",
+            "paid_by": "885e5ee4-3f8a-4c02-a837-9868770a40cd",
+            "split_mode": "Equal",
+            "splits": [
+              {
+                "entity_id": "3477a0f9-238e-4926-85b0-3c746cd22d4a",
+                "kind": {
+                  "Ratio": {
+                    "denominator": "3",
+                    "numerator": "1"
+                  }
+                }
+              },
+              {
+                "entity_id": "c3a04752-45c3-453f-90ca-261cd3bf9e64",
+                "kind": {
+                  "Ratio": {
+                    "denominator": "3",
+                    "numerator": "1"
+                  }
+                }
+              },
+              {
+                "entity_id": "885e5ee4-3f8a-4c02-a837-9868770a40cd",
+                "kind": {
+                  "Ratio": {
+                    "denominator": "3",
+                    "numerator": "1"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "type": "ExpenseCreated"
+      },
+      "change_id": "2b98c9a6-eb26-4cc5-a36d-408959dda7f2"
+    },
+    {
+      "id": "c1de6e55-6036-40d3-89b8-e18d497ded37",
+      "event_type": "settlement.recorded",
+      "at": "2026-12-20T18:30:00+00:00",
+      "by": "3477a0f9-238e-4926-85b0-3c746cd22d4a",
+      "previous": [],
+      "payload": {
+        "payload": {
+          "settlement": {
+            "amount": "12.00",
+            "currency": "EUR",
+            "datetime": "2026-12-20T18:30:00Z",
+            "from": "885e5ee4-3f8a-4c02-a837-9868770a40cd",
+            "id": "6fb6537b-d553-49b2-8b7d-d80d3df98231",
+            "ledger_id": "657f1b35-fb3f-470e-8b8a-0a2afdc4bee8",
+            "to": "c3a04752-45c3-453f-90ca-261cd3bf9e64"
+          }
+        },
+        "type": "SettlementRecorded"
+      },
+      "change_id": "2b98c9a6-eb26-4cc5-a36d-408959dda7f2"
+    }
+  ],
+  "session": {
+    "current_ledger": "657f1b35-fb3f-470e-8b8a-0a2afdc4bee8",
+    "draft": {
+      "amount_text": "",
+      "currency": "EUR",
+      "custom": [],
+      "datetime_text": "",
+      "description": "",
+      "error": null,
+      "paid_by": null,
+      "split_among": [],
+      "split_mode": "Equal"
+    },
+    "editing_expense": null,
+    "screen": "Groups",
+    "selected_entity": "3477a0f9-238e-4926-85b0-3c746cd22d4a",
+    "settle": {
+      "amount_text": "",
+      "error": null,
+      "from": null,
+      "to": null
+    }
+  }
+}

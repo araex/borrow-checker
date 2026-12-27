@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.araex.BorrowChecker</id>
+  <launchable type="desktop-id">io.github.araex.BorrowChecker.desktop</launchable>
+  <name>BorrowChecker</name>
+  <summary>No server needed — use any git server</summary>
+  <developer id="io.github.araex">araex</developer>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <description>
+    <p>
+      Shared flat, group trip, festival crew — BorrowChecker keeps the ledger:
+      expenses, equal splits, balances, settlements. No accounts — just a git
+      remote.
+    </p>
+    <ul>
+      <li>Free: no account, no fee, no ads, no tracking</li>
+      <li>Open source: read it, fork it, hack it on GitHub</li>
+      <li>Any git server: you host nothing — sync via git-over-SSH or HTTPS</li>
+      <li>Local-first storage: event-sourced JSON history, exportable and re-importable</li>
+      <li>Android (F-Droid) and Linux desktop (Flatpak)</li>
+    </ul>
+  </description>
+  <categories>
+    <category>Office</category>
+    <category>Utility</category>
+    <category>Finance</category>
+  </categories>
+  <keywords>
+    <keyword>expense</keyword>
+    <keyword>expenses</keyword>
+    <keyword>split bills</keyword>
+    <keyword>shared costs</keyword>
+    <keyword>ledger</keyword>
+    <keyword>balance</keyword>
+    <keyword>settle up</keyword>
+    <keyword>group trip</keyword>
+    <keyword>roommates</keyword>
+  </keywords>
+  <url type="homepage">https://github.com/araex/borrow-checker</url>
+  <url type="bugtracker">https://github.com/araex/borrow-checker/issues</url>
+  <url type="faq">https://github.com/araex/borrow-checker/tree/main/docs</url>
+  <provides>
+    <binary>borrowchecker</binary>
+  </provides>
+  <screenshots>
+    <screenshot type="default">
+      <image type="source">https://raw.githubusercontent.com/araex/borrow-checker/main/flathub/screenshots/01-setup.png</image>
+      <caption>First run: pick a local JSON ledger or a git remote — no account needed</caption>
+    </screenshot>
+    <screenshot>
+      <image type="source">https://raw.githubusercontent.com/araex/borrow-checker/main/flathub/screenshots/02-home.png</image>
+      <caption>Ledger home: groups, balances and recent activity at a glance</caption>
+    </screenshot>
+    <screenshot>
+      <image type="source">https://raw.githubusercontent.com/araex/borrow-checker/main/flathub/screenshots/03-ledger.png</image>
+      <caption>Group ledger with expenses, splits and settlements</caption>
+    </screenshot>
+  </screenshots>
+  <releases>
+    <release version="0.1.0" date="2026-12-27">
+      <description>
+        <p>Initial MVP: identity, ledgers, expenses with equal split, balances, manual settlements and group management. Single-device local JSON storage.</p>
+      </description>
+    </release>
+  </releases>
+  <content_rating type="oars-1.1"/>
+</component>

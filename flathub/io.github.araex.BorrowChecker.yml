@@ -1,0 +1,49 @@
+# Flatpak manifest for BorrowChecker.
+#
+# Deploy layout: copy this file and cargo-sources.json to the root of a new
+# flathub/io.github.araex.BorrowChecker repo (see flathub/README.md). Everything
+# else (desktop file, metainfo, icons, cargo-sources.json content) is referenced
+# from the app's own git source below, so it always builds from this repo.
+#
+# Local testing: scripts/build-flatpak.sh generates a variant with a file://
+# source URL (committed state only — commit before building).
+app-id: io.github.araex.BorrowChecker
+runtime: org.freedesktop.Platform
+runtime-version: "26.08"
+sdk: org.freedesktop.Sdk
+command: borrowchecker
+branch: stable
+
+finish-args:
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --share=ipc
+  - --device=dri            # femtovg renders via OpenGL
+  # Reserved for git-over-SSH sync via the host ssh-agent. The app does not use
+  # the agent yet (key-file auth today); HTTPS-token remotes need no extra access.
+  - --filesystem=xdg-run/ssh-auth:ro
+
+modules:
+  - name: borrowchecker
+    buildsystem: simple
+    build-options:
+      env:
+        CARGO_HOME: /run/build/borrowchecker/cargo
+    build-commands:
+      - cargo build --release --locked --offline --package borrowchecker-slint --bin borrowchecker
+      - install -Dm755 target/release/borrowchecker /app/bin/borrowchecker
+      - install -Dm644 flathub/io.github.araex.BorrowChecker.desktop /app/share/applications/io.github.araex.BorrowChecker.desktop
+      - install -Dm644 flathub/io.github.araex.BorrowChecker.metainfo.xml /app/share/metainfo/io.github.araex.BorrowChecker.metainfo.xml
+      - install -Dm644 flathub/icons/io.github.araex.BorrowChecker.svg /app/share/icons/hicolor/scalable/apps/io.github.araex.BorrowChecker.svg
+      - install -Dm644 flathub/icons/io.github.araex.BorrowChecker-128x128.png /app/share/icons/hicolor/128x128/apps/io.github.araex.BorrowChecker.png
+      - install -Dm644 flathub/icons/io.github.araex.BorrowChecker-256x256.png /app/share/icons/hicolor/256x256/apps/io.github.araex.BorrowChecker.png
+      - install -Dm644 flathub/icons/io.github.araex.BorrowChecker-512x512.png /app/share/icons/hicolor/512x512/apps/io.github.araex.BorrowChecker.png
+    sources:
+      - type: git
+        url: https://github.com/araex/borrow-checker.git
+        # Pinned to a commit; refresh with scripts/flatpak-update-source.sh.
+        # Switch to a version tag (e.g. v0.1.0) at actual Flathub release time.
+        commit: 0000000000000000000000000000000000000000
+      # Vendored crates for the offline build (flatpak-cargo-generator over
+      # Cargo.lock; regenerate when Cargo.lock changes — CI enforces freshness).
+      - cargo-sources.json

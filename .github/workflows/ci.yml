@@ -78,3 +78,43 @@ jobs:
             sleep 15
             adb shell pidof dev.borrowchecker.poc
             adb logcat -d | tail -50
+
+  # Flatpak packaging: validate metadata and build the flatpak locally.
+  # Validate + build only — nothing is published or submitted to Flathub.
+  flatpak:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y flatpak-builder appstream desktop-file-utils python3-venv
+      - name: user flathub remote + runtime/sdk
+        run: |
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y flathub org.freedesktop.Sdk//26.08 org.freedesktop.Platform//26.08
+      - name: validate desktop entry + metainfo
+        run: |
+          desktop-file-validate flathub/io.github.araex.BorrowChecker.desktop
+          appstreamcli validate --no-net flathub/io.github.araex.BorrowChecker.metainfo.xml
+      - name: cargo-sources.json is fresh
+        run: |
+          python3 -m venv /tmp/fcgenv
+          /tmp/fcgenv/bin/pip install -q aiohttp tomlkit pyyaml
+          curl -fsSL "https://raw.githubusercontent.com/flatpak/flatpak-builder-tools/9d86d336a39b9af38b86f114b6ce5820fe260f91/cargo/flatpak-cargo-generator.py" -o /tmp/flatpak-cargo-generator.py
+          /tmp/fcgenv/bin/python /tmp/flatpak-cargo-generator.py Cargo.lock -o /tmp/cargo-sources.json
+          diff -u flathub/cargo-sources.json /tmp/cargo-sources.json
+      - name: metainfo release version matches Cargo.toml
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"/\1/p' slint/Cargo.toml | head -1)
+          grep -q "<release version=\"$v\"" flathub/io.github.araex.BorrowChecker.metainfo.xml
+      - name: manifest source pin exists in this repo
+        run: |
+          sha=$(sed -n 's/^        commit: \([0-9a-f]\{40\}\)/\1/p' flathub/io.github.araex.BorrowChecker.yml)
+          git cat-file -e "$sha^{commit}"
+      - name: flatpak-builder build (committed manifest against file:// at HEAD)
+        run: |
+          sed -e "s|^        url: https://github.com/araex/borrow-checker.git|        url: file://${GITHUB_WORKSPACE}|" \
+              -e "s|^        commit: .*|        commit: ${GITHUB_SHA}|" \
+              flathub/io.github.araex.BorrowChecker.yml > /tmp/manifest-ci.yml
+          flatpak-builder --user --force-clean build/flatpak-ci /tmp/manifest-ci.yml

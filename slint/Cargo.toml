@@ -10,6 +10,11 @@ description = "Slint UI shell for BorrowChecker (P1 POC) — owns the Crux core 
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+# Desktop binary: clean name for the .desktop `Exec=` (Flatpak command).
+[[bin]]
+name = "borrowchecker"
+path = "src/main.rs"
+
 [dependencies]
 borrowchecker-core = { path = "../core" }
 borrowchecker-storage = { path = "../storage" }

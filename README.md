@@ -39,8 +39,26 @@ Data flow: `UI callback → Event → Core::process_event → Vec<Effect> → sh
 cargo run
 ```
 
-State (records + event history) persists to `$XDG_RUNTIME_DIR/borrowchecker/state.json`
-(falls back to the temp dir when unset).
+State (records + event history) persists to `$XDG_DATA_HOME/borrowchecker/state.json`
+(`~/.local/share/...`, falls back to the temp dir when unset). The data dir — not
+`$XDG_RUNTIME_DIR` — is used deliberately: the runtime dir is tmpfs and would lose
+all state on reboot (and inside a Flatpak sandbox).
+
+## Flatpak (prepared, not released)
+
+Best-practice packaging lives in [`flathub/`](flathub/) — manifest, AppStream
+metainfo, .desktop, icons, vendored cargo sources — ready to be copied into a
+future `flathub/io.github.araex.BorrowChecker` submission repo, but **nothing is
+submitted or released yet** (the storage layer may still change).
+
+```sh
+./scripts/build-flatpak.sh              # builds the committed tree via file:// and installs per-user
+flatpak run io.github.araex.BorrowChecker
+./scripts/capture-flatpak-screenshots.sh  # re-capture store screenshots (needs a display)
+```
+
+Note: the local build clones via `file://`, so it only sees **committed** changes —
+commit before building. See `flathub/README.md` for the deploy runbook.
 
 ## Run on Android (emulator or device)
 
@@ -71,7 +89,7 @@ emulator smoke test). Free on this public repository.
 - settlement optimization (manual `settlement.recorded` only)
 - history/conflict UI (the event envelope is stored and readable via
   `Storage::read_history`; conflicts cannot arise without sync)
-- F-Droid / Flatpak packaging, release signing
-- LICENSE file (R11 still TBD). Note: Slint's royalty-free license (free for
-  desktop/mobile/web targets) requires a "Made with Slint" attribution in the
-  about dialog — add when the UI has one.
+- F-Droid packaging, release signing. (Flatpak packaging is prepared in
+  `flathub/` but not released — see above.)
+- Slint attribution: the app is GPL-3.0-or-later (see `LICENSE`), which is one
+  of Slint's FOSS options, so no "Made with Slint" badge is required.

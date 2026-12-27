@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- BorrowChecker mark: poster palette (40C3 "Model Citizens"):
+       dark interface B #031202, key color 0 #75B54B, neutral A #DFEED5.
+       Two opposing arrows = the settle-up exchange. Font-free, scalable. -->
+  <rect x="16" y="16" width="480" height="480" rx="96" fill="#031202"/>
+  <!-- arrow right (owed to you) -->
+  <path d="M96 176 H320 V128 L416 208 L320 288 V240 H96 Z" fill="#75B54B"/>
+  <!-- arrow left (you owe) -->
+  <path d="M416 336 H192 V384 L96 304 L192 224 V272 H416 Z" fill="#DFEED5"/>
+</svg>
