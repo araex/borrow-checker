@@ -21,9 +21,11 @@ finish-args:
   - --socket=wayland
   - --socket=fallback-x11
   - --share=ipc
+  - --share=network         # git sync: pull/push over HTTPS or SSH to any git server
   - --device=dri            # femtovg renders via OpenGL
   # Reserved for git-over-SSH sync via the host ssh-agent. The app does not use
   # the agent yet (key-file auth today); HTTPS-token remotes need no extra access.
+  # Note: a key FILE must live under ~/.var/app/<app-id>/ to be readable here.
   - --filesystem=xdg-run/ssh-auth:ro
 
 modules:
