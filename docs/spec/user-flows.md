@@ -8,7 +8,8 @@ apply throughout.
 ## Flow 1 — Onboarding / join group
 
 Enter a group URL or scan a QR code. Open and validate the group, load the
-first ledger and show identity selection. Git uses the device's SSH key to clone
+first ledger and show identity selection. A group without ledgers opens empty
+and offers **New trip** (Flow 5). Git uses the device's SSH key to clone
 the repository.
 
 If access fails or storage is empty or invalid, stay on onboarding.
@@ -354,14 +355,11 @@ history from one that failed to load.
 sequenceDiagram
     participant UI as App UI
     participant C as Core
-    participant B as Backend
     UI->>C: ReadHistory(scope)
-    C->>B: read_history(scope)
-    alt available
-        B-->>C: entries
+    alt log loaded
+        C->>C: read entries from the folded log
         C-->>UI: render history
-    else unavailable
-        B-->>C: error
+    else log failed to load
         C-->>UI: notify and offer retry
     end
 ```
@@ -402,3 +400,44 @@ sequenceDiagram
 ```
 
 </details>
+
+---
+
+## Flow 12 — Create a group
+
+Choose **New group** on the onboarding screen and enter your name. The app
+assigns a group ID and saves `group.created` and your `entity.added` in one
+step. No connection is needed. The new person becomes the selected identity, as
+in Flow 2. A remote can be attached later (Flow 13).
+
+---
+
+## Flow 13 — Attach a remote
+
+In settings, enter or scan a repository URL. On first contact, confirm the
+server's host key fingerprint. The app attaches the remote to the group.
+
+When a remote is attached for the first time, the app checks its structure. A
+malformed remote, or one with events but not exactly one `group.created`, is
+refused. The app then compares the remote with the local log. The first row
+that applies decides:
+
+| Remote | Local log | Result |
+|---|---|---|
+| No events | No events | Refuse. There is nothing to adopt. |
+| No events | Has events | Push the local log. |
+| Has events | No events | Adopt the remote's events. |
+| Has events of another group | Has events | Refuse. |
+| Has events of the same group | Has events | Sync as usual (Flow 8). |
+
+An **empty remote** has no files under `events/`. A README or `.gitignore` does
+not make it non-empty.
+
+On refusal, notify the user. The sync stops: nothing more is sent and nothing
+more changes. If the remote belongs to another group, the app stops syncing
+with it until the user attaches a remote again.
+
+If a step fails, the remote stays attached, and the events it has not confirmed
+stay pending. A later sync tries again, as long as the remote passes the same
+checks. Once a remote has confirmed a state, a deleted or rewritten log there
+is refused. The app never publishes to it again on its own.

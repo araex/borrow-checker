@@ -11,10 +11,15 @@ An **effect** asks the host to do work such as saving or fetching rates.
 
 Sync preserves event IDs and authors. Never run the original command again.
 
+Every load returns a log revision. A save is conditional on it: if the log
+changed in between, the save is refused as stale. The core loads again and
+checks the command against the new state before it retries.
+
 ## Shared domain events (persisted in the backend, synced)
 
 | Event | Payload (beyond envelope) |
 |---|---|
+| `group.created` | `group_id`: UUID |
 | `entity.added` | `entity`: Entity |
 | `entity.renamed` | `entity_id`: UUID, `new_display_name`: string |
 | `entity.removed` | `entity_id`: UUID |
@@ -53,5 +58,17 @@ framework capability implements them:
 - **show_qr** / **scan_qr** — display or read a QR code (onboarding, config transfer)
 - **read_ssh_keys** / **write_config** — access the device-local key material and app
   configuration
+- **confirm_host_key** — show the fingerprint of a server's host key on first contact
+  and return the user's decision. The host key is pinned only after the user confirms.
+  A declined key cancels the connection without pinning. A changed key later is a hard
+  error, not a prompt
 - **fetch_fx_rates** — query an external API for currency conversion rates
 - **notify** — surface a message or error to the user
+
+## Events file
+
+Events can be exported to one versioned JSON file that carries the group ID. It
+is the interchange format between backends and the backup format.
+
+Importing adds the file's events to the local log. It never starts a sync by
+itself. Imported events stay pending until a sync confirms them on the remote.

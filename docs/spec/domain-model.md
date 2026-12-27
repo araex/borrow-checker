@@ -10,8 +10,11 @@ Well-known primitives used below: `UUID`, `string`, `decimal` (exact decimal num
 
 ## Group
 
-The group itself. Contains the list of all `Entity` records. Identified by the backend
-storage it lives in (e.g. a git remote URL), not by a UUID of its own.
+The group itself. Contains the list of all `Entity` records.
+
+- `id`: UUID — assigned by the app when the group is created
+
+A remote repository can be attached later. It is not the group's identity.
 
 ## Entity
 

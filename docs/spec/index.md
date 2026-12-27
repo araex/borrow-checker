@@ -13,13 +13,12 @@ describe the planned app. Start with the [user flows](user-flows.md) for a tour.
 | Who changed what? | [History and conflicts](history.md) |
 | How do the parts fit together? | [Architecture](../architecture.md) |
 
-## Open decisions
+## Decisions
 
-### OD-1 — How should current state be maintained?
+### OD-1 — How should current state be maintained? (closed)
 
-Both options preserve the same history across devices and backends.
-
-- **Event sourcing** — rebuild the current records from the history of changes.
-- **Direct state** — save current records and their history in one operation.
+**Event sourcing** is chosen. The event log is the only stored source of truth.
+The core rebuilds the current records from it on every load. Direct state is
+not stored.
 
 [Differences from the current app](working/divergences.md) are background notes.

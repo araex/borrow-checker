@@ -47,16 +47,31 @@ stable so each frontend can explain a problem in its own words.
 
 ## Storage API
 
-| Operation | Contract |
-|---|---|
-| Open / load | Return local records, disputed versions and pending changes. |
-| Commit | Check expected versions and save data, history and pending sync status together. Retrying a change ID is safe. |
-| Read history | Include previous values and deleted records. |
-| Pull / push | Exchange changes by ID. Keep unacknowledged changes queued. |
-| Export / import | Preserve records, history, disputes and pending work across backends. |
+Storage keeps an append-only log of [events](spec/events.md). The core folds
+the log into current records each time it loads. Nothing else is stored as
+truth. The API has two capabilities: a log and, once a remote is attached, an
+exchange bound to that log.
 
-A backend may rebuild state from history or store both together. Device settings
-and credentials stay local. The core requests device services through the host,
+| Capability | Operation | Contract |
+|---|---|---|
+| Log | Load | Return every event, which of them are pending, and a log revision, read at one point in time. |
+| Log | Append | Add events in one step, only if the log revision is current. An event already present with the same content is skipped. The same ID with different content rejects the whole batch. |
+| Exchange | Fetch | Download the remote's events within limits, for the log revision the core loaded. The local log does not change. |
+| Exchange | Integrate | Add fetched events to the local log by ID, only if the log is still at that revision. |
+| Exchange | Push | Send the local events the remote is missing. |
+
+Storage unions events by ID. It never decides conflicts or validates domain
+rules; the core does. Pending means local events missing from the last
+accepted remote tip. Without an accepted remote tip, every local event is
+pending.
+
+Export and import move events through an [events file](spec/events.md#events-file).
+The [storage design](storage-design.md) has the details.
+
+The core answers `read_history` from the folded log. Storage has no history
+operation of its own.
+
+Device settings and credentials stay local. The core requests device services through the host,
 which returns results or errors tied to the original request.
 
 ## Working in parallel
