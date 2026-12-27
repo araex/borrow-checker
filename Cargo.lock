@@ -609,6 +609,7 @@ version = "0.1.0"
 dependencies = [
  "borrowchecker-core",
  "borrowchecker-storage",
+ "borrowchecker-storage-json",
  "cc",
  "chrono",
  "crux_core",
@@ -623,6 +624,17 @@ dependencies = [
 name = "borrowchecker-storage"
 version = "0.1.0"
 dependencies = [
+ "borrowchecker-storage",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
+name = "borrowchecker-storage-json"
+version = "0.1.0"
+dependencies = [
+ "borrowchecker-storage",
  "serde",
  "serde_json",
  "uuid",

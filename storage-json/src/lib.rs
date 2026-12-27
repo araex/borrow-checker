@@ -1,23 +1,31 @@
-//! JSON-file adapter: the whole document lives in one file, written atomically
-//! (temp file + rename) so a crash never leaves a half-written state.
+//! JSON-file adapter: the whole event-sourced document lives in one file,
+//! written atomically (temp file + rename) so a crash never leaves a
+//! half-written log. State is never stored — `load()` materializes it by
+//! folding the history through the injected [`Reducer`], exactly like every
+//! other backend.
 
 use std::fs;
 use std::path::PathBuf;
 
-use super::{
-    Change, Document, HistoryEntry, HistoryScope, LookupOutcome, PullResult, PushResult, Storage,
-    StorageError, VersionedState,
+use borrowchecker_storage::adapter_ops;
+use borrowchecker_storage::{
+    Change, Document, HistoryEntry, HistoryScope, LookupOutcome, PullResult, PushResult, Reducer,
+    Storage, StorageError, VersionedState,
 };
 
-/// A [`Storage`] backend persisting to a single JSON file.
+/// A [`Storage`] backend persisting the event log to a single JSON file.
 #[derive(Clone)]
 pub struct JsonFile {
     path: PathBuf,
+    reducer: Reducer,
 }
 
 impl JsonFile {
-    pub fn new(path: impl Into<PathBuf>) -> Self {
-        JsonFile { path: path.into() }
+    pub fn open(path: impl Into<PathBuf>, reducer: Reducer) -> Self {
+        JsonFile {
+            path: path.into(),
+            reducer,
+        }
     }
 
     fn read_doc(&self) -> Result<Option<Document>, StorageError> {
@@ -26,10 +34,10 @@ impl JsonFile {
                 let value: serde_json::Value = serde_json::from_slice(&bytes)
                     .map_err(|e| StorageError::Corrupt(e.to_string()))?;
                 // Reject a future envelope before looking at its unknown schema.
-                super::validate_format_value(&value)?;
+                adapter_ops::validate_format_value(&value)?;
                 let document: Document = serde_json::from_value(value)
                     .map_err(|e| StorageError::Corrupt(e.to_string()))?;
-                super::validate_format(&document)?;
+                adapter_ops::validate_format(&document)?;
                 Ok(Some(document))
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -52,9 +60,14 @@ impl JsonFile {
 
 impl Storage for JsonFile {
     fn load(&self) -> Result<Option<VersionedState>, StorageError> {
-        Ok(self.read_doc()?.map(|d| VersionedState {
-            version: d.version,
-            state: d.state,
+        let doc = self.read_doc()?;
+        if doc.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(VersionedState {
+            version: doc.as_ref().expect("checked").version,
+            state: adapter_ops::materialize(&doc, &self.reducer)?,
+            pending: adapter_ops::no_pending(),
         }))
     }
 
@@ -65,23 +78,23 @@ impl Storage for JsonFile {
                 .changes
                 .iter()
                 .find(|committed| committed.change_id == change.change_id)
-            && existing.content_hash == super::hash_content(change)
+            && existing.content_hash == adapter_ops::hash_content(change)
         {
             // Identical retry: return before creating a temp file or renaming.
             return Ok(document.version);
         }
-        let version = super::apply_commit(&mut doc, change)?;
+        let version = adapter_ops::apply_commit(&mut doc, change)?;
         let doc = doc.expect("document exists after a successful commit");
         self.write_doc(&doc)?;
         Ok(version)
     }
 
     fn lookup_change(&self, change: &Change) -> Result<Option<LookupOutcome>, StorageError> {
-        super::lookup_change_from(&self.read_doc()?, change)
+        adapter_ops::lookup_change_from(&self.read_doc()?, change)
     }
 
     fn read_history(&self, scope: HistoryScope) -> Result<Vec<HistoryEntry>, StorageError> {
-        Ok(super::read_history_from(&self.read_doc()?, scope))
+        Ok(adapter_ops::read_history_from(&self.read_doc()?, scope))
     }
 
     fn pull(&self) -> Result<PullResult, StorageError> {
@@ -97,14 +110,15 @@ impl Storage for JsonFile {
 
     fn export(&self) -> Result<serde_json::Value, StorageError> {
         let doc = self.read_doc()?.unwrap_or_else(Document::empty);
-        serde_json::to_value(doc).map_err(|e| StorageError::Corrupt(e.to_string()))
+        serde_json::to_value(adapter_ops::exportable(&doc))
+            .map_err(|e| StorageError::Corrupt(e.to_string()))
     }
 
     fn import(&self, data: serde_json::Value) -> Result<(), StorageError> {
-        super::validate_format_value(&data)?;
+        adapter_ops::validate_format_value(&data)?;
         let doc: Document =
             serde_json::from_value(data).map_err(|e| StorageError::Corrupt(e.to_string()))?;
-        super::validate_format(&doc)?;
+        adapter_ops::validate_format(&doc)?;
         self.write_doc(&doc)
     }
 

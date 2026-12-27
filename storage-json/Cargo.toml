@@ -1,0 +1,15 @@
+[package]
+name = "borrowchecker-storage-json"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+description = "JSON-file storage adapter for BorrowChecker: the whole event-sourced document in one atomically-written file"
+
+[dependencies]
+borrowchecker-storage = { path = "../storage" }
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+borrowchecker-storage = { path = "../storage", features = ["testkit"] }

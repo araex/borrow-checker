@@ -11,6 +11,7 @@ mod persist;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use borrowchecker_core::domain::{Screen, SplitMode};
 use borrowchecker_core::{
@@ -18,7 +19,8 @@ use borrowchecker_core::{
     ManagementOperationKind, ManagementOutcome, ManagementOutcomeVm, ParticipantOptionVm,
     RecoveryAction, SaveFailure, SaveOutcome, SaveState, StagedPersonVm, ViewModel, YourShareKind,
 };
-use borrowchecker_storage::{JsonFile, LookupOutcome, StorageError};
+use borrowchecker_storage::{LookupOutcome, Storage, StorageError};
+use borrowchecker_storage_json::JsonFile;
 use crux_core::Core;
 use slint::Model as _;
 use uuid::Uuid;
@@ -1020,7 +1022,7 @@ fn complete_management_ui(ui: &AppWindow, completion: &ManagementOutcomeVm) -> O
 fn dispatch(
     ui: &AppWindow,
     core: &SharedCore,
-    storage: &JsonFile,
+    storage: &dyn Storage,
     event: Event,
     last_form_context: &RefCell<FormContext>,
 ) {
@@ -1301,7 +1303,7 @@ fn dispatch(
 fn back_action(
     ui: &AppWindow,
     core: &SharedCore,
-    storage: &JsonFile,
+    storage: &dyn Storage,
     last_form_context: &RefCell<FormContext>,
 ) -> bool {
     if ui.get_keyboard_height() > 0.0 && !ui.get_ime_back_consumed() {
@@ -1552,10 +1554,10 @@ fn recovery_event(vm: &ViewModel) -> Option<Event> {
     }
 }
 
-fn wire_callbacks(
+fn wire_callbacks<S: Storage + Clone + 'static>(
     ui: &AppWindow,
     core: &SharedCore,
-    storage: &JsonFile,
+    storage: &S,
     last_form_context: &Rc<RefCell<FormContext>>,
 ) {
     macro_rules! wire {
@@ -2428,7 +2430,7 @@ fn clear_loading_after_first_render(ui: &AppWindow) {
 pub fn run() {
     let ui = AppWindow::new().expect("failed to create the Slint window");
     ui.set_initial_loading(true);
-    let storage = persist::storage();
+    let storage: Arc<dyn Storage> = Arc::new(persist::storage());
     let (model, startup_error) = match persist::load_strict(&storage) {
         Ok(model) => (model.unwrap_or_default(), None),
         Err(error) => {
@@ -2510,13 +2512,13 @@ pub mod testing {
     }
 
     pub fn storage(path: PathBuf) -> JsonFile {
-        JsonFile::new(path)
+        JsonFile::open(path, persist::reducer())
     }
 
     pub fn dispatch(
         ui: &AppWindow,
         core: &SharedCore,
-        storage: &JsonFile,
+        storage: &dyn Storage,
         event: Event,
         context: &RefCell<FormContext>,
     ) {
@@ -2531,10 +2533,10 @@ pub mod testing {
         super::clear_loading_after_first_render(ui);
     }
 
-    pub fn wire(
+    pub fn wire<S: Storage + Clone + 'static>(
         ui: &AppWindow,
         core: &SharedCore,
-        storage: &JsonFile,
+        storage: &S,
         context: &Rc<RefCell<FormContext>>,
     ) {
         super::wire_callbacks(ui, core, storage, context);
@@ -2543,7 +2545,7 @@ pub mod testing {
     pub fn back(
         ui: &AppWindow,
         core: &SharedCore,
-        storage: &JsonFile,
+        storage: &dyn Storage,
         context: &RefCell<FormContext>,
     ) -> bool {
         super::back_action(ui, core, storage, context)
