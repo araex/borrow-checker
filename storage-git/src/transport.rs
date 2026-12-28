@@ -202,13 +202,28 @@ fn parse_scp_style(url: &str) -> Option<SshEndpoint> {
 }
 
 /// Maps a discovery-phase puregit error: protocol and parse failures are
-/// ambiguous discovery (`InvalidData`, never proof of absence); connection,
-/// authentication and host-key failures keep their classification.
+/// ambiguous discovery (`InvalidData`, never proof of absence), unless their
+/// text carries a deterministic refusal — an auth or host-key rejection keeps
+/// its classification (the same text indicators [`transport_error`] uses), so
+/// a deterministic sign-in failure is not retried or reported as ambiguity.
+/// All other variants keep their [`transport_error`] classification.
 pub fn map_discovery(e: puregit::error::Error) -> StorageError {
     use puregit::error::Error as E;
     match &e {
         E::Protocol(_) | E::Parse(_) => {
-            StorageError::InvalidData(format!("ambiguous remote discovery: {e}"))
+            let text = e.to_string();
+            let lower = text.to_lowercase();
+            if text.contains("ssh: HostKeyRejected") || lower.contains("host key") {
+                StorageError::HostKeyChanged
+            } else if lower.contains("auth")
+                || lower.contains("permission denied")
+                || lower.contains("401")
+                || lower.contains("403")
+            {
+                StorageError::Auth
+            } else {
+                StorageError::InvalidData(format!("ambiguous remote discovery: {e}"))
+            }
         }
         _ => transport_error(e),
     }

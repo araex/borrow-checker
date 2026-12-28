@@ -107,20 +107,23 @@ fn classify_advertisement(advert: &RefAdvertisement) -> Observation {
 ///
 /// Discovery is read-only, so ambiguous-discovery and network failures are
 /// retried a bounded number of times with a short backoff: servers
-/// intermittently reject the smart-HTTP advertisement probe (e.g. a transient
-/// HTTP 401 that a plain retry answers with 200), and a single failed probe
-/// must not condemn an otherwise healthy remote. Deterministic failures
-/// (auth, host key, unsupported remote, configuration) are returned at once.
+/// intermittently fail the smart-HTTP advertisement probe in ways a plain
+/// retry answers, and a single failed probe must not condemn an otherwise
+/// healthy remote. Deterministic classifications (auth and host-key refusals,
+/// which [`transport::map_discovery`] returns at once, plus unsupported
+/// remote and configuration failures) are never retried.
 pub fn observe(ctx: &SyncCtx) -> Result<Observation, StorageError> {
     let remote = ctx.remote.ok_or_else(|| invalid("no remote is bound"))?;
     let algo = ctx.repo.algo();
     transport::with_transport(remote, ctx.creds, ctx.home, algo, |t| {
         // Retry the advertisement probe on the SAME connection: some servers
         // (observed: GitHub) answer the first smart-HTTP request on a fresh
-        // connection with a transient HTTP 401 and the immediate retry with
-        // 200, while a new connection is challenged again. Discovery is
-        // read-only, so retrying is always safe; deterministic classifications
-        // (auth, host key, unsupported) are returned at once.
+        // connection with a transient failure and the immediate retry with
+        // success, while a new connection is challenged again. Discovery is
+        // read-only, so retrying is always safe. Auth and host-key refusals
+        // are deterministic and classified by `map_discovery` at once, so
+        // they are never retried; only Network and ambiguous-discovery
+        // InvalidData are.
         const ATTEMPTS: usize = 5;
         let mut last: Option<StorageError> = None;
         for attempt in 0..ATTEMPTS {
