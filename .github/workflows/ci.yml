@@ -30,12 +30,16 @@ jobs:
       - name: smoke-run desktop app (xvfb)
         run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb
+          # libxkbcommon-x11.so is dlopen'd at startup (xkbcommon-dl via
+          # winit/slint X11 keyboard handling); the app panics without it.
+          sudo apt-get install -y xvfb libxkbcommon-x11-0
           # The app runs until killed; exit code 124 from timeout means it stayed alive.
           xvfb-run -a sh -c 'timeout 10 cargo run; test $? -eq 124'
 
   # macOS: compile + test only (a human/araex runs the app locally).
+  # Push-only: macos runners queue for a long time, so PRs skip this job.
   macos:
+    if: github.event_name == 'push'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -47,7 +51,9 @@ jobs:
         run: cargo build --workspace
 
   # Android: build the debug APK (cargo-ndk + Gradle) and smoke-run it in an emulator.
+  # Push-only: the emulator smoke run can hang for hours; PRs skip this job.
   android:
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
