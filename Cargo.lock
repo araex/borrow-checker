@@ -625,6 +625,7 @@ dependencies = [
  "chrono",
  "crux_core",
  "i-slint-backend-testing",
+ "image",
  "serde",
  "serde_json",
  "sha2",
