@@ -5,8 +5,9 @@ description: Capture deterministic Before/After PNGs for visual UI pull requests
 
 # PR UI screenshots
 
-Use one labeled Before/After pair per affected screen. Image attachments do not
-count toward the PR description's three-line text limit.
+Use one labeled Before/After pair per affected screen. Keep captions short;
+captions and image attachments do not count toward the PR description's
+three-line prose limit.
 
 ## Capture
 
@@ -41,10 +42,14 @@ Check both images for sensitive data; public-repo attachments are readable
 without authentication. Then update the authorized PR:
 
 ```sh
-.agents/skills/pr-ui-screenshots/scripts/pr-shots.sh attach <pr> build/pr-shots/before-home.png build/pr-shots/after-home.png Home
+.agents/skills/pr-ui-screenshots/scripts/pr-shots.sh attach <pr> \
+  build/pr-shots/before-home.png build/pr-shots/after-home.png \
+  "Home balance header is dark" "Home balance header is red for verification"
 ```
 
-This uses `gh pr edit --attach` to append labeled images directly to the PR
-description. Only ignored PNGs under `build/pr-shots/` can be attached; the
-helper also refuses missing, empty, and tracked images. Do not use a third-party
-image host while direct upload is available.
+This prepends each visible caption immediately above its image and preserves the
+existing body below them. It uses `gh pr edit --body-file --attach` to upload
+and rewrite the local image references. Only ignored PNGs under
+`build/pr-shots/` can be attached; the helper also refuses missing, empty, and
+tracked images. Do not use a third-party image host while direct upload is
+available.

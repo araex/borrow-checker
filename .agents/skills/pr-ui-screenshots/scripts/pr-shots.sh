@@ -11,10 +11,10 @@ usage() {
     cat <<'EOF'
 usage:
   pr-shots.sh capture <fixture.json> <name>
-  pr-shots.sh attach <pr> <before.png> <after.png> [label]
+  pr-shots.sh attach <pr> <before.png> <after.png> <before-label> <after-label>
 
 capture writes build/pr-shots/<name>.png with SLINT_SCALE_FACTOR=1 by default.
-attach appends labeled Before/After images to the PR description via GitHub.
+attach prepends visible Before/After captions and images to the PR description.
 attach uses the current repository unless GITHUB_REPOSITORY is set.
 EOF
 }
@@ -49,18 +49,34 @@ case "${1:-}" in
         printf '%s\n' "$output"
         ;;
     attach)
-        [[ $# -ge 4 && $# -le 5 ]] || { usage; exit 2; }
+        [[ $# -eq 6 ]] || { usage; exit 2; }
         pr=$2
         before=$3
         after=$4
-        label=${5:-screen}
+        before_label=$5
+        after_label=$6
         [[ "$before" != "$after" ]] || { echo "before and after must differ" >&2; exit 2; }
-        [[ "$label" != *#* ]] || { echo "label cannot contain #" >&2; exit 2; }
+        [[ -n "$before_label" && -n "$after_label" ]] || {
+            echo "labels cannot be empty" >&2
+            exit 2
+        }
+        [[ "$before_label" != *$'\n'* && "$before_label" != *$'\r'* &&
+           "$after_label" != *$'\n'* && "$after_label" != *$'\r'* ]] || {
+            echo "labels must be single-line" >&2
+            exit 2
+        }
 
+        before_absolute=
+        after_absolute=
         for image in "$before" "$after"; do
             [[ -s "$image" ]] || { echo "image not found or empty: $image" >&2; exit 1; }
             [[ "$image" != *#* ]] || { echo "image path cannot contain #: $image" >&2; exit 2; }
             absolute=$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$image")
+            [[ "$absolute" != *">"* && "$absolute" != *"<"* &&
+               "$absolute" != *$'\n'* && "$absolute" != *$'\r'* ]] || {
+                echo "image path contains unsupported Markdown characters: $image" >&2
+                exit 2
+            }
             case "$absolute" in
                 "$PWD"/*)
                     relative=${absolute#"$PWD"/}
@@ -83,21 +99,48 @@ case "${1:-}" in
                     exit 1
                     ;;
             esac
+            if [[ "$image" == "$before" ]]; then
+                before_absolute=$absolute
+            else
+                after_absolute=$absolute
+            fi
         done
+        [[ "$before_absolute" != "$after_absolute" ]] || {
+            echo "before and after must differ" >&2
+            exit 2
+        }
 
         if ! gh pr edit --help 2>&1 | grep -- '--attach' >/dev/null; then
             echo "a gh version with 'pr edit --attach' is required" >&2
             exit 2
         fi
         if [[ -n "${GITHUB_REPOSITORY:-}" ]]; then
+            existing_body=$(gh pr view "$pr" --repo "$GITHUB_REPOSITORY" --json body --jq .body)
+        else
+            existing_body=$(gh pr view "$pr" --json body --jq .body)
+        fi
+        body_file=$(mktemp "$SHOT_DIR/pr-body.XXXXXX")
+        {
+            printf 'Before: %s\n' "$before_label"
+            printf '![Before](<%s>)\n\n' "$before_absolute"
+            printf 'After: %s\n' "$after_label"
+            printf '![After](<%s>)\n' "$after_absolute"
+            if [[ -n "$existing_body" ]]; then
+                printf '\n%s\n' "$existing_body"
+            fi
+        } > "$body_file"
+        if [[ -n "${GITHUB_REPOSITORY:-}" ]]; then
             gh pr edit "$pr" --repo "$GITHUB_REPOSITORY" \
-                --attach "$before#Before: $label" \
-                --attach "$after#After: $label"
+                --body-file "$body_file" \
+                --attach "$before" \
+                --attach "$after"
         else
             gh pr edit "$pr" \
-                --attach "$before#Before: $label" \
-                --attach "$after#After: $label"
+                --body-file "$body_file" \
+                --attach "$before" \
+                --attach "$after"
         fi
+        rm -f "$body_file"
         ;;
     *)
         usage
