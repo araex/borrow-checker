@@ -334,34 +334,52 @@ fn load_full(storage: &dyn Storage) -> Option<Model> {
 
 /// Like `load_full`, but reports corruption instead of silently treating the
 /// document as absent — a commit must never overwrite a damaged document.
-fn load_full_strict(storage: &dyn Storage) -> Result<Option<Model>, StorageError> {
+/// Also returns the storage-level pending list (event IDs committed locally
+/// but not yet synced) so cold starts can seed the pending indication.
+fn load_full_strict(storage: &dyn Storage) -> Result<(Option<Model>, Vec<Uuid>), StorageError> {
     match storage.load()? {
-        Some(VersionedState { version, state, .. }) => hydrate_model(version, state)
-            .map(Some)
+        Some(VersionedState {
+            version,
+            state,
+            pending,
+            ..
+        }) => hydrate_model(version, state)
+            .map(|model| (Some(model), pending))
             .map_err(StorageError::Corrupt),
-        None => Ok(None),
+        None => Ok((None, Vec::new())),
     }
 }
 
 /// Load the complete persisted model for reconciliation. The core restricts
 /// records after it has preserved the live selection and editable intent.
 pub fn load_reconciliation(storage: &dyn Storage) -> Result<Option<Model>, StorageError> {
-    load_full_strict(storage)
+    load_full_strict(storage).map(|(model, _)| model)
 }
 
 /// Load the persisted model, keeping only the current group's records in
 /// memory — the rest stays on disk and is loaded on demand. Corruption and I/O
 /// failures are returned so the shell can expose a typed Retry state.
 pub fn load_strict(storage: &dyn Storage) -> Result<Option<Model>, StorageError> {
-    let Some(mut model) = load_reconciliation(storage)? else {
-        return Ok(None);
+    load_strict_with_pending(storage).map(|(model, _)| model)
+}
+
+/// Like [`load_strict`], but also returns the storage-level pending list (event
+/// IDs committed locally but not yet synced) so the shell can seed the pending
+/// indication at cold start: the session's sync bookkeeping is `#[serde(skip)]`
+/// and would otherwise reset on every relaunch.
+pub fn load_strict_with_pending(
+    storage: &dyn Storage,
+) -> Result<(Option<Model>, Vec<Uuid>), StorageError> {
+    let (model, pending) = load_full_strict(storage)?;
+    let Some(mut model) = model else {
+        return Ok((None, pending));
     };
     // Cold start (run()) and backend-switch build the core straight from this
     // funnel without dispatching ModelLoaded, so the fresh-device group
     // auto-select must happen here, before records are restricted.
     model.ensure_current_group();
     model.restrict_to_current_group();
-    Ok(Some(model))
+    Ok((Some(model), pending))
 }
 
 /// UI copy for load failures; raw storage errors stay in logs, never in the

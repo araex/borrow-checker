@@ -30,21 +30,6 @@ impl Harness {
         self.0.process_event(event)
     }
 
-    fn history(&self, entries: Vec<crate::domain::EventEnvelope>) {
-        let generation = self
-            .raw(Event::LoadHistory)
-            .into_iter()
-            .find_map(|effect| match effect {
-                Effect::ReadHistory(operation) => Some(operation.operation.generation),
-                _ => None,
-            })
-            .expect("history read while idle");
-        self.raw(Event::HistoryLoaded {
-            generation,
-            entries,
-        });
-    }
-
     fn ok(&self, event: Event) -> Vec<Effect> {
         let effects = self.raw(event);
         let acknowledgments: Vec<(Uuid, u64, u64)> = effects
@@ -1315,7 +1300,7 @@ fn management_vm_projects_group_members_past_members_and_copy() {
 }
 
 #[test]
-fn duplicate_group_names_are_advisory_and_never_block_creation() {
+fn duplicate_group_names_are_refused_and_never_block_creation() {
     let harness = setup_group(&["Ana"]);
     let existing = harness.view().groups[0].id;
     harness.ok(Event::Navigate(Screen::GroupNew));
@@ -1326,31 +1311,68 @@ fn duplicate_group_names_are_advisory_and_never_block_creation() {
     assert_eq!(duplicate.message, "A group named Lisbon already exists.");
     assert_eq!(duplicate.open_existing_group, Some(existing));
     assert_eq!(duplicate.matches.len(), 1);
-    assert!(vm.group_new.can_create, "duplicate names are advisory only");
+    assert!(!vm.group_new.can_create, "duplicate names block creation");
 
-    let operation = harness.operation(Event::CreateGroup);
-    harness.ack(&operation);
+    // Core backstop: the duplicate create is refused — no persist operation,
+    // no new group, and the warning stays visible with the draft intact.
+    let effects = harness.raw(Event::CreateGroup);
+    assert!(
+        persist_operations(effects).is_empty(),
+        "duplicate create must not produce a persist operation"
+    );
     let vm = harness.view();
-    assert_eq!(vm.groups.len(), 2);
-    assert!(
-        vm.groups
-            .iter()
-            .all(|ledger| ledger.display_name == "Lisbon")
+    assert_eq!(vm.groups.len(), 1, "no duplicate group created");
+    assert_eq!(vm.groups[0].id, existing);
+    assert_eq!(
+        vm.group_new.duplicate_group.unwrap().message,
+        "A group named Lisbon already exists."
     );
-    assert_ne!(vm.groups[0].id, vm.groups[1].id);
-    assert!(
-        vm.groups
-            .iter()
-            .all(|ledger| !ledger.member_summary.is_empty())
-    );
-    harness.history(operation.events.clone());
-    let current = harness
+
+    // A uniquely named group still creates fine.
+    harness.ok(Event::SetNewGroupName("Porto".to_string()));
+    assert!(harness.view().group_new.can_create);
+    harness.ok(Event::CreateGroup);
+    assert_eq!(harness.view().groups.len(), 2);
+
+    // Renaming onto another group's name is refused the same way.
+    let porto = harness
         .view()
         .groups
-        .into_iter()
-        .find(|ledger| ledger.is_current)
-        .unwrap();
-    assert!(current.creation_detail.unwrap().ends_with(" UTC"));
+        .iter()
+        .find(|group| group.display_name == "Porto")
+        .unwrap()
+        .id;
+    harness.ok(Event::Navigate(Screen::GroupSettings));
+    let effects = harness.raw(Event::RenameGroup {
+        group_id: porto,
+        new_display_name: "  Lisbon  ".to_string(),
+    });
+    assert!(
+        persist_operations(effects).is_empty(),
+        "duplicate rename must not produce a persist operation"
+    );
+    let vm = harness.view();
+    assert_eq!(
+        vm.groups
+            .iter()
+            .find(|group| group.id == porto)
+            .unwrap()
+            .display_name,
+        "Porto",
+        "duplicate rename refused"
+    );
+    assert_eq!(
+        vm.group_settings.rename_error.as_deref(),
+        Some("A group named Lisbon already exists.")
+    );
+    assert!(
+        !vm.group_settings.can_save_rename,
+        "duplicate names block the rename save"
+    );
+    assert_eq!(
+        vm.group_settings.duplicate_group.unwrap().message,
+        "A group named Lisbon already exists."
+    );
 }
 
 #[test]
