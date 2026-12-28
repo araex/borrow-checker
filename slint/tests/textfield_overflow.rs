@@ -1,6 +1,6 @@
 #![cfg(debug_assertions)]
 
-//! Regression test for the storage-setup text-field overflow.
+//! Regression test for the storage-setup text-field overflow and scrolling.
 //!
 //! A single-line `TextInput` reports its full unwrapped text width as its
 //! layout min-width (i-slint-core `TextInput::layout_info`, `TextWrap::NoWrap`
@@ -9,15 +9,28 @@
 //! has no explicit `content-width`, so its auto-computed content width becomes
 //! `max(viewport, content min-width)` (i-slint-compiler `flickable.rs`):
 //! once the entered text is wider than the field, the content grows past the
-//! viewport, the form is pushed out of view and the whole UI scrolls
-//! sideways. The floating label `Text` has the same problem (default
-//! `overflow: clip` keeps its min-width at the full label width).
+//! viewport, the form is pushed out of view and the whole page scrolls
+//! sideways.
+//!
+//! The fix has two parts, both covered here:
+//! - `TextField` wraps the editor in a clipped viewport rectangle with an
+//!   explicit `min-width: 0px`, so the editor's text width no longer
+//!   propagates into the page layout; the page `Flickable`s pin
+//!   `content-width: self.width`.
+//! - Slint's `TextInput` does not scroll on its own (its docs delegate that
+//!   to the enclosing widget via `cursor-position-changed`), so `TextField`
+//!   implements the documented pattern: the editor is as wide as its text
+//!   (`width: max(parent.width, self.preferred-width)`) inside the clipped
+//!   viewport, and a `cursor-position-changed` handler shifts it so the
+//!   cursor stays visible.
 //!
 //! This test puts the backend-setup page on a phone-width window, fills the
-//! git fields with over-long values, and asserts that (a) no element extends
-//! past the window's right edge and (b) every labeled form element stays
-//! visible inside the content column (measured off the full-width Continue
-//! button).
+//! git fields with over-long values, and asserts that (a) the page content is
+//! not pushed sideways out of the window, (b) every labeled element and every
+//! editor viewport stays inside the content column (measured off the
+//! full-width Continue button), (c) all three editors are visible, and (d)
+//! moving the cursor to the end of an overflowing editor scrolls it left so
+//! the previously cut-off text becomes reachable.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -55,45 +68,39 @@ fn long_setup_text_stays_inside_the_content_column() {
     // The testing backend uses scale factor 1.0, so physical == logical px.
     let window_width = app.window().size().width as f32;
 
-    // (a) Nothing may extend past the window's right edge — that is what makes
-    // the whole page horizontally scrollable.
-    let mut worst: Option<(f32, String)> = None;
-    for el in ElementQuery::from_root(&app).find_all() {
-        let right = el.absolute_position().x + el.size().width;
-        if right > window_width + 1.0 {
-            let desc = format!(
-                "type={:?} id={:?} label={:?} right={right}px",
-                el.type_name(),
-                el.id(),
-                el.accessible_label().map(|l| l.to_string())
-            );
-            if worst.as_ref().is_none_or(|(w, _)| right > *w) {
-                worst = Some((right, desc));
-            }
-        }
-    }
+    // (a) The page content must not be pushed sideways out of the window.
+    // Before the fix the grown min-width made the Flickable content 1279px
+    // wide and shifted the whole form to x=424.5.
+    let setup_body = ElementHandle::find_by_element_id(&app, "AppWindow::setup-body")
+        .next()
+        .expect("setup-body must exist");
     assert!(
-        worst.is_none(),
-        "element extends past the {window_width}px window: {}",
-        worst.unwrap().1
+        setup_body.absolute_position().x <= 1.0,
+        "setup form pushed sideways: x={} (window {window_width}px)",
+        setup_body.absolute_position().x
+    );
+    assert!(
+        setup_body.size().width <= window_width + 1.0,
+        "setup form wider than the window: {}px > {window_width}px",
+        setup_body.size().width
     );
 
-    // (b) Every visible labeled element stays inside the content column,
-    // and all three git-backend editors are visible (if the form scrolled
-    // out of view, the clipped elements are not found at all). This is
-    // deliberately label-copy-agnostic: the secret field's label text
-    // varies with the entered URL scheme.
+    // The Continue button stretches across the content column; its right
+    // edge is the reference no form element may cross.
     let continue_btn = ElementHandle::find_by_accessible_label(&app, "Continue")
         .find(|e| e.accessible_role() == Some(AccessibleRole::Button))
         .expect("Continue button must be visible");
     let content_right = continue_btn.absolute_position().x + continue_btn.size().width;
 
-    let mut editors = 0;
+    // (b) Every labeled element stays inside the content column. Editors
+    // (role TextInput) are exempt: their element is as wide as their text by
+    // design and is clipped by the viewport rectangle — what must stay inside
+    // the column is the viewport, checked below.
     for el in ElementQuery::from_root(&app).find_all() {
         let Some(label) = el.accessible_label() else {
             continue;
         };
-        if label.is_empty() {
+        if label.is_empty() || el.accessible_role() == Some(AccessibleRole::TextInput) {
             continue;
         }
         let right = el.absolute_position().x + el.size().width;
@@ -104,12 +111,58 @@ fn long_setup_text_stays_inside_the_content_column() {
             el.accessible_role(),
             el.type_name(),
         );
-        if el.accessible_role() == Some(AccessibleRole::TextInput) {
-            editors += 1;
+    }
+
+    // (c) The three editor viewports stay inside the content column, and all
+    // three editors are visible (if the form scrolled out of view, the
+    // clipped elements are not found at all).
+    let viewports: Vec<ElementHandle> =
+        ElementHandle::find_by_element_id(&app, "TextField::editor-viewport").collect();
+    let editors: Vec<ElementHandle> = ElementQuery::from_root(&app)
+        .find_all()
+        .into_iter()
+        .filter(|e| e.accessible_role() == Some(AccessibleRole::TextInput))
+        .collect();
+    assert_eq!(viewports.len(), 3, "expected 3 editor viewports");
+    assert_eq!(
+        editors.len(),
+        3,
+        "expected the 3 git-backend editors to be visible"
+    );
+    for vp in &viewports {
+        let right = vp.absolute_position().x + vp.size().width;
+        assert!(
+            right <= content_right + 1.0,
+            "editor viewport overflows the content column: right edge {right}px > \
+             content right edge {content_right}px"
+        );
+    }
+
+    // (d) Moving the cursor to the end of an overflowing editor scrolls it
+    // left (Slint's TextInput does not scroll on its own; TextField shifts
+    // the editor via cursor-position-changed). Short text must not scroll.
+    // Viewports and editors appear in the same document order (one pair per
+    // TextField), so they can be zipped.
+    for (vp, ed) in viewports.iter().zip(editors.iter()) {
+        let overflowing = ed.size().width > vp.size().width + 1.0;
+        let x_before = ed.absolute_position().x;
+        // Clamped to the text end; fires cursor-position-changed.
+        ed.set_accessible_selection_offsets(0, 1_000_000);
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_millis(16));
+        let x_after = ed.absolute_position().x;
+        if overflowing {
+            assert!(
+                x_after < x_before - 1.0,
+                "overflowing editor did not scroll to reveal its end: \
+                 x {x_before}px -> {x_after}px (viewport {}px, editor {}px)",
+                vp.size().width,
+                ed.size().width
+            );
+        } else {
+            assert!(
+                (x_after - x_before).abs() <= 1.0,
+                "short text must not scroll: x {x_before}px -> {x_after}px"
+            );
         }
     }
-    assert_eq!(
-        editors, 3,
-        "expected the 3 git-backend editors (remote URL, secret, passphrase) to be visible"
-    );
 }
