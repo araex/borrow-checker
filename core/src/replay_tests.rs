@@ -1255,6 +1255,170 @@ fn delete_vs_edit_stays_a_dispute() {
 }
 
 #[test]
+fn automerge_falls_back_to_dispute_when_the_merged_version_is_invalid() {
+    let (group_id, ana, bo, events) = two_member_group();
+    let creation_heads = heads_of(&events);
+    let bo_added = events[2].id;
+    let base_expense = equal_expense(group_id, ana, &[ana, bo], 12);
+    let create = envelope(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        group_id,
+        DomainEvent::ExpenseCreated {
+            expense: base_expense.clone(),
+        },
+        ana,
+        vec![],
+        creation_heads.clone(),
+        1,
+    );
+    let mut after_create = events.clone();
+    after_create.push(create.clone());
+    let created_heads = heads_of(&after_create);
+
+    // Disjoint concurrent edits (description vs amount) that would auto-merge…
+    let mut version_a = base_expense.clone();
+    version_a.description = "Lunch A".to_string();
+    let update_a = envelope(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        group_id,
+        DomainEvent::ExpenseUpdated {
+            expense_id: base_expense.id,
+            expense: version_a,
+        },
+        ana,
+        vec![create.id],
+        created_heads.clone(),
+        2,
+    );
+    let mut version_b = base_expense.clone();
+    version_b.money.amount = BigDecimal::from(99);
+    let update_b = envelope(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        group_id,
+        DomainEvent::ExpenseUpdated {
+            expense_id: base_expense.id,
+            expense: version_b,
+        },
+        bo,
+        vec![create.id],
+        created_heads.clone(),
+        2,
+    );
+    // …plus a concurrent removal of a split member that the edits' basis
+    // context never saw. The merged expense still references the removed
+    // member, so validation rejects it and the record stays a dispute.
+    let remove_bo = envelope(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        group_id,
+        DomainEvent::MemberRemoved { member_id: bo },
+        ana,
+        vec![bo_added],
+        creation_heads,
+        2,
+    );
+    let mut history = after_create.clone();
+    history.push(update_a);
+    history.push(update_b);
+    history.push(remove_bo);
+
+    let model = validate_candidate(&history).expect("concurrent edits and removal");
+    assert_eq!(model.record_heads[&base_expense.id].len(), 2);
+    assert_eq!(
+        model.disputes.len(),
+        1,
+        "a merged version that fails validation falls back to a dispute"
+    );
+    assert_eq!(model.disputes[0].choices.len(), 2);
+}
+
+#[test]
+fn three_heads_merge_when_one_distinct_value_differs_from_the_base() {
+    let (group_id, ana, bo, events) = two_member_group();
+    let creation_heads = heads_of(&events);
+    let base_expense = equal_expense(group_id, ana, &[ana, bo], 12);
+    let create = envelope(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        group_id,
+        DomainEvent::ExpenseCreated {
+            expense: base_expense.clone(),
+        },
+        ana,
+        vec![],
+        creation_heads.clone(),
+        1,
+    );
+    let mut after_create = events.clone();
+    after_create.push(create.clone());
+    let created_heads = heads_of(&after_create);
+
+    let mut version_a = base_expense.clone();
+    version_a.description = "Lunch A".to_string();
+    let update_a = envelope(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        group_id,
+        DomainEvent::ExpenseUpdated {
+            expense_id: base_expense.id,
+            expense: version_a,
+        },
+        ana,
+        vec![create.id],
+        created_heads.clone(),
+        2,
+    );
+    let mut version_b = base_expense.clone();
+    version_b.money.amount = BigDecimal::from(99);
+    let update_b = envelope(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        group_id,
+        DomainEvent::ExpenseUpdated {
+            expense_id: base_expense.id,
+            expense: version_b,
+        },
+        bo,
+        vec![create.id],
+        created_heads.clone(),
+        2,
+    );
+    // A third concurrent edit that agrees with update_a on the description.
+    let mut version_c = base_expense.clone();
+    version_c.description = "Lunch A".to_string();
+    let update_c = envelope(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        group_id,
+        DomainEvent::ExpenseUpdated {
+            expense_id: base_expense.id,
+            expense: version_c,
+        },
+        bo,
+        vec![create.id],
+        created_heads,
+        2,
+    );
+    let mut history = after_create.clone();
+    history.push(update_a);
+    history.push(update_b);
+    history.push(update_c);
+
+    let model = validate_candidate(&history).expect("three concurrent updates");
+    assert_eq!(model.record_heads[&base_expense.id].len(), 3);
+    assert!(
+        model.disputes.is_empty(),
+        "the single distinct non-base value per field wins"
+    );
+    let merged = &model.expenses[0];
+    assert_eq!(merged.description, "Lunch A");
+    assert_eq!(merged.money.amount, BigDecimal::from(99));
+}
+
+#[test]
 fn member_references_resolve_against_the_basis_context_only() {
     let (group_id, ana, _bo, events) = two_member_group();
     let creation_heads = heads_of(&events);
