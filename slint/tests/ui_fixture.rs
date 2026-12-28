@@ -151,18 +151,13 @@ fn editor_fixture_labels_save_payer_and_inline_splits() {
     assert_label(&app, "Amount in EUR");
     assert_label(&app, "EUR");
     assert_label(&app, "Description");
-    assert!(
-        ElementHandle::find_by_accessible_label(&app, "Currency")
-            .next()
-            .is_none()
-    );
+    // The editor now offers the allowed-currency picker (fx milestone);
+    // the conversion section is present but unrated by default.
+    assert_label(&app, "Currency");
+    assert_label(&app, "Track in another currency (optional)");
+    assert!(button(&app, "CHF").accessible_enabled().unwrap());
     assert!(
         ElementHandle::find_by_accessible_label(&app, "Time")
-            .next()
-            .is_none()
-    );
-    assert!(
-        ElementHandle::find_by_accessible_label(&app, "Choose currency")
             .next()
             .is_none()
     );

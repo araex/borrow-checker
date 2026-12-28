@@ -787,6 +787,9 @@ pub enum Event {
     SetDraftDescription(String),
     SetDraftAmount(String),
     SetDraftCurrency(String),
+    /// Optional conversion inputs (fx-multi-currency design D2).
+    SetDraftConvertCurrency(String),
+    SetDraftRate(String),
     SetDraftDatetime(String),
     SetDraftPayer(Option<Uuid>),
     SetDraftSplitMode(SplitMode),
@@ -3715,6 +3718,16 @@ impl App for BorrowChecker {
                 bump_draft_revision(model);
                 render::render()
             }
+            Event::SetDraftConvertCurrency(currency) => {
+                model.session.draft.convert_currency = currency;
+                bump_draft_revision(model);
+                render::render()
+            }
+            Event::SetDraftRate(text) => {
+                model.session.draft.rate_text = text;
+                bump_draft_revision(model);
+                render::render()
+            }
             Event::SetDraftDatetime(datetime) => {
                 model.session.draft.datetime_text = datetime;
                 bump_draft_revision(model);
@@ -4622,14 +4635,14 @@ mod tests {
 
     /// Test shell that acknowledges successful persists immediately, like the
     /// real shell. Failure/ack tests use process_event_raw to control timing.
-    struct TestCore(Core<BorrowChecker>);
+    pub(crate) struct TestCore(Core<BorrowChecker>);
 
     impl TestCore {
-        fn view(&self) -> ViewModel {
+        pub(crate) fn view(&self) -> ViewModel {
             self.0.view()
         }
 
-        fn process_event(&self, event: Event) -> Vec<Effect> {
+        pub(crate) fn process_event(&self, event: Event) -> Vec<Effect> {
             let effects = self.0.process_event(event);
             let successes: Vec<(Uuid, u64, u64)> = effects
                 .iter()
@@ -4731,7 +4744,7 @@ mod tests {
         )
     }
 
-    fn entity_id(core: &TestCore, name: &str) -> Uuid {
+    pub(crate) fn entity_id(core: &TestCore, name: &str) -> Uuid {
         core.view()
             .members
             .iter()
@@ -4741,7 +4754,7 @@ mod tests {
     }
 
     /// Select the local identity in the current group (test plumbing).
-    fn select(core: &TestCore, member_id: Uuid) -> Event {
+    pub(crate) fn select(core: &TestCore, member_id: Uuid) -> Event {
         let vm = core.view();
         let group_id = vm
             .groups
@@ -4778,7 +4791,7 @@ mod tests {
     }
 
     /// Set up Ana (creator) + Bo in one group, returning the core.
-    fn setup_two_members() -> TestCore {
+    pub(crate) fn setup_two_members() -> TestCore {
         let core = core();
         core.process_event(Event::SetNewGroupName("Trip".to_string()));
         core.process_event(Event::SetCreatorName("Ana".to_string()));
@@ -4822,7 +4835,7 @@ mod tests {
     /// Rebuild raw draft input from the editor VM. This is test/setup plumbing,
     /// not a frontend path: frontends send raw edit events and never parse
     /// formatted preview text back into values.
-    fn draft_from_vm(vm: &EditorVm) -> ExpenseDraft {
+    pub(crate) fn draft_from_vm(vm: &EditorVm) -> ExpenseDraft {
         ExpenseDraft {
             description: vm.description.clone(),
             amount_text: vm.amount_text.clone(),
@@ -4850,7 +4863,7 @@ mod tests {
         }
     }
 
-    fn persist_effects(core: &TestCore, event: Event) -> Vec<PersistOperation> {
+    pub(crate) fn persist_effects(core: &TestCore, event: Event) -> Vec<PersistOperation> {
         core.process_event(event)
             .into_iter()
             .filter_map(|effect| match effect {
@@ -9692,6 +9705,9 @@ mod tests {
 mod fx_tests {
     use super::*;
     use crate::domain::{Group, Member, Ratio, Split, SplitKind, SplitMode};
+    use crate::tests::{
+        draft_from_vm, entity_id, persist_effects, select, setup_two_members,
+    };
     use std::str::FromStr;
 
     fn model_with_foreign_expense() -> (Model, Uuid, Uuid, Uuid) {
@@ -9806,6 +9822,50 @@ mod fx_tests {
         assert!(!model.session.fx_rates.contains_key("CHF"));
         assert!(model.session.fx_rates_failed.contains("CHF"));
         assert!(model.session.fx_rates_pending.is_empty());
+    }
+
+    #[test]
+    fn editor_flow_saves_a_rated_expense_with_frozen_conversion() {
+        let core = setup_two_members();
+        let ana = entity_id(&core, "Ana");
+        core.process_event(select(&core, ana));
+        core.process_event(Event::OpenExpenseForm(None));
+        let mut draft = draft_from_vm(&core.view().editor);
+        draft.amount_text = "100".to_string();
+        draft.currency = "CHF".to_string();
+        draft.convert_currency = "EUR".to_string();
+        draft.rate_text = "0.952".to_string();
+        core.process_event(Event::UpdateDraft(draft));
+        // The live preview shows the frozen converted amount.
+        assert_eq!(
+            core.view().editor.converted_preview.as_str(),
+            "→ tracked as 95.20 EUR"
+        );
+        let operation = persist_effects(&core, Event::SubmitExpense)
+            .into_iter()
+            .next()
+            .expect("rated expense persists");
+        let expense = operation.model.expenses.last().expect("expense");
+        // Original data preserved; debt tracked in the converted currency.
+        assert_eq!(expense.currency, "CHF");
+        assert_eq!(expense.amount.to_string(), "100");
+        assert_eq!(expense.converted_currency.as_deref(), Some("EUR"));
+        assert_eq!(
+            expense.converted_amount.as_ref().map(|a| a.to_string()),
+            Some("95.2".to_string())
+        );
+        assert_eq!(
+            expense.exchange_rate,
+            Some(Ratio::new(BigInt::from(119), BigInt::from(125)).unwrap())
+        );
+        // Balances land in the converted currency bucket only.
+        let balances = accounting::exact_balances(
+            expense.group_id,
+            &operation.model.expenses,
+            &operation.model.settlements,
+        );
+        assert!(!balances.is_empty());
+        assert!(balances.keys().all(|(_, currency)| currency == "EUR"));
     }
 
     #[test]

@@ -405,6 +405,15 @@ fn set_raw_editor(ui: &AppWindow, vm: &ViewModel) {
         editor.currency.clone()
     };
     ui.set_form_currency(ss(currency));
+    // Expense currency picker + optional manual conversion (design D2/D7).
+    ui.set_form_currencies(mrc(editor
+        .currencies
+        .iter()
+        .map(|currency| ss(currency.as_str()))
+        .collect::<Vec<_>>()));
+    ui.set_form_convert_currency(ss(editor.convert_currency.clone()));
+    ui.set_form_rate(ss(editor.rate_text.clone()));
+    ui.set_form_converted_preview(ss(editor.converted_preview.clone()));
     ui.set_custom_shares(mrc(editor
         .custom_shares
         .iter()
@@ -3227,6 +3236,64 @@ fn wire_callbacks(
                     &core,
                     &storage,
                     Event::SetDraftAmount(text.to_string()),
+                    last_form_context.as_ref(),
+                );
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_currency_picked(move |currency| {
+            if let Some(ui) = ui_handle.upgrade() {
+                if ui.get_write_locked() {
+                    return;
+                }
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::SetDraftCurrency(currency.to_string()),
+                    last_form_context.as_ref(),
+                );
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_convert_currency_picked(move |currency| {
+            if let Some(ui) = ui_handle.upgrade() {
+                if ui.get_write_locked() {
+                    return;
+                }
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::SetDraftConvertCurrency(currency.to_string()),
+                    last_form_context.as_ref(),
+                );
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_rate_changed(move |text| {
+            if let Some(ui) = ui_handle.upgrade() {
+                ui.set_form_rate(text.clone());
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::SetDraftRate(text.to_string()),
                     last_form_context.as_ref(),
                 );
             }

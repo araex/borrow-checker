@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::domain::{
-    Dispute, EventEnvelope, Expense, ExpenseDraft, Group, Member, NavTab, Screen, SplitKind,
+    Dispute, EventEnvelope, Expense, ExpenseDraft, Group, Member, NavTab, Ratio, Screen, SplitKind,
     SplitMode,
 };
 use crate::replay::CausalIndex;
@@ -340,6 +340,12 @@ pub struct EditorVm {
     pub assigned_ok: bool,
     pub can_save: bool,
     pub save_hint: String,
+    /// Optional conversion inputs (fx-multi-currency design D2): target
+    /// currency (empty = unrated expense) and the manual rate text, plus a
+    /// live preview of the frozen converted amount when the inputs parse.
+    pub convert_currency: String,
+    pub rate_text: String,
+    pub converted_preview: String,
     #[serde(default)]
     pub draft_impacts: Vec<DraftImpactVm>,
     pub error: Option<String>,
@@ -1508,9 +1514,45 @@ fn build_editor(model: &Model) -> EditorVm {
         assigned_ok: previews.assigned_ok,
         can_save,
         save_hint,
+        convert_currency: draft.convert_currency.clone(),
+        rate_text: draft.rate_text.clone(),
+        converted_preview: conversion_preview(draft),
         draft_impacts,
         error: draft.error.clone(),
     }
+}
+
+/// Live preview of the frozen converted amount for the editor's optional
+/// manual conversion (fx-multi-currency design D2/D3): "→ tracked as
+/// 95.20 EUR". Empty when the inputs are incomplete or invalid — save
+/// validation reports the error then.
+fn conversion_preview(draft: &ExpenseDraft) -> String {
+    let target = draft.convert_currency.trim();
+    if target.is_empty() {
+        return String::new();
+    }
+    let Ok(amount) = BigDecimal::from_str(draft.amount_text.trim()) else {
+        return String::new();
+    };
+    if amount <= 0 {
+        return String::new();
+    }
+    let Ok(rate) = BigDecimal::from_str(draft.rate_text.trim()) else {
+        return String::new();
+    };
+    if rate <= 0 {
+        return String::new();
+    }
+    let rate_exact = accounting::exact_decimal(&rate);
+    let Ok(ratio) = Ratio::new(rate_exact.numer().clone(), rate_exact.denom().clone()) else {
+        return String::new();
+    };
+    let converted =
+        accounting::round_to_payment_unit(&(accounting::exact_decimal(&amount) * ratio.rational()));
+    format!(
+        "→ tracked as {}",
+        accounting::format_display(&converted, target).0
+    )
 }
 
 fn dispute_vm(model: &Model, index: &CausalIndex, dispute: &Dispute) -> DisputeVm {

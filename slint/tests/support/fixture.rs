@@ -365,6 +365,14 @@ pub(super) fn fixture(name: &str) -> AppWindow {
     string_property!("form-description", set_form_description);
     string_property!("form-amount", set_form_amount);
     string_property!("form-currency", set_form_currency);
+    if value.get("form-currencies").is_some() {
+        app.set_form_currencies(model(
+            items(&value, "form-currencies")
+                .iter()
+                .map(|item| SharedString::from(item.as_str().unwrap_or_default()))
+                .collect::<Vec<_>>(),
+        ));
+    }
     string_property!("form-payer", set_form_payer);
     string_property!("form-payer-id", set_form_payer_id);
     string_property!("editing-version", set_editing_version);
