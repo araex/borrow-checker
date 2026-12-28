@@ -1,33 +1,97 @@
 # Working notes — divergences from the current app
 
 **Working document, not part of the final spec.** Lists where the desired behavior in
-this spec diverges from the current implementation (Tauri app, TOML files in a git
-repo). Used while writing the spec; discard or keep as migration notes later.
+this spec diverges from the current implementation. Used while writing the spec;
+discard or keep as migration notes later.
 
-- **Naming:** current code calls expenses `Transaction` (files `Transaction`,
-  commands `create_expense`/`update_expense`/`delete_expense`, storage keys
-  `split_ratios`, `paid_by_entity`, …). The spec's canonical term is **Expense**.
-- **Trips/ledgers removed:** the current backend trait has
-  `create_ledger`/`update_ledger`/`delete_ledger` but they are dead code
-  (`#[allow(dead_code)]`); no UI command exists. The spec has no ledger level at
-  all: the group is the sole expense-sharing concept, created with
-  `group.created` (Flow 5).
-- **Group identity:** the previous spec identified a group by its storage URL
-  (one group per repository). The spec now gives each group its own UUID,
-  scopes every event by `group_id`, and allows several groups per dataset.
-- **Settlement is read-only today:** `get_settlement`/`convert_settlement` only compute
-  suggested payments; nothing is persisted. The spec adds `settlement.recorded`.
-- **Member management:** today only `add_new_entity` (which also auto-selects the new
-  identity). Rename/remove exist as spec events `member.renamed`/`member.removed`,
-  not in the current app.
-- **Storage:** today one TOML file per expense under `ledgers/<name>/`, plus
-  `group.toml` and `.ledger.toml`. The spec defines data structures and a backend
-  interface instead; the file format is open. One storage holds one dataset with
-  several groups.
-- **Event sourcing:** if OD-1 picks the append-only log, existing TOML data needs a
-  one-time migration into initial events (groups/members/expenses as
-  `group.created`/`member.added`/`expense.created` events).
-- **Amounts:** today `f64` everywhere. The spec makes exact decimal/rational splits a
-  goal, not a requirement.
-- **Concurrency:** today refresh does pull/rebase/push and assumes no conflicts; the
-  spec keeps "rare, refine later" as an explicit open point.
+History: this file previously tracked divergences from the retired Tauri/TOML app
+(Transaction naming, `ledgers/<name>/` directories, TOML storage); that codebase no
+longer exists in this workspace. The entries below track the current Rust/Crux
+implementation (Slint UI in `slint/`, Crux core in `core/`, storage trait in
+`storage/` with `storage-json/` and `storage-git/` backends).
+
+## Open divergences
+
+- **Exchange-rate direction (open question, maintainer decision 2026-12: leave both
+  sides unchanged).** The spec defines `exchange_rate` as payment currency per
+  obligation unit — `docs/spec/domain-model.md` (~:77-79) and
+  `docs/spec/accounting.md` "Converted payments" (:58-72): "Clear CHF 100 at 1.05 EUR
+  per CHF → Pay EUR 105", "round once to the nearest payment unit, ties to even".
+  The code enforces the inverse: `core/src/replay.rs` (~:150-163) validates
+  `amount × exchange_rate == obligation_amount` exactly, with both amounts whole
+  payment units; `core/src/domain.rs` (~:95-99) documents this;
+  `core/src/replay_tests.rs` (~:477-490) pins it with a valid case (6 EUR × rate 2/1
+  = 12 USD obligation). Under the spec example the code would reject the payment.
+  Unreachable from the UI today (EUR-only). Recorded as an open question; neither
+  side is aligned.
+- **FX / converted payments not implemented.** `docs/spec/features.md`
+  (Multi-currency, :3-7) and `docs/spec/accounting.md` (Converted payments) describe
+  user-supplied and external rates; the code has
+  `SUPPORTED_CURRENCIES = ["EUR"]` (`core/src/validation.rs:35-37`), no
+  `fetch_fx_rates` effect (`core/src/lib.rs` Effect enum, :923-934), and
+  `Settlement::same_currency` is "the only shape the UI emits"
+  (`core/src/domain.rs:114-115`).
+- **QR onboarding / config export-import not implemented.** The spec has local
+  session events `config.exported`/`config.imported` (`docs/spec/events.md:44-45`),
+  QR onboarding (`docs/spec/features.md:78-80`) and flows 1/9
+  (`docs/spec/user-flows.md:10,324-325`); the code has form-based backend setup
+  (`Event::SubmitBackendSetup` → `Effect::OpenBackend` → `Event::BackendOpened`,
+  `core/src/lib.rs:696-697,2893,2944-2946`) and QR only for git invitation host-key
+  pinning (`storage-git/src/creds.rs`).
+- **Payment unit hardcoded.** `docs/spec/accounting.md:81` acceptance scenario "A
+  pays 10 whole units for three, no smaller unit exists" vs `PAYMENT_UNIT = "0.01"`
+  hardcoded (`core/src/accounting.rs:19`).
+- **Application API vs in-process core.** `docs/architecture.md` "Application API"
+  (:24-40) describes versioned messages with per-language bindings; the implemented
+  core is an in-process Crux core (`core/src/lib.rs`) with no bindings layer.
+  `docs/architecture.md` now carries an implementation-status note (added in the
+  same docs pass) framing that section as the spec-level target; the divergence
+  itself — no bindings layer exists — remains open.
+- **E2e artifacts predate storage format v4 and the group/member rename.** The
+  captured log `docs/e2e-shots/e2e-log.txt` (e.g. :46-56) shows `entity.*`/`ledger.*`
+  event types (`entity.added`, `ledger.created`, `ledger.participant_added`) that no
+  longer exist; it also predates the current script (random UUIDs, `expense.updated`-based
+  dispute resolution), so parts of the harness were already inconsistent before this
+  pass. Updated in the same pass: the seed is now generated by
+  `slint/examples/e2e_seed.rs` through the real `Storage::commit` path (format v4,
+  fixed UUIDs, verified via the app's cold-start load), `scripts/e2e-android.sh`
+  seeds a backend app-state `config.json`, and `scripts/e2e_pixels.py` materializes
+  state through the example's `dump` subcommand. Still open: every pixel/OCR
+  coordinate is unverified against the current UI, step h expects a disputed seed
+  record the seed does not contain, and steps j-p encode the retired
+  entity-directory/ledger model — all gated behind `BC_E2E_LEGACY=1` in the script
+  header. The captured log stays stale until the run is re-captured on a device.
+
+## Resolved in the 2026-12 docs pass
+
+Docs aligned to code in the same docs pass; listed briefly with evidence.
+
+- **Member-name uniqueness.** Spec docs claimed names unique within the group; the
+  code deliberately allows duplicates (`core/src/validation.rs:57-65`; test
+  `core/src/lib.rs:4953` `add_member_allows_duplicate_names_and_selects_the_creator`);
+  group names remain unique (`core/src/lib.rs:3205` "A group named {name} already
+  exists."). Spec docs updated in the same pass.
+- **Effects catalog.** `docs/spec/events.md` Effects catalog vs the actual `Effect`
+  enum (`core/src/lib.rs:923-934`: Render, Persist, LookupChange, ReloadModel,
+  ReadHistory, ReadGroup, Notify, Sync, OpenBackend); spec-only effects
+  (show_qr/scan_qr/read_ssh_keys/write_config/fetch_fx_rates,
+  `docs/spec/events.md:61-64`) annotated as not implemented in the same pass. Note:
+  the storage trait's `HistoryScope` supports All/Group/Record
+  (`storage/src/lib.rs:255-260`) while the core's `ReadHistory` effect operation is
+  dataset-wide — `ReadHistoryOperation` carries only a `generation` field
+  (`core/src/lib.rs:881-887`).
+- **UI copy drift.** Shipped strings differed from `ui-copy.md`/`ui.md`: comma vs
+  em-dash in expense-row meta (`core/src/view.rs:787` `"{} paid, split {split}"`) and
+  error strings (`core/src/lib.rs` ~:944 `SAVE_ERROR`); activity row format
+  `"{actor} {verb} {summary}"` (`core/src/view.rs:724`); a 4th balance-header case
+  "Your balance is settled" exists in code (`core/src/view.rs:878-879`,
+  `HeaderKind::Neutral` at :165-174, whose comment notes ui-copy had no string for
+  it). Docs aligned in the same pass.
+- **sp vs px.** `ui-design-system.md` said "use sp on Android";
+  `slint/ui/theme.slint:2-4` states text roles are logical px with system
+  `font_scale` following as a documented exception. Doc aligned in the same pass.
+- **Settlement cancellation.** `docs/spec/accounting.md`'s examples table implied
+  user cancellation; the code runs a synchronous search with a time budget and no
+  cancellation (`core/src/settlement.rs` `Budget` :252-257, :155-178, :233-234;
+  `docs/spec/features.md:50-54` "Known limitation" paragraph). `accounting.md`
+  aligned in the same pass.

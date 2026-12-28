@@ -50,8 +50,9 @@ jobs:
       - name: build
         run: cargo build --workspace
 
-  # Android: build the debug APK (cargo-ndk + Gradle) and smoke-run it in an emulator.
-  # Push-only: the emulator smoke run can hang for hours; PRs skip this job.
+  # Android: build the debug APK (cargo-ndk + Gradle). The emulator smoke run
+  # was removed (no KVM on these runners — see the step comment below).
+  # Push-only: PRs skip this job.
   android:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest

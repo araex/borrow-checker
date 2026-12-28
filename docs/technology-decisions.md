@@ -1,8 +1,10 @@
 # Technology Decisions — Candidate Matrix
 
-**Status: candidates documented, NO decision made yet.** This document collects the
+**Status: DECIDED — P1 (Slint native UI + Crux core called in-process) was chosen
+(Dec 2026) and is implemented (see [../README.md](../README.md); `slint/` and `core/`
+crates).** This document is the pre-decision research record: it collects the
 candidate technologies for each decision area and evaluates them against the agreed
-requirements. The actual decision happens in a separate step.
+requirements, as they stood before the decision session.
 
 - Date: 2026-12 (written while preparing for 40C3)
 - Scope: greenfield re-implementation of BorrowChecker per [spec/](spec/index.md)
@@ -29,7 +31,7 @@ Settled with the team before candidate research:
 | R8 | Offline-first | Fully offline-capable; git repo is the primary serverless backend (per spec) |
 | R9 | NFRs to score | Developer experience; mature/adopted projects (stars, big users); upstream CI coverage; small install size & fast startup; emulator-first testing; CI-friendly builds for all targets |
 | R10 | Timeline / scope | Small team, tight timeline: **all nine user flows on Android + Linux demoable at 40C3 (Dec 27–30)** |
-| R11 | License | Open-source FOSS, exact license TBD |
+| R11 | License | **GPL-3.0-or-later** (decided; see `LICENSE` and `flathub/io.github.araex.BorrowChecker.metainfo.xml` `project_license`) |
 | R12 | Toolchain | cargo for Rust; a JS package manager/bundler **only if a webview stack is chosen** — native stacks need cargo alone (see D5) |
 | R13 | Comparison constraint | **Max 2 web UI frameworks** in the comparison; native UI solutions (GPUI, Slint, Makepad, …) must be included — web UI is considered to explode in frameworks/complexity |
 
@@ -180,10 +182,10 @@ Android-blocked. The proven Crux integrations are the official TS/Kotlin/Swift s
 | Sub-decision | Candidates | Notes / fit | Sources |
 |---|---|---|---|
 | JS package manager + bundler (R12) | **Only for webview stack A**: Bun / npm / pnpm + Vite (or Bun build/esbuild) | Native stacks (E–H in §3) need **cargo only** — no JS toolchain at all, which is the main complexity argument against web UI (R13). Bun: fastest, backed by Anthropic since Dec 2025; npm: most CI templates; pnpm: best disk/CI behavior | deployhq.com comparison 2026, vite.dev |
-| Android native build | **cargo-ndk** (Rust→NDK) + Gradle/Android Studio; `tauri android` if D1=Tauri; KMP tooling if CMP | Emulator-first testing on GitHub Actions runners with KVM, arm64-v8a/x86_64 system images | github.com/bbqsrc/cargo-ndk, marketplace/actions/android-emulator-runner |
+| Android native build | **cargo-ndk** (Rust→NDK) + Gradle/Android Studio; `tauri android` if D1=Tauri; KMP tooling if CMP | Emulator-first testing on GitHub Actions runners with KVM, arm64-v8a/x86_64 system images — **removed from CI: runners have no KVM; the APK build remains** (see `.github/workflows/ci.yml` android job) | github.com/bbqsrc/cargo-ndk, marketplace/actions/android-emulator-runner |
 | Linux packaging | **flatpak-builder** + Flathub (R7); runtime: Freedesktop SDK or GNOME (mind the webkit2gtk-4.1 EOL ~Sep 2027 if D1=Tauri) | Flathub requires FOSS license + appdata metadata; keep runtime current | docs.flathub.org |
 | Android distribution | **F-Droid** (R7): FOSS-only, reproducible builds, own metadata repo; sideload APK for v1 | No Google Play services (R6) — F-Droid forbids proprietary deps | f-droid.org docs |
-| CI | **GitHub Actions**: jobs for `cargo test`, frontend build, Android APK + emulator smoke test (KVM), Flatpak build via flatpak-builder, F-Droid metadata lint | Upstream-CI-coverage criterion (R9) applies to candidates, our own CI mirrors it | docs.github.com/actions |
+| CI | **GitHub Actions**: jobs for `cargo test`, frontend build, Android APK + emulator smoke test (KVM) — **emulator smoke test removed (no KVM on runners); APK build remains**, Flatpak build via flatpak-builder, F-Droid metadata lint | Upstream-CI-coverage criterion (R9) applies to candidates, our own CI mirrors it | docs.github.com/actions |
 
 ## 3. Coupled candidate stacks (combinations of D0–D4; A–G are U1, H is U2)
 
@@ -203,11 +205,17 @@ Android-blocked. The proven Crux integrations are the official TS/Kotlin/Swift s
 Each proposal is a full combination across D0–D5. All four share the same non-UI
 infrastructure: **Crux core** (the main architect's inspiration; R5 prefers the
 event/effect model, and `docs/spec` OD-1 names Crux — so Crux is the **default** in
-every proposal, hand-rolled remains only a D4 fallback), **git-over-SSH backend**
-(`git2`, per spec R8), **packaging** = sideload APK for v1 →
+every proposal, hand-rolled remains only a D4 fallback), **git backend**
+(originally proposed as git-over-SSH via `git2`, per spec R8; as implemented it uses
+puregit — vendored at `vendor/puregit` with a protocol-v2 banner fix, see the root
+`Cargo.toml` `[patch.crates-io]` comment; `storage-git/Cargo.toml` pins puregit 0.0.2
+with features `server`/`ssh`/`http`; transports SSH/HTTPS/file in
+`storage-git/src/transport.rs`), **packaging** = sideload APK for v1 →
 F-Droid + Flatpak later (R7), **CI** = GitHub Actions with `cargo test`, build of the
-UI, Android emulator smoke test on KVM arm64/x86_64 images, flatpak-builder, F-Droid
-metadata lint (D5). Reproducible Rust+NDK APK builds for F-Droid are documented and
+UI, Android APK build, flatpak-builder, F-Droid metadata lint (D5). The originally
+proposed Android emulator smoke test on KVM arm64/x86_64 images was **removed** — CI
+now builds the APK only (no KVM on GitHub runners; see the android job comment in
+`.github/workflows/ci.yml`). Reproducible Rust+NDK APK builds for F-Droid are documented and
 work (fixed timestamps, pinned NDK).
 
 **Crux is in all four proposals** — only the shell transport differs:
@@ -228,7 +236,7 @@ flowchart LR
   CI --> Test[cargo test + UI tests]
   Test --> APK[Android APK<br/>cargo-ndk + Gradle / tauri android]
   Test --> Flat[Flatpak<br/>flatpak-builder → Flathub]
-  APK --> Emu[emulator smoke test KVM arm64]
+  APK --> Emu[emulator smoke test KVM arm64<br/>REMOVED from CI: no KVM on runners — APK build only]
   APK --> FD[F-Droid metadata + reproducible build]
   Flat --> Flathub[Flathub review]
 ```
@@ -449,6 +457,10 @@ flowchart TB
 - Logging / crash reporting (F-Droid-compatible only) — later doc
 
 ## 6. Open questions for the decision session
+
+> **Resolution:** the session concluded with **P1 (Slint + Crux in-process)**,
+> license **GPL-3.0-or-later**, and CI as implemented in `.github/workflows/ci.yml`.
+> The questions below are the historical list, kept for the record.
 
 1. **D0 first**: one cross-platform UI (U1: P1 Slint / P2 webview / P3 GPUI) vs per-platform builds (U2: P4 — only if the shared Crux core dominates the UI code). Stack B (Flutter) is discarded. Recorded lean: none; the matrix decides. Note the toolchain-layer count in §3 (webview = 5+ layers, native Rust UI = cargo only).
 2. If A: which of the max 2 web frameworks — Svelte 5 vs React (R13)?

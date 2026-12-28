@@ -13,8 +13,20 @@ the [behavior spec](spec/index.md).
                     │
               Storage API
               ┌─────┴─────┐
-             Git      In-memory
+             Git      JSON file      In-memory
 ```
+
+> **Implementation status:** the implemented core is a Crux app called
+> in-process from the Slint shell — UI callback → `Event` →
+> `Core::process_event` → `Vec<Effect>` → shell executes → `Core::view()`
+> (see `core/src/lib.rs` and `slint/src/lib.rs`). The "Application API"
+> section below (versioned request/result messages + per-language bindings)
+> describes the spec-level target API; no bindings layer exists in the
+> workspace today. Likewise, the Storage API table's Pull/push and
+> Export/import rows correspond to today's trait methods `sync`,
+> `export_group`, `import_group`, `backup_dataset` and `restore_dataset`
+> (`storage/src/lib.rs`). Tracked gaps are listed in
+> [spec/working/divergences.md](spec/working/divergences.md).
 
 The **core** owns validation, balances, history and conflict decisions.
 Frontends own screens and input. A small host connects the core to storage

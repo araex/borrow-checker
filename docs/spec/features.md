@@ -6,25 +6,37 @@ Keep separate balances per currency. [Convert at payment time](accounting.md#con
 using a user-supplied rate first, then an external rate. If lookup fails,
 label 1:1 as an estimate. Ask the user to accept it explicitly or enter a rate.
 
+> **Implementation status:** Per-currency balances are implemented. FX
+> conversion is not: the core currently accepts only `EUR`
+> (`SUPPORTED_CURRENCIES` in `core/src/validation.rs`) and there is no
+> `fetch_fx_rates` effect. The conversion flow above is target behavior.
+
 ## Settlement optimization
 
 Find the fewest transfers that settle a group, separately for each original
 currency. Count only [nonzero payable balances](accounting.md#payable-balances).
-Group sizes are unrestricted.
+Group member count is unrestricted; the solver caps nonzero payable balances
+at 32 per currency (see below).
 
-> **Implementation status (2026-12):** Core solver and Crux events are
-> implemented. Slint UI wiring is not yet done. The table below describes
-> target UX; the current core exposes `ProposeSettlementPlan`,
-> `RecordSettlementPlan`, and `DismissSettlementPlan` events with plan data
-> in the ViewModel.
+> **Implementation status (2026-12):** Core solver, Crux events and Slint UI
+> wiring are implemented: the shell pushes `settlement_plans` into the UI
+> (`slint/src/lib.rs`) and wires the settle sheet's callbacks to
+> `ProposeSettlementPlan`, `RecordSettlementPlan`, and `DismissSettlementPlan`
+> events with plan data in the ViewModel. The 32-balance cap is enforced by the
+> solver (`MAX_MEMBERS` in `core/src/settlement.rs`, surfaced as
+> `PlanError::TooManyMembers`) and shown as a per-currency error in the settle
+> sheet. The table below describes target UX.
 
 | People | Action (target UX) |
 |---|---|
 | Up to 16 | Start automatically. |
 | 17 or more | Show count and currency, warn about time and offer Continue or Skip. |
 
-Keep the app responsive. Allow cancellation and stop safely if memory runs low.
-Leave other currencies available. Discard stale results when balances change.
+Keep the app responsive. Stopping safely if memory runs low is handled by the
+search budget (no partial plan escapes). User cancellation is planned
+follow-up work — see [Known limitation](#known-limitation-synchronous-search)
+below. Leave other currencies available. Discard stale results when balances
+change.
 [Examples](accounting.md#settlement-optimization-examples)
 
 ### Proven minimum with heuristic fallback
@@ -51,8 +63,11 @@ plan is shown and again before recording.
 
 Plan computation runs synchronously on the event path. A request-wide budget
 (1 second, shared across all currencies and all search phases) bounds the
-search time, but the UI thread is blocked during search. Moving search to a
-background worker with cancellation is planned follow-up work.
+search time, but the UI thread is blocked during search; when the budget is
+exhausted no partial plan is produced. The solver's `Budget` has a
+`cancelled` callback hook, but no caller wires it today, so there is no
+user-facing cancellation. Moving search to a background worker with
+cancellation is planned follow-up work.
 
 ## Split types
 
@@ -64,7 +79,8 @@ Check every shared change before saving.
 
 - Group names are non-empty and unique within the dataset; exact duplicates are
   refused on create and rename.
-- Member names are non-empty and unique within the group.
+- Member names are non-empty; duplicate names are allowed — records are
+  distinguished by member UUID, never by name.
 - Payer and split participants are members of the group.
 - Expenses have a positive amount, an ISO 4217 currency and complete splits.
 - Settlements have positive amounts and group members as parties.
@@ -76,6 +92,11 @@ Check every shared change before saving.
 On failure show the error and save nothing.
 
 ## QR onboarding
+
+> **Implementation status:** Not implemented. Backend setup today is
+> form-based (the core's `SubmitBackendSetup` event with backend kind, remote
+> URL and secret fields); there is no QR config transfer in the core or the
+> Slint shell. The flow below is target behavior.
 
 Transfer the storage URL and SSH keys to another device by QR code. After
 import, the device lists the storage's groups and the user picks one. Repository

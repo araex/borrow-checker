@@ -19,9 +19,16 @@ can live in one storage. These pages describe the planned app. Start with the
 
 ### OD-1 — How should current state be maintained?
 
+**DECIDED: event sourcing.** The implementation keeps the append-only envelope
+log in storage (`storage/src/envelope.rs`; the Git backend stores
+`events/<type>/<id>.json` files, see `storage-git/src/lib.rs`) and the core
+rebuilds state by replaying it (`replay::validate_candidate` in
+`core/src/replay.rs`, used from `core/src/lib.rs`).
+
 Both options preserve the same history across devices and backends.
 
-- **Event sourcing** — rebuild the current records from the history of changes.
+- **Event sourcing** — rebuild the current records from the history of changes. *(chosen)*
 - **Direct state** — save current records and their history in one operation.
 
-[Differences from the current app](working/divergences.md) are background notes.
+Known spec-vs-implementation gaps are tracked in
+[working/divergences.md](working/divergences.md).

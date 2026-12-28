@@ -1,76 +1,84 @@
 # MVP progress tracker
 
-Working document tracking which parts of `docs/spec/` the MVP branch
-(`mvp/slint-crux`) already implements. Updated at each milestone commit.
+Working document tracking which parts of `docs/spec/` the current
+implementation (merged to `main`) already implements. Updated at each
+milestone commit.
 Status: **done** / **partial** / **out of MVP scope**. All milestones M1-M5 landed; M2-M4 in one commit because the shell and UI are coupled.
 
 ## Milestones
 
 | Milestone | Content | Status |
 |---|---|---|
-| M1 | `storage/` crate: full `Storage` trait (load/commit/read_history/pull/push/export/import), `JsonFile` + `Memory` adapters, contract tests | done |
+| M1 | `storage/` crate: full `Storage` trait (load/commit/lookup_change/current_version/read_history/sync/export_group/import_group/backup_dataset/restore_dataset/clear, `STORAGE_FORMAT_VERSION = 4`), `JsonFile` adapter in the `storage-json/` crate, `Memory` adapter in `storage/src/memory.rs`, contract tests | done |
 | M2 | `core/` rewrite: domain types, event envelope, validation, exact accounting, unit tests | done |
 | M3 | shell wiring: startup load, persist effect → storage commit, dispatch loop | done |
-| M4 | Slint UI (default std-widgets theme + light palette): Identity / Ledgers / Ledger detail / Expense form / Settle / Settings pages | done |
+| M4 | Slint UI (custom dark design tokens in `slint/ui/theme.slint`): onboarding / backend-setup / home / group-new / group-settings / editor / review pages, plus payer / mode / ledger / member / add-member / settle sheets | done |
 | M5 | README + CI + this tracker finalized | done |
 
 ## Spec flows (docs/spec/user-flows.md)
 
 | Flow | MVP status | Notes |
 |---|---|---|
-| 1 Onboarding / join group | out of MVP scope | no git backend, no QR — local JSON group only |
-| 2 Pick or create identity | done | `entity.selected` + `entity.added`, duplicate names rejected |
-| 3 Manage group entities | done | add/rename/remove; removal = tombstone (history keeps the name), self-removal rejected |
-| 4 Create / edit / delete expense | done | equal-split UI; `expense.created/updated/deleted` envelopes |
-| 5 Browse ledgers / switch / new trip | done | `ledger.created/renamed`, participant add/remove, `ledger.switched` |
-| 6 View balances | done | exact balances + payable (rounded) display per accounting.md |
-| 7 Settle up | partial | manual `settlement.recorded` (payer/receiver/amount, same currency); no optimization, no FX |
-| 8 Sync / refresh | out of MVP scope | `pull`/`push` are no-ops on the local adapters |
-| 9 Settings, export/import config | partial (no QR) | entity/ledger management + `user.reset`; no QR (`config.exported/imported` out of scope) |
-| 10 Inspect history | out of MVP scope (UI) | history is stored and readable via `Storage::read_history`; no UI yet |
-| 11 Resolve expense conflict | done (resolve-before-push) | disputes derived from record heads during replay; sync gates the push on open conflicts (`SyncReport.conflicts`) and re-checks after every fetch; resolution is a durable `expense.resolved` linking all reviewed heads |
+| 1 Onboarding / join group | partial | backend setup exists (Git + JSON via `BackendConfig`, backend-setup page); no QR config transfer |
+| 2 Pick or create identity | done | `Event::SelectIdentity`; duplicate member names allowed (records distinguished by member UUID), only empty names rejected |
+| 3 Manage group members | done | add/rename/remove (`AddMember`/`RenameMember`/`RemoveMember`); removal = tombstone (`removed` flag, history keeps the name); self-removal rejected (`RemoveBlockReason::SelfMember`) |
+| 4 Create / edit / delete expense | done | equal + custom splits (ratio/fixed shares); `expense.created/updated/deleted` envelopes |
+| 5 Browse groups / switch / new group | done | `group.created`/`group.renamed`; group names unique; `Event::SwitchGroup` → `ReadGroup` → `Event::GroupLoaded` |
+| 6 View balances | done | exact balances + payable (rounded) display per accounting.md; balances hidden while a conflict is open |
+| 7 Settle up | done | settlement optimization (`core/src/settlement.rs`: `SettlementPlan`, `propose_plan`, max 32 nonzero balances per currency) with "Record payments" UI, plus manual same-currency `settlement.recorded`; no FX (EUR only) |
+| 8 Sync / refresh | done (git backend) | `Storage::sync` (fetch → core gate → push) in `storage-git`; `JsonFile::sync()` is a local no-op (single-device backend) |
+| 9 Settings, export/import config | partial (no QR) | group-settings + backend-setup pages exist; no QR config export/import (`config.exported`/`config.imported` not implemented) |
+| 10 Inspect history | partial | Activity tab lists history (`LoadHistory` → `ReadHistory` effect → `HistoryLoaded`); no per-change detail view |
+| 11 Resolve expense conflict | done (resolve-before-push) | disputes derived from record heads during replay; sync gates the push on open conflicts (`SyncReport.conflicts`, `Fold.open_conflicts`) and re-checks after every fetch; resolution is a durable `expense.resolved` linking all reviewed heads |
 
 ## Spec features (docs/spec/features.md)
 
 | Feature | MVP status | Notes |
 |---|---|---|
-| Multi-currency | partial | `currency` field kept, EUR only selectable, per-currency balances; no FX conversion |
-| Settlement optimization | out of MVP scope | manual settlements only |
-| Split types | partial | done: equal split among chosen participants in the UI; core stores `splits` list with fixed/ratio kinds |
-| Validation rules | done | name uniqueness, participant membership, positive amounts, complete splits |
-| QR onboarding | out of MVP scope | — |
-| Offline-first sync and backends | partial | done: local-first JSON backend; trait ready for git | local-first JSON backend behind the full `Storage` trait; git adapter later |
+| Multi-currency | partial | `currency` field kept, EUR only selectable (`SUPPORTED_CURRENCIES`), per-currency balances; no FX conversion |
+| Settlement optimization | done | `core/src/settlement.rs` (`SettlementPlan`, `propose_plan`, `MAX_MEMBERS = 32`); `ProposeSettlementPlan`/`RecordSettlementPlan`/`DismissSettlementPlan` events; "Record payments" in the settle sheet |
+| Split types | done | equal + custom splits; core stores `splits` list with fixed/ratio kinds (`SplitMode::Equal`/`Custom`) |
+| Validation rules | done | duplicate member names allowed (UUID-distinguished), group names unique, participant membership, positive amounts, complete splits |
+| QR onboarding | out of MVP scope | no QR config export/import flow (no events, no UI) |
+| Offline-first sync and backends | done | git backend (`storage-git/`) + local JSON backend (`storage-json/`) behind the full `Storage` trait |
 
 ## Domain events (docs/spec/events.md)
 
 | Event | MVP status |
 |---|---|
-| `entity.added` / `entity.renamed` / `entity.removed` | pending |
-| `ledger.created` / `ledger.renamed` / `ledger.participant_added` / `ledger.participant_removed` | pending |
-| `expense.created` / `expense.updated` / `expense.deleted` | pending |
+| `group.created` / `group.renamed` | done |
+| `member.added` / `member.renamed` / `member.removed` | done |
+| `expense.created` / `expense.updated` / `expense.deleted` | done |
 | `expense.resolved` | done | tagged `outcome` (replacement/deletion); envelope `previous` links every reviewed head |
 | `settlement.recorded` | done |
-| `group.joined` | out of MVP scope (no remote groups) |
-| `entity.selected` / `user.reset` / `ledger.switched` | done (local session events) |
-| `config.exported` / `config.imported` / `data.synced` | out of MVP scope |
+| `SelectIdentity` / `ResetIdentity` / `SwitchGroup` / `Synced` | done (local session events — core `Event`s, not domain events) |
+| `config.exported` / `config.imported` | out of MVP scope (not implemented) |
 
 ## Open decisions (docs/spec/index.md)
 
-- OD-1 (event sourcing vs direct state): the core keeps direct state plus a
-  tiny `last_event` index (record → last event ID, for envelope `previous`);
-  the event log itself lives in the storage document and is loaded on demand
-  via `Storage::read_history` (core `LoadHistory` → `ReadHistory` effect →
-  `HistoryLoaded`), never held in the Model.
-
-## Lazy per-ledger loading (post-M5 refinement)
-
-- In-memory `Model` holds entities + ledger metadata + session + ONLY the
-  current ledger's expenses/settlements; `Model::restrict_to_current_ledger()`
-  applied on shell load.
-- `Event::SwitchLedger` emits `Effect::ReadLedger` → shell `persist::read_ledger`
-  → `Event::LedgerLoaded { ledger_id, data }` swaps the current ledger's records
+- OD-1 (event sourcing vs direct state): resolved — the implementation is
+  event-sourced. Storage keeps the append-only envelope log
+  (`storage/src/envelope.rs`; the git backend stores `events/<type>/<id>.json`
+  per change), and the core replays it through `replay::validate_candidate`
+  (`Model::replay`). The `Model` holds materialized state plus the
+  `record_heads`/`heads` causal indexes (record → head event IDs for
+  `previous` links, group → head change IDs for `basis` capture) — there is
+  no `last_event` index. History is loaded on demand via `Storage::read_history`
+  (core `LoadHistory` → `ReadHistory` effect → `HistoryLoaded`), never held
   in the Model.
-- `commit()` merges the partial in-memory model into the full disk document:
-  wholesale replace of entities/ledgers/last_event/session, per-current-ledger
-  merge of expenses/settlements. Disk layout unchanged (single JSON doc).
+
+## Lazy per-group loading (post-M5 refinement)
+
+- In-memory `Model` holds groups (with their members) + session + ONLY the
+  current group's expenses/settlements; `Model::restrict_to_current_group()`
+  applied on shell load.
+- `Event::SwitchGroup` emits `Effect::ReadGroup` → shell reads the group's
+  records → `Event::GroupLoaded { group_id, generation, data }` swaps the
+  current group's records in the Model; a generation counter rejects stale
+  (ABA) responses, and the last-good view stays visible until the matching
+  response arrives.
+- `commit()` carries only the change's events plus the device-local session:
+  the event-sourced document has no state snapshot — state is re-derived
+  from the log on every load through the `Reducer`, so no disk merge is
+  needed (`slint/src/persist.rs` `change_from_prepared`).
 - History still on demand only (`LoadHistory`/`ReadHistory`), never in Model.

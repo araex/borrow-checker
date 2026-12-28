@@ -12,9 +12,10 @@
 //! `$XDG_CONFIG_HOME/borrowchecker/config.json` (or `~/.config/...`), else the
 //! system temp dir. TODO(Android): app-private dir via the activity context.
 //!
-//! Credentials at rest — known limitation (docs/storage-design.md
-//! "Credentials and transports" requires the SSH key stored ENCRYPTED in app
-//! data). This desktop build persists `GitConfig.credentials` (SSH key bytes,
+//! Credentials at rest — known limitation (tracked in
+//! docs/spec/working/git-storage-adapter-design.md under "Secrets": no OS
+//! keychain or encrypted credential file yet). This desktop build persists
+//! `GitConfig.credentials` (SSH key bytes,
 //! passphrase, HTTPS token) as plaintext JSON in the app-state file, which is
 //! written owner-only (mode 0600). No OS keychain (macOS Keychain / Secret
 //! Service) is available to this headless target, and no encryption
@@ -25,8 +26,8 @@
 //! `creds::KeyFile`, removed afterwards and swept at next-start recovery) and
 //! is never echoed to logs, URLs, config or journals. TODO: move credentials
 //! into an OS keychain (or an encrypted credential file with a keychain-backed
-//! key) when the target platform provides one; track in the docs agent's
-//! storage-design.md credential section.
+//! key) when the target platform provides one; track in
+//! docs/spec/working/git-storage-adapter-design.md ("Secrets" and open TODOs).
 
 use std::path::PathBuf;
 

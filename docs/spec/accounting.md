@@ -30,7 +30,9 @@ rounded screen values as inputs.
 
 ## Payable balances
 
-Use the smallest payment unit, such as CHF 0.01. Round individual shares for
+Use the smallest payment unit, such as CHF 0.01. (The implementation currently
+hardcodes the payment unit as 0.01 — `PAYMENT_UNIT` in `core/src/accounting.rs`;
+a currency with no smaller unit cannot occur today.) Round individual shares for
 display to the nearest unit, with ties to even. Mark them as approximate if
 the displayed shares no longer add up.
 
@@ -78,7 +80,7 @@ Later rates never change past payments.
 | A pays CHF 100 three times for A, B and C equally | B and C each owe exactly CHF 100. |
 | A pays CHF 0.01 entirely for B | B owes the full cent. |
 | A and B share CHF 0.01 paid by A | Each share displays as approximately zero. B owes A one cent. |
-| A pays 10 whole units for three, no smaller unit exists | +7, −3, −4 in ascending ID order. |
+| A pays 10 whole units for three, no smaller unit exists | +7, −3, −4 in ascending ID order. (Target behavior: not currently reachable — the implementation hardcodes the payment unit as 0.01, so a whole-unit currency cannot occur.) |
 
 ## Settlement optimization examples
 
@@ -87,5 +89,5 @@ Later rates never change past payments.
 | CHF +6, +4, −4, −6 | Two transfers, CHF 6 and CHF 4. |
 | 30 members, eight at +1 and eight at −1 CHF | Start automatically. Eight transfers. |
 | Same group, 16 people each owe EUR 1 to one more member | Warn for EUR only. Continuing gives 16 transfers. |
-| Cancel or run out of memory | No partial plan. Keep balances and history. |
+| Run out of memory (budget exhausted) | No partial plan. Keep balances and history. (User cancellation does not exist today — search is synchronous with a time budget; cancellation is planned follow-up, see [features.md](features.md#known-limitation-synchronous-search).) |
 | Sync changes balances during search | Discard the result and check the threshold again. |
