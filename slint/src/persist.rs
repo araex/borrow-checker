@@ -372,7 +372,7 @@ pub fn load_error_message(error: &StorageError) -> &'static str {
             "This data was saved by a different app version and can't be opened here."
         }
         StorageError::Corrupt(_) | StorageError::InvalidData(_) | StorageError::IdConflict(_) => {
-            "This history can't be read — the saved data looks damaged."
+            "This history can't be read. The saved data looks damaged."
         }
         StorageError::DatasetMismatch => {
             "This data belongs to a different dataset and can't be opened here."
@@ -411,7 +411,7 @@ pub fn sync_error_message(error: &StorageError) -> String {
         StorageError::Corrupt(_) | StorageError::InvalidData(_) | StorageError::IdConflict(_) => {
             // Never leak the raw internal error (event IDs, hashes); same
             // copy as the load path.
-            "This history can't be read — the saved data looks damaged.".to_string()
+            "This history can't be read. The saved data looks damaged.".to_string()
         }
         other => other.to_string(),
     }
@@ -1580,7 +1580,7 @@ mod tests {
         assert_eq!(vm.editor.description, "Lunch");
         assert_eq!(
             vm.recovery_message.as_deref(),
-            Some("Couldn't save locally — the change wasn't saved. Try again.")
+            Some("Couldn't save locally. The change wasn't saved. Try again.")
         );
         assert!(disk_model(&storage).expenses.is_empty());
 
