@@ -731,6 +731,12 @@ component TextField inherits Rectangle {
                 accessible-label: root.label;
                 input-type: root.input-type;
                 single-line: true;
+                // A single-line TextInput reports its full unwrapped text
+                // width as layout min-width, which would let long text push
+                // the editor past the field and widen the page's scroll
+                // content. Let the layout shrink it; the editor clips and
+                // scrolls its own text to keep the cursor visible.
+                min-width: 0px;
                 font-size: root.big ? 30px : 16px;
                 color: Colors.ink;
                 vertical-alignment: center;
@@ -745,6 +751,10 @@ component TextField inherits Rectangle {
         visible: root.label != "";
         x: Metrics.s4;
         y: 6px;
+        // Keep the label inside the field: an unbounded no-wrap Text reports
+        // its full text width as min-width and would spill past the field.
+        width: parent.width - 2 * Metrics.s4;
+        overflow: elide;
         font-size: 12px;
         color: editor.has-focus ? Colors.focus : Colors.muted;
         accessible-label: root.label;
@@ -2077,6 +2087,9 @@ export component AppWindow inherits Window {
                     y: root.safe-area-insets.top + global-banners.height;
                     width: root.width - self.x - root.safe-area-insets.right;
                     height: root.height - self.y - max(root.safe-area-insets.bottom, root.keyboard-height);
+                    // Pin the scroll content to the viewport width so no
+                    // child can make the whole page scroll sideways.
+                    content-width: self.width;
                     content-height: setup-body.preferred-height + Metrics.s8;
                     setup-body := VerticalLayout {
                         width: parent.width;
@@ -2208,6 +2221,7 @@ export component AppWindow inherits Window {
                     y: root.safe-area-insets.top + global-banners.height;
                     width: root.width - self.x - root.safe-area-insets.right;
                     height: root.height - self.y - max(root.safe-area-insets.bottom, root.keyboard-height);
+                    content-width: self.width;
                     content-height: onboarding-body.preferred-height + Metrics.s8;
                     onboarding-body := VerticalLayout {
                         width: parent.width;
