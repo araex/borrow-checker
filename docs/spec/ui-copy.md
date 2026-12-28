@@ -37,8 +37,9 @@ frontends say the same thing.
 | Editor buttons | Save · Delete expense (edit mode only) |
 | Editor fields | `Amount in {CURRENCY}` · Description (no currency or time inputs in the shipped editor) |
 | Split sentence | `Paid by {payer ▾}` and `and split {mode ▾}` (two phrases) |
-| Sheet titles | Choose payer · Choose split mode (Equally, Custom) · Groups · Settle up · Add member |
-| Share helper | `Leave blank to exclude. Enter an amount (20 = {CURRENCY} 20.00) or a ratio (1/2 = half the remainder).` |
+| Sheet titles | Choose payer · Choose split mode (Equally, Custom, Remainder) · Groups · Settle up · Add member |
+| Share helper (custom) | `Leave blank to exclude. Enter an amount (20 = {CURRENCY} 20.00) or a ratio (1/2 = half the remainder).` |
+| Share helper (remainder) | `Enter an amount to deduct it from the total (20 = {CURRENCY} 20.00), leave blank to share the remainder equally, or enter 0 to exclude.` |
 | Review screen | Conflict review · Keep this version · Revise instead · Delete expense (Keep and Revise are enabled only when a version is picked and the pick is not a deletion; Delete is always enabled — slint/ui/app.slint) |
 | Pending badge | Pending |
 
@@ -47,7 +48,7 @@ frontends say the same thing.
 | Where | String |
 |---|---|
 | Expense row share | `you lent {amount}` / `you owe {amount}` — payer lent total minus own share; others owe their share (zero if not in the split) |
-| Expense row meta | `{payer} paid, split {equally\|custom}` (comma, not a middot) |
+| Expense row meta | `{payer} paid, split {equally\|custom\|remainder}` (comma, not a middot) |
 | Activity row | `{actor} {verb} {summary}` (spaces; summary like `Lunch, 12.00 EUR`) |
 | Review choice | `{author}, {time}` (comma) + summary + amount; a deletion version's summary is `Deleted` and shows no amount |
 

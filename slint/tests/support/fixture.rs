@@ -385,6 +385,7 @@ pub(super) fn fixture(name: &str) -> AppWindow {
     bool_property!("can-resume-draft", set_can_resume_draft);
     bool_property!("editing", set_editing);
     bool_property!("equal-split", set_equal_split);
+    string_property!("split-mode", set_split_mode);
     bool_property!("empty-split", set_empty_split);
     bool_property!("save-enabled", set_save_enabled);
     bool_property!("running-ok", set_running_ok);
@@ -421,8 +422,13 @@ pub(super) fn fixture(name: &str) -> AppWindow {
     );
     string_property!("split-mode-equal-label", set_split_mode_equal_label);
     string_property!("split-mode-custom-label", set_split_mode_custom_label);
+    string_property!("split-mode-remainder-label", set_split_mode_remainder_label);
     string_property!("editor-split-equal-label", set_editor_split_equal_label);
     string_property!("editor-split-custom-label", set_editor_split_custom_label);
+    string_property!(
+        "editor-split-remainder-label",
+        set_editor_split_remainder_label
+    );
     bool_property!("has-groups", set_has_groups);
     bool_property!("save-pending", set_save_pending);
     bool_property!("write-locked", set_write_locked);
@@ -647,10 +653,10 @@ pub(super) fn fixture(name: &str) -> AppWindow {
             app.get_form_payer()
         )));
     }
-    let split_name = if app.get_equal_split() {
-        "equally"
-    } else {
-        "custom"
+    let split_name = match app.get_split_mode().as_str() {
+        "remainder" => "remainder",
+        "custom" => "custom",
+        _ => "equally",
     };
     if value.get("split-mode-button-label").is_none() {
         app.set_split_mode_button_label(SharedString::from(format!("and split {split_name}")));
@@ -668,6 +674,9 @@ pub(super) fn fixture(name: &str) -> AppWindow {
     if value.get("split-mode-custom-label").is_none() {
         app.set_split_mode_custom_label("and split custom".into());
     }
+    if value.get("split-mode-remainder-label").is_none() {
+        app.set_split_mode_remainder_label("and split remainder".into());
+    }
     if value.get("editor-split-equal-label").is_none() {
         app.set_editor_split_equal_label(SharedString::from(format!(
             "Paid by {} and split equally",
@@ -677,6 +686,12 @@ pub(super) fn fixture(name: &str) -> AppWindow {
     if value.get("editor-split-custom-label").is_none() {
         app.set_editor_split_custom_label(SharedString::from(format!(
             "Paid by {} and split custom",
+            app.get_form_payer()
+        )));
+    }
+    if value.get("editor-split-remainder-label").is_none() {
+        app.set_editor_split_remainder_label(SharedString::from(format!(
+            "Paid by {} and split remainder",
             app.get_form_payer()
         )));
     }

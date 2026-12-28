@@ -199,11 +199,11 @@ fn editor_fixture_labels_save_payer_and_inline_splits() {
 
     click(&button(&app, "and split equally"));
     assert_eq!(app.get_sheet(), "mode");
-    let modes = Rc::new(RefCell::new(true));
+    let modes = Rc::new(RefCell::new("equal".to_string()));
     let modes_clone = modes.clone();
-    app.on_change_mode(move |equal| *modes_clone.borrow_mut() = equal);
+    app.on_change_mode(move |mode| *modes_clone.borrow_mut() = mode.to_string());
     click(&button(&app, "Mode Custom"));
-    assert!(!*modes.borrow());
+    assert_eq!(&*modes.borrow(), "custom");
     assert!(!app.get_equal_split());
     assert_eq!(app.get_sheet(), "");
     assert_label(&app, "Custom split");
@@ -220,7 +220,7 @@ fn editor_fixture_labels_save_payer_and_inline_splits() {
     click(&button(&app, "and split custom"));
     assert_eq!(app.get_sheet(), "mode");
     click(&button(&app, "Mode Equally"));
-    assert!(*modes.borrow());
+    assert_eq!(&*modes.borrow(), "equal");
     assert!(app.get_equal_split());
     assert_eq!(app.get_sheet(), "");
     assert_label(&app, "Split equally");
@@ -1225,7 +1225,7 @@ fn shell_mode_switch_preserves_selection_text_and_save_semantics() {
     fixture
         .app
         .invoke_participant_toggled(bo_text.clone().into(), false);
-    fixture.app.invoke_change_mode(false);
+    fixture.app.invoke_change_mode("custom".into());
     assert_eq!(share_input(&fixture.app, &ana_text), "1/1");
     assert_eq!(share_input(&fixture.app, &bo_text), "");
 
@@ -1235,7 +1235,7 @@ fn shell_mode_switch_preserves_selection_text_and_save_semantics() {
     fixture
         .app
         .invoke_custom_share_changed(bo_text.clone().into(), "6".into());
-    fixture.app.invoke_change_mode(true);
+    fixture.app.invoke_change_mode("equal".into());
     assert!(participant_checked(&fixture.app, &ana_text));
     assert!(participant_checked(&fixture.app, &bo_text));
     assert_eq!(share_input(&fixture.app, &ana_text), "6");
@@ -1244,17 +1244,17 @@ fn shell_mode_switch_preserves_selection_text_and_save_semantics() {
     fixture
         .app
         .invoke_participant_toggled(bo_text.clone().into(), false);
-    fixture.app.invoke_change_mode(false);
+    fixture.app.invoke_change_mode("custom".into());
     assert_eq!(share_input(&fixture.app, &ana_text), "1/1");
     assert_eq!(share_input(&fixture.app, &bo_text), "");
 
     fixture
         .app
         .invoke_custom_share_changed(ana_text.clone().into(), "4".into());
-    fixture.app.invoke_change_mode(true);
+    fixture.app.invoke_change_mode("equal".into());
     assert!(participant_checked(&fixture.app, &ana_text));
     assert!(!participant_checked(&fixture.app, &bo_text));
-    fixture.app.invoke_change_mode(false);
+    fixture.app.invoke_change_mode("custom".into());
     assert_eq!(
         share_input(&fixture.app, &ana_text),
         "4",
@@ -1270,7 +1270,7 @@ fn shell_mode_switch_preserves_selection_text_and_save_semantics() {
         .invoke_custom_share_changed(ana_text.clone().into(), "1".into());
     assert!(fixture.app.get_save_enabled());
 
-    fixture.app.invoke_change_mode(true);
+    fixture.app.invoke_change_mode("equal".into());
     fixture
         .app
         .invoke_participant_toggled(ana_text.clone().into(), false);
@@ -1305,4 +1305,51 @@ fn shell_group_creation_maps_draft_and_navigates_only_after_ack() {
             .any(|member| member.display_name == "Cy" && member.is_selected),
         "the creator is the selected identity in the new group"
     );
+}
+#[test]
+fn shell_remainder_mode_switch_blanks_rows_and_keeps_save_enabled() {
+    i_slint_backend_testing::init_no_event_loop();
+    let fixture = ShellFixture::new("mode-switch");
+    fixture.open_editor();
+    fixture.wire();
+    let ana = member_id(&fixture.core, "Ana");
+    let bo = member_id(&fixture.core, "Bo");
+    let ana_text = ana.to_string();
+    let bo_text = bo.to_string();
+
+    fixture.app.invoke_change_mode("remainder".into());
+    assert_eq!(fixture.app.get_split_mode(), "remainder");
+    assert!(!fixture.app.get_equal_split());
+    // Equal → remainder blanks every row: all participants share the remainder.
+    assert_eq!(share_input(&fixture.app, &ana_text), "");
+    assert_eq!(share_input(&fixture.app, &bo_text), "");
+    // All-blank remainder is valid: everyone participates.
+    assert!(fixture.app.get_save_enabled());
+
+    // An entered amount stays a fixed deduction; blanks keep the remainder.
+    fixture
+        .app
+        .invoke_custom_share_changed(ana_text.clone().into(), "6".into());
+    assert!(fixture.app.get_save_enabled());
+    assert_eq!(share_input(&fixture.app, &ana_text), "6");
+    assert_eq!(share_input(&fixture.app, &bo_text), "");
+
+    // An explicit 0 excludes the member but keeps the draft saveable.
+    fixture
+        .app
+        .invoke_custom_share_changed(bo_text.clone().into(), "0".into());
+    assert!(fixture.app.get_save_enabled());
+    assert_eq!(share_input(&fixture.app, &bo_text), "0");
+    fixture
+        .app
+        .invoke_custom_share_changed(bo_text.clone().into(), "".into());
+
+    // remainder → custom keeps the rows; remainder → equal picks every row.
+    fixture.app.invoke_change_mode("custom".into());
+    assert_eq!(share_input(&fixture.app, &ana_text), "6");
+    assert_eq!(share_input(&fixture.app, &bo_text), "");
+    fixture.app.invoke_change_mode("remainder".into());
+    fixture.app.invoke_change_mode("equal".into());
+    assert!(participant_checked(&fixture.app, &ana_text));
+    assert!(participant_checked(&fixture.app, &bo_text));
 }
