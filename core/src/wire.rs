@@ -394,6 +394,7 @@ fn parse_expense(value: &serde_json::Value) -> Result<Expense, String> {
     let split_mode = match member_string(object, "split_mode", "expense")?.as_str() {
         "equal" => SplitMode::Equal,
         "custom" => SplitMode::Custom,
+        "remainder" => SplitMode::Remainder,
         other => return Err(format!("expense split_mode is not valid: '{other}'")),
     };
     let splits = member_value(object, "splits", "expense")?
@@ -440,6 +441,7 @@ fn expense_to_value(expense: &Expense) -> serde_json::Value {
         "split_mode": match expense.split_mode {
             SplitMode::Equal => "equal",
             SplitMode::Custom => "custom",
+            SplitMode::Remainder => "remainder",
         },
     })
 }

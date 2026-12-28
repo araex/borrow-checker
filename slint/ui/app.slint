@@ -1046,7 +1046,7 @@ component BottomSheet inherits Rectangle {
     in property <string> kind;
     in property <string> payer;
     in property <string> payer-id;
-    in property <bool> equal;
+    in property <string> mode: "equal";
     in property <[ParticipantItem]> payer-options: [];
     in property <[LedgerItem]> ledgers: [];
     in property <string> groups-title: "Groups";
@@ -1097,7 +1097,7 @@ component BottomSheet inherits Rectangle {
     in property <bool> reduced-motion: false;
     callback dismiss();
     callback payer-selected(id: string, name: string);
-    callback mode-selected(equal: bool);
+    callback mode-selected(mode: string);
     callback ledger-selected(id: string);
     callback new-group-clicked();
     callback group-settings-clicked();
@@ -1199,18 +1199,18 @@ component BottomSheet inherits Rectangle {
                         }
                         if root.kind == "mode": VerticalLayout {
                             spacing: Metrics.s2;
-                            for name[index] in ["Equally", "Custom"]: Target {
+                            for entry in [["Equally", "equal"], ["Custom", "custom"], ["Remainder", "remainder"]]: Target {
                                 background: Colors.card;
                                 border-color: Colors.outline;
                                 border-width: 1px;
                                 border-radius: Metrics.radius-card;
-                                accessible-label: index == 0 ? "Mode Equally" : "Mode Custom";
-                                clicked => { root.mode-selected(index == 0); }
+                                accessible-label: "Mode " + entry[0];
+                                clicked => { root.mode-selected(entry[1]); }
                                 HorizontalLayout {
                                     padding: Metrics.s4;
                                     spacing: Metrics.s3;
-                                    Body { text: name; horizontal-stretch: 1; }
-                                    Icon { kind: "check"; color: Colors.positive; visible: root.equal == (index == 0); width: 14px; height: 14px; horizontal-stretch: 0; vertical-stretch: 0; }
+                                    Body { text: entry[0]; horizontal-stretch: 1; }
+                                    Icon { kind: "check"; color: Colors.positive; visible: root.mode == entry[1]; width: 14px; height: 14px; horizontal-stretch: 0; vertical-stretch: 0; }
                                 }
                             }
                         }
@@ -1659,14 +1659,17 @@ export component AppWindow inherits Window {
     in-out property <string> split-mode-button-label: "and split equally";
     in-out property <string> split-mode-equal-label: "and split equally";
     in-out property <string> split-mode-custom-label: "and split custom";
+    in-out property <string> split-mode-remainder-label: "and split remainder";
     in-out property <string> editor-split-accessible-label: "Paid by Ana and split equally";
     in-out property <string> editor-split-equal-label: "Paid by Ana and split equally";
     in-out property <string> editor-split-custom-label: "Paid by Ana and split custom";
+    in-out property <string> editor-split-remainder-label: "Paid by Ana and split remainder";
     in-out property <string> form-payer-id: "";
     in-out property <[ParticipantItem]> payer-options: [];
     in-out property <string> editing-version: "";
     in-out property <bool> editing: false;
     in-out property <bool> equal-split: true;
+    in-out property <string> split-mode: "equal";
     in-out property <[ParticipantItem]> equal-participants: [];
     in-out property <[CustomShareItem]> custom-shares: [];
     in-out property <string> custom-share-hint: "Leave blank to exclude. Enter an amount (20 = EUR 20.00) or a ratio (1/2 = half the remainder).";
@@ -1721,7 +1724,7 @@ export component AppWindow inherits Window {
     callback open-ledger();
     callback dismiss-sheet();
     callback payer-selected(id: string, name: string);
-    callback change-mode(equal: bool);
+    callback change-mode(mode: string);
     callback ledger-selected(id: string);
     callback participant-toggled(id: string, checked: bool);
     callback description-changed(text: string);
@@ -2856,7 +2859,7 @@ export component AppWindow inherits Window {
                                 spacing: Metrics.s2;
                                 Body { text: "and split"; horizontal-stretch: 0; vertical-alignment: center; }
                                 mode-button := Btn {
-                                    text: root.equal-split ? "equally" : "custom";
+                                    text: root.split-mode == "equal" ? "equally" : root.split-mode == "remainder" ? "remainder" : "custom";
                                     trailing-icon: "caret";
                                     chip: true;
                                     horizontal-stretch: 0;
@@ -2917,7 +2920,7 @@ export component AppWindow inherits Window {
                         if !root.equal-split: VerticalLayout {
                             spacing: Metrics.s3;
                             accessible-role: groupbox;
-                            accessible-label: "Custom split";
+                            accessible-label: root.split-mode == "remainder" ? "Remainder split" : "Custom split";
                             for share in root.custom-shares: VerticalLayout {
                                 spacing: Metrics.s1;
                                 TextField {
@@ -3058,7 +3061,7 @@ export component AppWindow inherits Window {
             kind: root.sheet;
             payer: root.form-payer;
             payer-id: root.form-payer-id;
-            equal: root.equal-split;
+            mode: root.split-mode;
             payer-options: root.payer-options;
             ledgers: root.ledgers;
             groups-title: root.groups-sheet-title;
@@ -3112,13 +3115,14 @@ export component AppWindow inherits Window {
                 root.record-event("set_draft_payer");
                 root.payer-selected(id, name);
             }
-            mode-selected(equal) => {
-                root.equal-split = equal;
-                root.split-mode-button-label = equal ? root.split-mode-equal-label : root.split-mode-custom-label;
-                root.editor-split-accessible-label = equal ? root.editor-split-equal-label : root.editor-split-custom-label;
+            mode-selected(mode) => {
+                root.split-mode = mode;
+                root.equal-split = mode == "equal";
+                root.split-mode-button-label = mode == "equal" ? root.split-mode-equal-label : mode == "remainder" ? root.split-mode-remainder-label : root.split-mode-custom-label;
+                root.editor-split-accessible-label = mode == "equal" ? root.editor-split-equal-label : mode == "remainder" ? root.editor-split-remainder-label : root.editor-split-custom-label;
                 root.close-sheet();
                 root.record-event("set_draft_split_mode");
-                root.change-mode(equal);
+                root.change-mode(mode);
             }
             ledger-selected(id) => {
                 root.close-sheet();

@@ -777,6 +777,7 @@ fn expense_row(model: &Model, group_id: Uuid, expense: &Expense) -> ExpenseRowVm
     let split = match expense.split_mode {
         SplitMode::Equal => "equally",
         SplitMode::Custom => "custom",
+        SplitMode::Remainder => "remainder",
     };
     ExpenseRowVm {
         id: expense.id,
@@ -949,7 +950,7 @@ fn invalid_amount_previews(
                 fraction: 0.0,
             })
             .collect(),
-        SplitMode::Custom => custom_shares
+        SplitMode::Custom | SplitMode::Remainder => custom_shares
             .iter()
             .map(|share| BarSegmentVm {
                 color_index: share.color_index,
@@ -1117,6 +1118,101 @@ fn editor_previews(
                 assigned_ok: allocated == total,
             }
         }
+        SplitMode::Remainder => {
+            let Some(total) = total else {
+                return invalid_amount_previews(draft, equal_participants, custom_shares);
+            };
+            // Blank rows are participants: they share the remainder equally.
+            let mut entries: Vec<(&CustomShareVm, Option<SplitKind>)> = Vec::new();
+            for share in custom_shares {
+                match validation::parse_share_input(&share.input, &draft.currency) {
+                    Ok(kind) => entries.push((share, kind)),
+                    Err(message) => {
+                        return EditorPreviews {
+                            each_text: String::new(),
+                            assigned_text: "— of —".to_string(),
+                            remainder_text: message,
+                            bar: Vec::new(),
+                            preview_valid: false,
+                            assigned_ok: false,
+                        };
+                    }
+                }
+            }
+            let mut fixed_sum = exact_zero();
+            let mut blank_count = 0usize;
+            for (share, kind) in &entries {
+                match kind {
+                    Some(SplitKind::Fixed(amount)) => {
+                        fixed_sum += accounting::exact_decimal(amount)
+                    }
+                    Some(SplitKind::Ratio(_)) => {
+                        return EditorPreviews {
+                            each_text: String::new(),
+                            assigned_text: "— of —".to_string(),
+                            remainder_text: format!(
+                                "'{}' is a ratio — enter a fixed amount or leave blank to share the remainder.",
+                                share.input.trim()
+                            ),
+                            bar: Vec::new(),
+                            preview_valid: false,
+                            assigned_ok: false,
+                        };
+                    }
+                    None => blank_count += 1,
+                }
+            }
+            let remainder = &total - &fixed_sum;
+            let valid = if blank_count > 0 {
+                fixed_sum < total
+            } else {
+                fixed_sum == total
+            };
+            let each = if blank_count > 0 {
+                &remainder / accounting::Exact::from_integer(BigInt::from(blank_count as u64))
+            } else {
+                exact_zero()
+            };
+            let mut allocated = fixed_sum.clone();
+            if blank_count > 0 {
+                allocated += &remainder;
+            }
+            let bar = entries
+                .iter()
+                .map(|(share, kind)| {
+                    let value = match kind {
+                        Some(SplitKind::Fixed(amount)) => accounting::exact_decimal(amount),
+                        Some(SplitKind::Ratio(_)) => exact_zero(),
+                        None => each.clone(),
+                    };
+                    BarSegmentVm {
+                        color_index: share.color_index,
+                        fraction: (&value / &total).to_f32().unwrap_or(0.0),
+                    }
+                })
+                .collect();
+            EditorPreviews {
+                each_text: if blank_count > 0 {
+                    format!("{} each", approximate_amount(&each, currency))
+                } else {
+                    String::new()
+                },
+                assigned_text: format!(
+                    "{} of {} {}",
+                    approximate_amount(&allocated, currency),
+                    approximate_amount(&total, currency),
+                    if valid { "✓" } else { "✗" }
+                ),
+                remainder_text: format!(
+                    "{} remaining",
+                    approximate_amount(&(&total - &allocated), currency)
+                ),
+                bar,
+                preview_valid: valid,
+                // Exact and intentionally independent of preview validity.
+                assigned_ok: allocated == total,
+            }
+        }
     }
 }
 
@@ -1250,6 +1346,9 @@ fn build_editor(model: &Model) -> EditorVm {
         SplitMode::Custom => custom_shares
             .iter()
             .any(|share| !share.input.trim().is_empty()),
+        // In remainder mode every row participates — blank rows share the
+        // remainder — so any valid row is enough.
+        SplitMode::Remainder => custom_shares.iter().any(|share| share.valid),
     };
     let can_save = selection_valid && draft_impacts.is_empty();
     let save_hint = if let Some(impact) = draft_impacts.first() {
@@ -1262,6 +1361,11 @@ fn build_editor(model: &Model) -> EditorVm {
     let previews = editor_previews(draft, &equal_participants, &custom_shares);
     let custom_hint = if custom_shares.iter().any(|share| !share.valid) {
         "Remove stale rows and review the split before saving.".to_string()
+    } else if draft.split_mode == SplitMode::Remainder {
+        format!(
+            "Enter an amount to deduct it from the total (20 = {} 20.00); leave blank to share the remainder equally.",
+            draft.currency
+        )
     } else {
         format!(
             "Leave blank to exclude. Enter an amount (20 = {} 20.00) or a ratio (1/2 = half the remainder).",
@@ -1284,6 +1388,7 @@ fn build_editor(model: &Model) -> EditorVm {
         split_mode_label: match draft.split_mode {
             SplitMode::Equal => "equally",
             SplitMode::Custom => "custom",
+            SplitMode::Remainder => "remainder",
         }
         .to_string(),
         equal_participants,

@@ -49,6 +49,7 @@ pub struct FormContext {
     page: String,
     editing: String,
     equal_split: bool,
+    split_mode: String,
     recovery_toast: Option<String>,
     /// Shell-side flag: a sync failed with `RemoteUninitialized` on an
     /// established store, so the in-app recovery action (the explicit
@@ -66,6 +67,7 @@ impl FormContext {
             page: "onboarding".to_string(),
             editing: String::new(),
             equal_split: true,
+            split_mode: "equal".to_string(),
             recovery_toast: None,
             remote_recovery: false,
             management: HashMap::new(),
@@ -377,21 +379,28 @@ fn set_editor_view(ui: &AppWindow, vm: &ViewModel) {
     } else {
         editor.currency.clone()
     };
-    let split_name = if editor.split_mode == SplitMode::Equal {
-        "equally"
-    } else {
-        "custom"
+    let split_name = match editor.split_mode {
+        SplitMode::Equal => "equally",
+        SplitMode::Custom => "custom",
+        SplitMode::Remainder => "remainder",
+    };
+    let split_mode_str = match editor.split_mode {
+        SplitMode::Equal => "equal",
+        SplitMode::Custom => "custom",
+        SplitMode::Remainder => "remainder",
     };
     ui.set_amount_field_label(ss(format!("Amount in {currency}")));
     ui.set_payer_button_label(ss(format!("Paid by {payer_name}")));
     ui.set_split_mode_button_label(ss(format!("and split {split_name}")));
     ui.set_split_mode_equal_label(ss("and split equally"));
     ui.set_split_mode_custom_label(ss("and split custom"));
+    ui.set_split_mode_remainder_label(ss("and split remainder"));
     ui.set_editor_split_accessible_label(ss(format!(
         "Paid by {payer_name} and split {split_name}"
     )));
     ui.set_editor_split_equal_label(ss(format!("Paid by {payer_name} and split equally")));
     ui.set_editor_split_custom_label(ss(format!("Paid by {payer_name} and split custom")));
+    ui.set_editor_split_remainder_label(ss(format!("Paid by {payer_name} and split remainder")));
     ui.set_editing_version(ss(editor
         .editing
         .map(|id| id.to_string())
@@ -419,6 +428,7 @@ fn set_editor_view(ui: &AppWindow, vm: &ViewModel) {
         .unwrap_or_default()));
     ui.set_form_payer(ss(payer_name));
     ui.set_equal_split(editor.split_mode == SplitMode::Equal);
+    ui.set_split_mode(ss(split_mode_str));
     ui.set_equal_participants(mrc(editor
         .equal_participants
         .iter()
@@ -923,6 +933,12 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
         .map(|id| id.to_string())
         .unwrap_or_default();
     let equal_split = vm.editor.split_mode == SplitMode::Equal;
+    let split_mode = match vm.editor.split_mode {
+        SplitMode::Equal => "equal",
+        SplitMode::Custom => "custom",
+        SplitMode::Remainder => "remainder",
+    }
+    .to_string();
     let custom_rows = vm
         .editor
         .custom_shares
@@ -934,6 +950,7 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
         context.page != page
             || context.editing != editing
             || context.equal_split != equal_split
+            || context.split_mode != split_mode
             || context.custom_rows != custom_rows
     };
     if form_changed {
@@ -942,6 +959,7 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
             context.page = page.to_string();
             context.editing = editing;
             context.equal_split = equal_split;
+            context.split_mode = split_mode;
             context.custom_rows = custom_rows;
         }
         // This also covers non-text mode actions: the stored previous mode is
@@ -2689,18 +2707,20 @@ fn wire_callbacks(
         let core = core.clone();
         let storage = storage.clone();
         let last_form_context = last_form_context.clone();
-        ui.on_change_mode(move |equal| {
+        ui.on_change_mode(move |mode| {
             if let Some(ui) = ui_handle.upgrade() {
-                ui.set_equal_split(equal);
+                let split_mode = match mode.as_str() {
+                    "custom" => SplitMode::Custom,
+                    "remainder" => SplitMode::Remainder,
+                    _ => SplitMode::Equal,
+                };
+                ui.set_split_mode(ss(mode.as_str()));
+                ui.set_equal_split(split_mode == SplitMode::Equal);
                 dispatch(
                     &ui,
                     &core,
                     &storage,
-                    Event::SetDraftSplitMode(if equal {
-                        SplitMode::Equal
-                    } else {
-                        SplitMode::Custom
-                    }),
+                    Event::SetDraftSplitMode(split_mode),
                     last_form_context.as_ref(),
                 );
             }

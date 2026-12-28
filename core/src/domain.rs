@@ -57,11 +57,14 @@ impl Group {
 
 /// How the expense is split. "Equal" is its own mode — equal fixed amounts
 /// entered by hand stay a custom split (ui-screen-data invariant).
+/// "Remainder" deducts entered fixed amounts from the total and splits the
+/// remainder equally among the participants left blank.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SplitMode {
     #[default]
     Equal,
     Custom,
+    Remainder,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

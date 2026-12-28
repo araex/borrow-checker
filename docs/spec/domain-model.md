@@ -52,8 +52,10 @@ One entry in a group.
 - `currency`: currency
 - `datetime`: datetime — when the expense happened
 - `splits`: list of `Split` — how the amount is divided; must cover the whole amount
-- `split_mode`: `"equal"` or `"custom"` — how the splits were entered. Equal
-  fixed amounts entered by hand remain a custom split.
+- `split_mode`: `"equal"`, `"custom"` or `"remainder"` — how the splits were
+  entered. Equal fixed amounts entered by hand remain a custom split. Remainder
+  deducts entered fixed amounts from the total and splits the remainder
+  equally among the participants left blank.
 
 ## Split
 

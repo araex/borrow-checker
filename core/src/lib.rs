@@ -1137,13 +1137,24 @@ fn materialize_custom_from_equal(draft: &mut ExpenseDraft) {
     dedup_draft(draft);
 }
 
-fn restore_equal_from_custom(draft: &mut ExpenseDraft) {
+fn restore_equal_from_custom(draft: &mut ExpenseDraft, from: SplitMode) {
     draft.split_among = draft
         .custom
         .iter()
-        .filter(|share| !share.input.trim().is_empty())
+        // In remainder mode blank rows still participate (they share the
+        // remainder), so switching from remainder keeps every row picked.
+        .filter(|share| from == SplitMode::Remainder || !share.input.trim().is_empty())
         .map(|share| share.member_id)
         .collect();
+    dedup_draft(draft);
+}
+
+/// Equal → remainder: remainder has no exclusion (every row participates), so the
+/// per-member amounts reset to blank — everyone shares the remainder equally.
+fn materialize_remainder_from_equal(draft: &mut ExpenseDraft) {
+    for share in &mut draft.custom {
+        share.input = String::new();
+    }
     dedup_draft(draft);
 }
 
@@ -3388,7 +3399,7 @@ impl App for BorrowChecker {
                     // mode never silently drops the people in the expense.
                     draft.split_among =
                         expense.splits.iter().map(|split| split.member_id).collect();
-                    if expense.split_mode == SplitMode::Custom {
+                    if matches!(expense.split_mode, SplitMode::Custom | SplitMode::Remainder) {
                         draft.custom = participants
                             .iter()
                             .map(|id| {
@@ -3398,7 +3409,16 @@ impl App for BorrowChecker {
                                     .find(|split| split.member_id == *id)
                                     .map(|split| match &split.kind {
                                         SplitKind::Fixed(amount) => amount.to_string(),
-                                        SplitKind::Ratio(ratio) => ratio.to_string(),
+                                        // In remainder mode a ratio split is an
+                                        // equal share of the remainder, i.e. a
+                                        // blank row in the editor.
+                                        SplitKind::Ratio(ratio) => {
+                                            if expense.split_mode == SplitMode::Remainder {
+                                                String::new()
+                                            } else {
+                                                ratio.to_string()
+                                            }
+                                        }
                                     })
                                     .unwrap_or_default();
                                 CustomShareDraft {
@@ -3499,11 +3519,23 @@ impl App for BorrowChecker {
                     return render::render();
                 }
                 if model.session.draft.split_mode != split_mode {
-                    match split_mode {
-                        SplitMode::Custom => {
+                    let from = model.session.draft.split_mode;
+                    match (from, split_mode) {
+                        (SplitMode::Equal, SplitMode::Custom) => {
                             materialize_custom_from_equal(&mut model.session.draft)
                         }
-                        SplitMode::Equal => restore_equal_from_custom(&mut model.session.draft),
+                        (SplitMode::Equal, SplitMode::Remainder) => {
+                            materialize_remainder_from_equal(&mut model.session.draft)
+                        }
+                        (_, SplitMode::Equal) => {
+                            restore_equal_from_custom(&mut model.session.draft, from)
+                        }
+                        // Custom ↔ remainder share the per-member rows unchanged:
+                        // only the meaning of a blank row differs.
+                        (SplitMode::Custom, SplitMode::Remainder)
+                        | (SplitMode::Remainder, SplitMode::Custom) => {}
+                        // Same mode: unreachable behind the `!=` guard above.
+                        _ => {}
                     }
                 }
                 model.session.draft.split_mode = split_mode;
@@ -4144,7 +4176,7 @@ impl App for BorrowChecker {
                         .collect(),
                     error: None,
                 };
-                if expense.split_mode == SplitMode::Custom {
+                if matches!(expense.split_mode, SplitMode::Custom | SplitMode::Remainder) {
                     draft.custom = participants
                         .iter()
                         .map(|id| {
@@ -4154,7 +4186,13 @@ impl App for BorrowChecker {
                                 .find(|split| split.member_id == *id)
                                 .map(|split| match &split.kind {
                                     SplitKind::Fixed(amount) => amount.to_string(),
-                                    SplitKind::Ratio(ratio) => ratio.to_string(),
+                                    SplitKind::Ratio(ratio) => {
+                                        if expense.split_mode == SplitMode::Remainder {
+                                            String::new()
+                                        } else {
+                                            ratio.to_string()
+                                        }
+                                    }
                                 })
                                 .unwrap_or_default();
                             CustomShareDraft {
@@ -5054,6 +5092,104 @@ mod tests {
             Some("The fixed shares already cover the total. Remove some or leave a remainder.")
         );
         assert!(core.view().group.unwrap().expenses.is_empty());
+    }
+
+    #[test]
+    fn remainder_split_mode_deducts_amounts_and_splits_the_remainder_via_events() {
+        let core = setup_three_members();
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        let cleo = entity_id(&core, "Cleo");
+        core.process_event(Event::OpenExpenseForm(None));
+        core.process_event(Event::SetDraftSplitMode(SplitMode::Remainder));
+        // Equal → remainder resets the per-member rows to blank: everyone shares
+        // the remainder equally.
+        assert_eq!(core.view().editor.split_mode, SplitMode::Remainder);
+        assert_eq!(core.view().editor.split_mode_label, "remainder");
+        assert!(
+            core.view()
+                .editor
+                .custom_shares
+                .iter()
+                .all(|share| share.input.is_empty())
+        );
+        // All blank is a valid remainder split (pure remainder split).
+        assert!(core.view().editor.can_save);
+
+        core.process_event(Event::SetDraftAmount("90".to_string()));
+        // 30 deducted for Ana; 60 remainder split equally between Bo and Cleo.
+        assert_eq!(core.view().editor.each_text, "30.00 EUR each");
+        core.process_event(Event::SetCustomShare {
+            member_id: ana,
+            input: "30".into(),
+        });
+        let persisted = persist_effects(&core, Event::SubmitExpense);
+        assert_eq!(core.view().editor.error, None);
+        let group = core.view().group.unwrap();
+        assert!(group.expenses[0].meta.contains("split remainder"));
+        let expense = &persisted[0].model.expenses[0];
+        assert_eq!(expense.split_mode, SplitMode::Remainder);
+        let kind_of = |id: Uuid| {
+            expense
+                .splits
+                .iter()
+                .find(|split| split.member_id == id)
+                .map(|split| match &split.kind {
+                    SplitKind::Fixed(amount) => amount.to_string(),
+                    SplitKind::Ratio(ratio) => ratio.to_string(),
+                })
+        };
+        assert_eq!(kind_of(ana).as_deref(), Some("30"));
+        assert_eq!(kind_of(bo).as_deref(), Some("1/2"));
+        assert_eq!(kind_of(cleo).as_deref(), Some("1/2"));
+        // share_of: Ana owes 30, Bo and Cleo owe 30 each of the 90 total.
+        let thirty = crate::accounting::exact_decimal(&BigDecimal::from(30));
+        assert_eq!(crate::accounting::share_of(expense, ana), thirty);
+        assert_eq!(crate::accounting::share_of(expense, bo), thirty);
+        assert_eq!(crate::accounting::share_of(expense, cleo), thirty);
+
+        // Re-opening the saved expense restores blank rows for the remainder
+        // participants and the amount for the fixed one.
+        core.process_event(Event::OpenExpenseForm(Some(expense.id)));
+        let editor = core.view().editor;
+        assert_eq!(editor.split_mode, SplitMode::Remainder);
+        let input_of = |id: Uuid| {
+            editor
+                .custom_shares
+                .iter()
+                .find(|share| share.member_id == id)
+                .map(|share| share.input.clone())
+        };
+        assert_eq!(input_of(ana).as_deref(), Some("30"));
+        assert_eq!(input_of(bo).as_deref(), Some(""));
+        assert_eq!(input_of(cleo).as_deref(), Some(""));
+
+        // remainder → equal keeps every participant picked (blank rows
+        // participated in remainder).
+        core.process_event(Event::SetDraftSplitMode(SplitMode::Equal));
+        let editor = core.view().editor;
+        assert!(
+            editor
+                .equal_participants
+                .iter()
+                .all(|participant| participant.checked)
+        );
+
+        // Fixed shares covering the total are rejected.
+        core.process_event(Event::SetDraftSplitMode(SplitMode::Remainder));
+        core.process_event(Event::SetCustomShare {
+            member_id: bo,
+            input: "60".into(),
+        });
+        core.process_event(Event::SetCustomShare {
+            member_id: cleo,
+            input: "30".into(),
+        });
+        core.process_event(Event::SubmitExpense);
+        assert_eq!(
+            core.view().editor.error.as_deref(),
+            Some("The fixed shares already cover the total. Remove some or leave a remainder.")
+        );
     }
 
     #[test]

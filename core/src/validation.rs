@@ -199,6 +199,62 @@ fn build_splits(
             }
             Ok((splits, SplitMode::Custom))
         }
+        SplitMode::Remainder => {
+            // Entered amounts are deducted from the total; every blank row
+            // shares the remainder equally.
+            let mut splits: Vec<Split> = Vec::new();
+            let mut blanks: Vec<Uuid> = Vec::new();
+            for share in &draft.custom {
+                if !members.contains(&share.member_id) {
+                    continue;
+                }
+                match parse_share_input(&share.input, &draft.currency)? {
+                    None => blanks.push(share.member_id),
+                    Some(SplitKind::Fixed(amount)) => splits.push(Split {
+                        member_id: share.member_id,
+                        kind: SplitKind::Fixed(amount),
+                    }),
+                    Some(SplitKind::Ratio(_)) => {
+                        return Err(format!(
+                            "'{}' is a ratio — enter a fixed amount or leave blank to share the remainder.",
+                            share.input.trim()
+                        ));
+                    }
+                }
+            }
+            if splits.is_empty() && blanks.is_empty() {
+                return Err("Select at least one participant.".to_string());
+            }
+            let fixed_sum: BigDecimal = splits
+                .iter()
+                .filter_map(|s| match &s.kind {
+                    SplitKind::Fixed(f) => Some(f.clone()),
+                    _ => None,
+                })
+                .fold(BigDecimal::from(0), |a, b| a + b);
+            if blanks.is_empty() {
+                if fixed_sum != *total {
+                    return Err(format!(
+                        "Fixed shares add up to {}, but the total is {}. Make them match exactly.",
+                        crate::accounting::format_display(&fixed_sum, &draft.currency).0,
+                        crate::accounting::format_display(total, &draft.currency).0,
+                    ));
+                }
+            } else {
+                if fixed_sum >= *total {
+                    return Err(
+                        "The fixed shares already cover the total. Remove some or leave a remainder."
+                            .to_string(),
+                    );
+                }
+                let share = Ratio::equal_share(blanks.len())?;
+                splits.extend(blanks.into_iter().map(|member_id| Split {
+                    member_id,
+                    kind: SplitKind::Ratio(share.clone()),
+                }));
+            }
+            Ok((splits, SplitMode::Remainder))
+        }
     }
 }
 
@@ -346,7 +402,11 @@ pub fn build_expense(
     // inputs are kept so switching modes never discards the user's work.
     let split_participants: Vec<Uuid> = match draft.split_mode {
         SplitMode::Equal => draft.split_among.clone(),
-        SplitMode::Custom => draft.custom.iter().map(|c| c.member_id).collect(),
+        // Custom and remainder share the per-member rows; in remainder even blank
+        // rows participate (they share the remainder).
+        SplitMode::Custom | SplitMode::Remainder => {
+            draft.custom.iter().map(|c| c.member_id).collect()
+        }
     };
     let mut unique_participants = BTreeSet::new();
     if split_participants
@@ -518,7 +578,15 @@ pub fn validate_expense(model: &Model, expense: &Expense) -> Result<(), String> 
     for split in &expense.splits {
         let input = match &split.kind {
             SplitKind::Fixed(amount) => amount.to_string(),
-            SplitKind::Ratio(ratio) => ratio.to_string(),
+            // In remainder mode a ratio split is exactly a blank row (an equal
+            // share of the remainder), so it round-trips through blank.
+            SplitKind::Ratio(ratio) => {
+                if expense.split_mode == SplitMode::Remainder {
+                    String::new()
+                } else {
+                    ratio.to_string()
+                }
+            }
         };
         if let Some(share) = custom
             .iter_mut()
@@ -703,5 +771,117 @@ mod tests {
         );
         wire::payload_from_wire("settlement.recorded", &payload)
             .expect("canonical emission parses");
+    }
+
+    fn remainder_draft(amount: &str, ana: Uuid, bo: Uuid, ana_input: &str, bo_input: &str) -> ExpenseDraft {
+        ExpenseDraft {
+            description: "Dinner".to_string(),
+            amount_text: amount.to_string(),
+            currency: "EUR".to_string(),
+            datetime_text: String::new(),
+            paid_by: Some(ana),
+            split_mode: SplitMode::Remainder,
+            split_among: vec![ana, bo],
+            custom: vec![
+                CustomShareDraft {
+                    member_id: ana,
+                    input: ana_input.to_string(),
+                },
+                CustomShareDraft {
+                    member_id: bo,
+                    input: bo_input.to_string(),
+                },
+            ],
+            error: None,
+        }
+    }
+
+    #[test]
+    fn remainder_mode_deducts_fixed_amounts_and_splits_the_remainder_equally() {
+        let (model, ana, bo, group_id) = model_with_group();
+        // Ana takes a fixed 4, Bo (blank) gets the whole remainder.
+        let draft = remainder_draft("12", ana, bo, "4", "");
+        let expense =
+            build_expense(&model, group_id, Uuid::new_v4(), &draft, None).expect("valid draft");
+        assert_eq!(expense.split_mode, SplitMode::Remainder);
+        assert_eq!(expense.splits.len(), 2);
+        assert!(
+            matches!(&expense.splits[0].kind, SplitKind::Fixed(a) if a.to_string() == "4")
+                && expense.splits[0].member_id == ana
+        );
+        assert!(
+            matches!(&expense.splits[1].kind, SplitKind::Ratio(r) if r.to_string() == "1/1")
+                && expense.splits[1].member_id == bo
+        );
+        // share_of: fixed first, ratio takes the remainder.
+        assert_eq!(
+            crate::accounting::share_of(&expense, bo),
+            crate::accounting::exact_decimal(&BigDecimal::from(8))
+        );
+
+        // All blank: the remainder (the whole total) splits equally.
+        let draft = remainder_draft("12", ana, bo, "", "");
+        let expense =
+            build_expense(&model, group_id, Uuid::new_v4(), &draft, None).expect("valid draft");
+        assert!(
+            expense
+                .splits
+                .iter()
+                .all(|s| matches!(&s.kind, SplitKind::Ratio(r) if r.to_string() == "1/2"))
+        );
+
+        // The remainder split_mode round-trips through the wire format.
+        let payload = wire::payload_to_wire(&DomainEvent::ExpenseCreated {
+            expense: expense.clone(),
+        });
+        assert_eq!(payload["expense"]["split_mode"], serde_json::json!("remainder"));
+        let parsed = wire::payload_from_wire("expense.created", &payload).expect("parses");
+        let DomainEvent::ExpenseCreated { expense: back } = parsed else {
+            panic!("expected expense.created");
+        };
+        assert_eq!(back, expense);
+    }
+
+    #[test]
+    fn remainder_mode_rejects_ratio_inputs_and_overcovered_totals() {
+        let (model, ana, bo, group_id) = model_with_group();
+        // A ratio input is not a fixed amount.
+        let draft = remainder_draft("12", ana, bo, "1/2", "");
+        let err = build_expense(&model, group_id, Uuid::new_v4(), &draft, None)
+            .expect_err("ratio rejected");
+        assert!(
+            err.contains("is a ratio — enter a fixed amount or leave blank"),
+            "unexpected error: {err}"
+        );
+
+        // Fixed shares covering the total leave no remainder to split.
+        let draft = remainder_draft("12", ana, bo, "12", "");
+        let err = build_expense(&model, group_id, Uuid::new_v4(), &draft, None)
+            .expect_err("covered total rejected");
+        assert_eq!(
+            err,
+            "The fixed shares already cover the total. Remove some or leave a remainder."
+        );
+
+        // No blank rows: fixed shares must match the total exactly.
+        let draft = remainder_draft("12", ana, bo, "5", "6");
+        let err = build_expense(&model, group_id, Uuid::new_v4(), &draft, None)
+            .expect_err("mismatched total rejected");
+        assert!(
+            err.contains("Make them match exactly."),
+            "unexpected error: {err}"
+        );
+
+        // No blank rows and matching total is a valid fixed-only remainder split.
+        let draft = remainder_draft("12", ana, bo, "5", "7");
+        let expense =
+            build_expense(&model, group_id, Uuid::new_v4(), &draft, None).expect("valid draft");
+        assert_eq!(expense.split_mode, SplitMode::Remainder);
+        assert!(
+            expense
+                .splits
+                .iter()
+                .all(|s| matches!(&s.kind, SplitKind::Fixed(_)))
+        );
     }
 }
