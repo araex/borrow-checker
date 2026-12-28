@@ -13,9 +13,13 @@ rejected for everyone, admins included. Everything reaches `main` via a PR.
 3. **Open a PR** against `main` using the `gh` CLI (requires auth:
    `gh auth status`):
    `gh pr create --base main --title "<title>" --body "<body>"`
-4. **Get the CI state** of the PR. CI runs on every PR
-   (`.github/workflows/ci.yml`; jobs: linux, macos, android, flatpak):
-   `gh pr checks <pr-number>` — add `--watch` to wait for completion.
+4. **Get the CI state** of the PR. On PRs, CI runs the `linux` and `flatpak`
+   jobs (`.github/workflows/ci.yml`); `macos` and `android` are push-only
+   (android builds the APK without an emulator run). Wait with the repo
+   script — it fails fast on the first red check:
+   `scripts/wait-for-ci.sh <pr-number>`
+   Raw alternative: `gh pr checks <pr-number>` (add `--watch` to block until
+   all checks finish; it does not fail fast).
 5. **Merge only when every check is green**:
    `gh pr merge <pr-number> --merge`
    - No reviews are required — trusted contributors may merge their own PRs.
