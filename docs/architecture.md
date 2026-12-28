@@ -28,8 +28,10 @@ a particular language or framework. A frontend can start with saved examples.
 
 | Request | Result |
 |---|---|
-| Query · `GetLedger(id)` | Expenses, balances by currency, disputes and pending sync status |
-| Query · `ReadHistory(scope)` | Changes with authors, times and before/after values |
+| Query · `ListGroups` | Groups in the opened storage with their members |
+| Query · `GetGroup(id)` | Members, expenses, balances by currency, disputes and pending sync status |
+| Query · `ReadHistory(scope)` | Changes with authors, times and before/after values; scope is the dataset, one group or one record |
+| Command · `CreateGroup(change_id, group)` | Saved change ID or a structured error |
 | Command · `CreateExpense(change_id, expense)` | Saved change ID or a structured error |
 | Command · `ResolveExpense(change_id, expense_id, reviewed_ids, outcome)` | Saved change ID or updated versions to review |
 
@@ -49,19 +51,23 @@ stable so each frontend can explain a problem in its own words.
 
 | Operation | Contract |
 |---|---|
-| Open / load | Return local records, disputed versions and pending changes. |
+| Open / load | Return the dataset's groups, disputed versions and pending changes. |
 | Commit | Check expected versions and save data, history and pending sync status together. Retrying a change ID is safe. |
-| Read history | Include previous values and deleted records. |
-| Pull / push | Exchange changes by ID. Keep unacknowledged changes queued. |
-| Export / import | Preserve records, history, disputes and pending work across backends. |
+| Read history | Include previous values and deleted records; scope is the dataset, one group or one record. |
+| Pull / push | Exchange changes by ID across the whole dataset. Keep unacknowledged changes queued. Reject a remote bound to a different dataset. |
+| Export / import | Transfer one group or the whole dataset. Preserve records, history, disputes and pending work across backends. |
 
+One storage holds one dataset with a persistent dataset ID; groups get their IDs
+from the app at creation. Event and change IDs are dataset-wide, and every event
+is scoped to its group by `group_id`. Repository access exposes all groups in
+the dataset, and no adapter assumes a single group per storage or per device.
 A backend may rebuild state from history or store both together. Device settings
 and credentials stay local. The core requests device services through the host,
 which returns results or errors tied to the original request.
 
 ## Working in parallel
 
-Start with one shared test case. In an empty ledger Ana pays CHF 12 for
+Start with one shared test case. In an empty group Ana pays CHF 12 for
 herself and Bo, split equally, while offline. Expect Ana at +6, Bo at −6,
 one history entry and one pending change. After sync only the pending count
 drops to zero.

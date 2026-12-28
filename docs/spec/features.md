@@ -8,9 +8,9 @@ label 1:1 as an estimate. Ask the user to accept it explicitly or enter a rate.
 
 ## Settlement optimization
 
-Find the fewest transfers that settle a ledger, separately for each original
+Find the fewest transfers that settle a group, separately for each original
 currency. Count only [nonzero payable balances](accounting.md#payable-balances).
-Group and ledger sizes are unrestricted.
+Group sizes are unrestricted.
 
 > **Implementation status (2026-12):** Core solver and Crux events are
 > implemented. Slint UI wiring is not yet done. The table below describes
@@ -42,8 +42,8 @@ limit, no plan is produced and the user is asked to settle some balances
 manually first. (The 32-member limit comes from the solver's use of 32-bit
 bitmasks; lifting it requires a different algorithm and is future work.)
 
-Plans are bound to the ledger and balance snapshot they were computed from.
-Recording a stale plan (after a ledger switch or balance change) is rejected
+Plans are bound to the group and balance snapshot they were computed from.
+Recording a stale plan (after a group switch or balance change) is rejected
 with a prompt to generate a new plan. Every transfer is validated before a
 plan is shown and again before recording.
 
@@ -62,26 +62,40 @@ background worker with cancellation is planned follow-up work.
 
 Check every shared change before saving.
 
-- Entity names are unique within the group and non-empty.
-- Ledger participants belong to the group.
-- Payer and split participants belong to the ledger.
+- Group names are non-empty and unique within the dataset; exact duplicates are
+  refused on create and rename.
+- Member names are non-empty and unique within the group.
+- Payer and split participants are members of the group.
 - Expenses have a positive amount, an ISO 4217 currency and complete splits.
+- Settlements have positive amounts and group members as parties.
+- Every shared event carries its group's `group_id`; records reference only
+  members of their own group.
+- Incoming changes must be causally closed: every event referenced by
+  `previous` and every change referenced by `basis` is present before integration.
 
 On failure show the error and save nothing.
 
 ## QR onboarding
 
-Transfer the group URL and SSH keys to another device by QR code.
+Transfer the storage URL and SSH keys to another device by QR code. After
+import, the device lists the storage's groups and the user picks one. Repository
+access exposes all groups in the dataset — sharing a storage shares every group
+in it.
 
 ## Offline-first sync and backends
 
-Once connected to a group, save locally even when offline. On sync, pull remote
+Once connected to a storage, save locally even when offline. On sync, pull remote
 changes and push queued ones. Validate the combined result even after a clean
 merge. Keep all [disputed versions](history.md#expense-conflicts) for review.
+A dispute blocks only its own group; other groups in the dataset stay available.
+A remote bound to a different dataset is rejected.
 
-Handling conflicts outside expenses, such as duplicate names, remains open.
+Handling conflicts outside expenses, such as duplicate names created concurrently
+on two devices, remains open.
 
 ### Backend interface
 
-Git is the primary backend. Every [storage adapter](../architecture.md#storage-api)
+Git is the primary backend. One storage holds one dataset with several groups;
+no adapter assumes a single group per storage or per device. Every
+[storage adapter](../architecture.md#storage-api)
 must preserve the same data and history when syncing or switching backends.

@@ -1,7 +1,8 @@
 # BorrowChecker — behavior spec
 
-BorrowChecker helps a group track shared expenses and settle up. These pages
-describe the planned app. Start with the [user flows](user-flows.md) for a tour.
+BorrowChecker helps groups track shared expenses and settle up. Several groups
+can live in one storage. These pages describe the planned app. Start with the
+[user flows](user-flows.md) for a tour.
 
 | Question | Where to look |
 |---|---|
