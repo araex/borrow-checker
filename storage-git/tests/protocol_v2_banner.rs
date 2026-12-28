@@ -29,11 +29,7 @@ fn v2_advertisement_with_v1_service_banner_is_accepted() {
 
 #[test]
 fn plain_v2_advertisement_still_parses() {
-    let packets = vec![
-        data("version 2\n"),
-        data("agent=git/2.43\n"),
-        Packet::Flush,
-    ];
+    let packets = vec![data("version 2\n"), data("agent=git/2.43\n"), Packet::Flush];
     let caps = parse_capability_advertisement(&packets).unwrap();
     assert_eq!(caps, vec!["agent=git/2.43".to_string()]);
 }
@@ -60,24 +56,25 @@ fn live_https_fetch_public_repo_over_github() {
     let dir = std::env::temp_dir().join(format!("bc-v2-live-{}", uuid::Uuid::new_v4()));
     let cfg = borrowchecker_storage_git::GitConfig {
         repo_dir: dir.clone(),
-        remote_url: Some("https://github.com/araex/borrow-checker.git".to_string()),
-        branch: "main".to_string(),
-        author_name: "T".into(),
-        author_email: "t@t".into(),
+        remote_url: Some("https://github.com/Wuestenschiff/bc-40c3-test.git".to_string()),
         credentials: Default::default(),
+        home_dir: None,
     };
     let storage = borrowchecker_storage_git::GitStorage::open(
         cfg,
         borrowchecker_storage::testing::dummy_reducer(),
     )
     .unwrap();
-    // open() pulls on open when a remote is configured: the tip must be adopted.
-    let repo = borrowchecker_storage_git::repo::open_or_init(&dir).unwrap();
+    // The first sync must adopt the remote's main: the local log gains events.
+    let report = storage.sync().expect("sync from GitHub");
     assert!(
-        borrowchecker_storage_git::repo::head(&repo, "main").is_some(),
-        "GitHub's main branch must be fetched on open"
+        report.failure.is_none(),
+        "sync failure: {:?}",
+        report.failure
     );
-    // A second pull is then a no-op.
-    assert!(!storage.pull().unwrap().remote_changed);
+    assert!(report.integrated > 0, "GitHub content must be fetched");
+    // A second sync is then a no-op.
+    let again = storage.sync().unwrap();
+    assert_eq!(again.integrated, 0, "second sync must be a no-op");
     let _ = std::fs::remove_dir_all(&dir);
 }
