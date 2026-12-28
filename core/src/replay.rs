@@ -84,13 +84,14 @@ fn check_currency(currency: &str, what: &str) -> Result<(), String> {
 
 /// Exact financial validation of one expense payload.
 fn validate_expense_money(expense: &Expense) -> Result<(), String> {
-    check_amount(&expense.amount, "expense amount")?;
+    check_amount(&expense.money.amount, "expense amount")?;
     check_currency(&expense.currency, "expense")?;
-    if expense.splits.is_empty() {
+    if expense.money.splits.is_empty() {
         return Err("expense has no splits".to_string());
     }
     let mut seen = BTreeSet::new();
     if expense
+        .money
         .splits
         .iter()
         .any(|split| !seen.insert(split.member_id))
@@ -100,7 +101,7 @@ fn validate_expense_money(expense: &Expense) -> Result<(), String> {
     let mut fixed_sum = BigDecimal::from(0);
     let mut ratio_sum = Exact::from_integer(BigInt::from(0));
     let mut has_ratio = false;
-    for split in &expense.splits {
+    for split in &expense.money.splits {
         match &split.kind {
             SplitKind::Fixed(amount) => {
                 check_amount(amount, "fixed share")?;
@@ -119,13 +120,13 @@ fn validate_expense_money(expense: &Expense) -> Result<(), String> {
         }
     }
     if has_ratio {
-        if fixed_sum >= expense.amount {
+        if fixed_sum >= expense.money.amount {
             return Err("fixed shares already cover the total".to_string());
         }
         if ratio_sum != Exact::from_integer(BigInt::from(1)) {
             return Err("split ratios do not total 1".to_string());
         }
-    } else if fixed_sum != expense.amount {
+    } else if fixed_sum != expense.money.amount {
         return Err("fixed shares do not total the amount".to_string());
     }
     Ok(())
@@ -822,7 +823,7 @@ impl<'a> Candidate<'a> {
                 envelope.id, expense.paid_by
             ));
         }
-        for split in &expense.splits {
+        for split in &expense.money.splits {
             if !active(&split.member_id) {
                 return Err(format!(
                     "event {} split member {} is not an active member of group {group_id} context",
@@ -847,38 +848,201 @@ impl<'a> Candidate<'a> {
     }
 }
 
-/// Derive open disputes from the replayed record heads: an expense record
-/// with more than one causal head is an open conflict. Choice state comes
-/// directly from each head event's payload (updates are full replacements).
-fn derive_disputes(candidate: &Candidate, model: &Model) -> Vec<Dispute> {
-    let mut disputes = Vec::new();
-    for (record_id, heads) in &model.record_heads {
-        if heads.len() <= 1 {
+/// The expense (if any) carried by a record-level envelope: `Some(Some(e))`
+/// for create/update/resolution-replacement, `Some(None)` for deletions,
+/// `None` for non-expense events.
+fn record_event_expense(envelope: &EventEnvelope) -> Option<Option<Expense>> {
+    match &envelope.payload {
+        DomainEvent::ExpenseCreated { expense } | DomainEvent::ExpenseUpdated { expense, .. } => {
+            Some(Some(expense.clone()))
+        }
+        DomainEvent::ExpenseDeleted { .. } => Some(None),
+        DomainEvent::ExpenseResolved { outcome, .. } => match outcome {
+            ResolutionOutcome::Replacement { expense } => Some(Some(expense.clone())),
+            ResolutionOutcome::Deletion => Some(None),
+        },
+        _ => None,
+    }
+}
+
+/// Strict event-level ancestors of `id`, following `previous` links.
+fn event_ancestors(candidate: &Candidate, id: Uuid) -> BTreeSet<Uuid> {
+    let mut seen = BTreeSet::new();
+    let mut stack = vec![id];
+    while let Some(current) = stack.pop() {
+        if !seen.insert(current) {
             continue;
         }
+        if let Some(&index) = candidate.by_id.get(&current) {
+            stack.extend(candidate.envelope(index).previous.iter().copied());
+        }
+    }
+    seen.remove(&id);
+    seen
+}
+
+/// The expense version of `record_id` at the common ancestor of the given
+/// head events (the merge base), if such a record event exists there.
+fn common_base_expense(
+    candidate: &Candidate,
+    heads: &BTreeSet<Uuid>,
+    record_id: Uuid,
+) -> Option<Option<Expense>> {
+    // Application rank of every event: (topo position of its change, index
+    // within the change's application order).
+    let mut rank: HashMap<Uuid, (usize, usize)> = HashMap::new();
+    for (change_id, order) in &candidate.change_order {
+        let pos = candidate.topo_pos.get(change_id).copied().unwrap_or(0);
+        for (i, &index) in order.iter().enumerate() {
+            rank.insert(candidate.envelope(index).id, (pos, i));
+        }
+    }
+    let mut common: Option<BTreeSet<Uuid>> = None;
+    for head in heads {
+        let ancestors = event_ancestors(candidate, *head);
+        common = Some(match common {
+            None => ancestors,
+            Some(c) => c.intersection(&ancestors).copied().collect(),
+        });
+    }
+    let mut best: Option<((usize, usize), Option<Expense>)> = None;
+    for id in common.unwrap_or_default() {
+        let Some(&index) = candidate.by_id.get(&id) else {
+            continue;
+        };
+        let envelope = candidate.envelope(index);
+        if envelope.record_id() != record_id {
+            continue;
+        }
+        let Some(expense) = record_event_expense(envelope) else {
+            continue;
+        };
+        let r = rank.get(&id).copied().unwrap_or((0, 0));
+        if best.as_ref().map(|(b, _)| r >= *b).unwrap_or(true) {
+            best = Some((r, expense));
+        }
+    }
+    best.map(|(_, expense)| expense)
+}
+
+/// Result of attempting a deterministic field-group auto-merge of one
+/// expense record's head versions.
+enum AutoMerge {
+    /// All groups resolved; the merged whole expense.
+    Merged(Expense),
+    /// All heads are deletions: the record is gone, no dispute.
+    Deleted,
+    /// Some group has conflicting changes (or a deletion is mixed with
+    /// edits, or there is no common base): human review needed.
+    Conflict,
+}
+
+/// Three-way merge of one field group: if all head values agree, take that
+/// value; otherwise, if there is a base and exactly one distinct head value
+/// differs from it, take that value; otherwise the group conflicts.
+fn merge_group<T: PartialEq + Clone>(base: Option<&T>, values: &[&T]) -> Option<T> {
+    let first = values[0];
+    if values.iter().all(|v| *v == first) {
+        return Some(first.clone());
+    }
+    let base = base?;
+    let mut differing: Option<T> = None;
+    for v in values {
+        if **v != *base {
+            match &differing {
+                None => differing = Some((*v).clone()),
+                Some(d) if *d == **v => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    differing
+}
+
+/// Auto-merge expense head versions STRUCTURE-DRIVEN: the record is serialized
+/// and each TOP-LEVEL field is one merge unit, compared as a whole value.
+/// Nested objects (like `money`) are therefore atomic by construction — the
+/// type's nesting defines the couplings, no field names are hardcoded here.
+/// The result is a pure function of the head set, so every device derives
+/// the same merged value.
+fn automerge_expense(base: Option<Option<Expense>>, heads: &[Option<Expense>]) -> AutoMerge {
+    if heads.iter().all(|h| h.is_none()) {
+        return AutoMerge::Deleted;
+    }
+    if heads.iter().any(|h| h.is_none()) {
+        return AutoMerge::Conflict;
+    }
+    let versions: Vec<&Expense> = heads.iter().map(|h| h.as_ref().unwrap()).collect();
+    let head_vals: Vec<serde_json::Value> = versions
+        .iter()
+        .map(|v| serde_json::to_value(v).expect("expense serializes"))
+        .collect();
+    let base_val = base
+        .and_then(|b| b)
+        .and_then(|b| serde_json::to_value(b).ok());
+    // Union of top-level keys across all head versions, minus the identity
+    // fields (identical on every head by construction).
+    let mut keys: BTreeSet<String> = BTreeSet::new();
+    for value in &head_vals {
+        if let Some(object) = value.as_object() {
+            keys.extend(object.keys().cloned());
+        }
+    }
+    keys.remove("id");
+    keys.remove("group_id");
+    let mut merged = head_vals[0].clone();
+    for key in keys {
+        let base_key = base_val.as_ref().and_then(|b| b.get(&key));
+        let values: Vec<&serde_json::Value> = head_vals
+            .iter()
+            .map(|v| v.get(&key).unwrap_or(&serde_json::Value::Null))
+            .collect();
+        match merge_group(base_key, &values) {
+            Some(merged_value) => {
+                merged
+                    .as_object_mut()
+                    .expect("expense serializes to an object")
+                    .insert(key, merged_value);
+            }
+            None => return AutoMerge::Conflict,
+        }
+    }
+    match serde_json::from_value::<Expense>(merged) {
+        Ok(expense) => AutoMerge::Merged(expense),
+        Err(_) => AutoMerge::Conflict,
+    }
+}
+
+/// Derive open disputes from the replayed record heads: an expense record
+/// with more than one causal head is an open conflict — unless a
+/// deterministic field-group auto-merge resolves it (validated before it
+/// replaces the record value). Choice state comes directly from each head
+/// event's payload (updates are full replacements).
+fn derive_disputes(candidate: &Candidate, model: &mut Model) -> Vec<Dispute> {
+    let mut disputes = Vec::new();
+    let multi_heads: Vec<(Uuid, BTreeSet<Uuid>)> = model
+        .record_heads
+        .iter()
+        .filter(|(_, heads)| heads.len() > 1)
+        .map(|(id, heads)| (*id, heads.clone()))
+        .collect();
+    for (record_id, heads) in multi_heads {
         let mut choices = Vec::new();
+        let mut head_expenses = Vec::new();
         let mut group_id = None;
         let mut is_expense = true;
-        for head_id in heads {
+        for head_id in &heads {
             let Some(&index) = candidate.by_id.get(head_id) else {
                 is_expense = false;
                 break;
             };
             let envelope = candidate.envelope(index);
-            let expense = match &envelope.payload {
-                DomainEvent::ExpenseCreated { expense }
-                | DomainEvent::ExpenseUpdated { expense, .. } => Some(expense.clone()),
-                DomainEvent::ExpenseDeleted { .. } => None,
-                DomainEvent::ExpenseResolved { outcome, .. } => match outcome {
-                    ResolutionOutcome::Replacement { expense } => Some(expense.clone()),
-                    ResolutionOutcome::Deletion => None,
-                },
-                _ => {
-                    is_expense = false;
-                    break;
-                }
+            let Some(expense) = record_event_expense(envelope) else {
+                is_expense = false;
+                break;
             };
             group_id = Some(envelope.group_id);
+            head_expenses.push(expense.clone());
             choices.push(DisputeChoice {
                 version_id: envelope.id,
                 change_id: Some(envelope.change_id),
@@ -890,9 +1054,27 @@ fn derive_disputes(candidate: &Candidate, model: &Model) -> Vec<Dispute> {
         if !is_expense {
             continue;
         }
+        // Try an auto-merge first; only unresolved records become disputes.
+        let base = common_base_expense(candidate, &heads, record_id);
+        match automerge_expense(base, &head_expenses) {
+            AutoMerge::Merged(merged)
+                if validate_expense_money(&merged).is_ok()
+                    && crate::validation::validate_expense(model, &merged).is_ok() =>
+            {
+                if let Some(slot) = model.expenses.iter_mut().find(|e| e.id == record_id) {
+                    *slot = merged;
+                }
+                continue;
+            }
+            AutoMerge::Deleted => {
+                model.expenses.retain(|e| e.id != record_id);
+                continue;
+            }
+            _ => {}
+        }
         choices.sort_by_key(|choice| choice.version_id);
         disputes.push(Dispute {
-            expense_id: *record_id,
+            expense_id: record_id,
             group_id: group_id.expect("heads present"),
             choices,
             picked: None,
@@ -918,7 +1100,7 @@ pub fn validate_candidate(envelopes: &[EventEnvelope]) -> Result<Model, String> 
             apply_envelope(&mut model, candidate.envelope(index));
         }
     }
-    model.disputes = derive_disputes(&candidate, &model);
+    model.disputes = derive_disputes(&candidate, &mut model);
     Ok(model)
 }
 

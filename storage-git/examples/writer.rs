@@ -68,16 +68,18 @@ fn main() {
         group_id: group_trip,
         description: "Dinner".into(),
         paid_by: creator_ana,
-        amount: "12.5".parse().expect("decimal"),
         currency: "CHF".into(),
         datetime: chrono::DateTime::parse_from_rfc3339("2026-12-27T10:15:30Z")
             .expect("timestamp")
             .to_utc(),
-        splits: vec![Split {
-            member_id: creator_ana,
-            kind: SplitKind::Ratio(Ratio::equal_share(1).expect("ratio")),
-        }],
-        split_mode: SplitMode::Equal,
+        money: borrowchecker_core::domain::MoneySplit {
+            amount: "12.5".parse().expect("decimal"),
+            splits: vec![Split {
+                member_id: creator_ana,
+                kind: SplitKind::Ratio(Ratio::equal_share(1).expect("ratio")),
+            }],
+            split_mode: SplitMode::Equal,
+        },
     };
     let mut expense = testing::entry(
         Uuid::new_v4(),

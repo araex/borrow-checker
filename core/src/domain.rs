@@ -67,18 +67,31 @@ pub enum SplitMode {
     Remainder,
 }
 
+/// An expense record. Top-level fields are the AUTO-MERGE UNITS of the
+/// conflict resolution (core::replay): concurrent edits of different
+/// top-level fields merge automatically, edits of the same unit need human
+/// review. Nested objects are atomic by default — `money` couples amount,
+/// split mode and splits because split validity depends on the amount.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Expense {
     pub id: Uuid,
     pub group_id: Uuid,
     pub description: String,
     pub paid_by: Uuid,
-    pub amount: BigDecimal,
     pub currency: String,
     pub datetime: DateTime<Utc>,
-    pub splits: Vec<Split>,
+    pub money: MoneySplit,
+}
+
+/// The coupled money/split unit of an expense: one merge unit, one wire
+/// object. `split_mode` + `splits` must stay consistent with `amount`
+/// (fixed shares sum to the amount, ratios total 1), so they move together.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MoneySplit {
+    pub amount: BigDecimal,
     #[serde(default)]
     pub split_mode: SplitMode,
+    pub splits: Vec<Split>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

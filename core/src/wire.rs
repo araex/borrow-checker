@@ -37,8 +37,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::domain::{
-    DomainEvent, EventEnvelope, Expense, Ratio, ResolutionOutcome, Settlement, Split, SplitKind,
-    SplitMode, UNKNOWN_ACTOR,
+    DomainEvent, EventEnvelope, Expense, MoneySplit, Ratio, ResolutionOutcome, Settlement, Split,
+    SplitKind, SplitMode, UNKNOWN_ACTOR,
 };
 
 /// The canonical wire shape of one envelope. Field names match the shared
@@ -90,16 +90,19 @@ static SPLIT_SCHEMA: PayloadField = PayloadField::Object(&[
     ("kind", PayloadField::Scalar),
     ("member_id", PayloadField::Scalar),
 ]);
-static EXPENSE_SCHEMA: PayloadField = PayloadField::Object(&[
+static MONEY_SCHEMA: PayloadField = PayloadField::Object(&[
     ("amount", PayloadField::Scalar),
+    ("split_mode", PayloadField::Scalar),
+    ("splits", PayloadField::Array(&SPLIT_SCHEMA)),
+]);
+static EXPENSE_SCHEMA: PayloadField = PayloadField::Object(&[
     ("currency", PayloadField::Scalar),
     ("datetime", PayloadField::Scalar),
     ("description", PayloadField::Scalar),
     ("group_id", PayloadField::Scalar),
     ("id", PayloadField::Scalar),
+    ("money", MONEY_SCHEMA),
     ("paid_by", PayloadField::Scalar),
-    ("split_mode", PayloadField::Scalar),
-    ("splits", PayloadField::Array(&SPLIT_SCHEMA)),
 ]);
 static OUTCOME_SCHEMA: PayloadField =
     PayloadField::Object(&[("expense", EXPENSE_SCHEMA), ("kind", PayloadField::Scalar)]);
@@ -391,13 +394,14 @@ fn split_to_value(split: &Split) -> serde_json::Value {
 
 fn parse_expense(value: &serde_json::Value) -> Result<Expense, String> {
     let object = as_object(value, "expense")?;
-    let split_mode = match member_string(object, "split_mode", "expense")?.as_str() {
+    let money_object = as_object(member_value(object, "money", "expense")?, "expense money")?;
+    let split_mode = match member_string(money_object, "split_mode", "expense money")?.as_str() {
         "equal" => SplitMode::Equal,
         "custom" => SplitMode::Custom,
         "remainder" => SplitMode::Remainder,
         other => return Err(format!("expense split_mode is not valid: '{other}'")),
     };
-    let splits = member_value(object, "splits", "expense")?
+    let splits = member_value(money_object, "splits", "expense money")?
         .as_array()
         .ok_or_else(|| "expense splits is not an array".to_string())?
         .iter()
@@ -414,17 +418,19 @@ fn parse_expense(value: &serde_json::Value) -> Result<Expense, String> {
             "expense paid_by",
             &member_string(object, "paid_by", "expense")?,
         )?,
-        amount: parse_decimal(
-            "expense amount",
-            &member_string(object, "amount", "expense")?,
-        )?,
         currency: member_string(object, "currency", "expense")?,
         datetime: parse_datetime(
             "expense datetime",
             &member_string(object, "datetime", "expense")?,
         )?,
-        splits,
-        split_mode,
+        money: MoneySplit {
+            amount: parse_decimal(
+                "expense amount",
+                &member_string(money_object, "amount", "expense money")?,
+            )?,
+            split_mode,
+            splits,
+        },
     })
 }
 
@@ -434,14 +440,16 @@ fn expense_to_value(expense: &Expense) -> serde_json::Value {
         "group_id": uuid_str(expense.group_id),
         "description": expense.description,
         "paid_by": uuid_str(expense.paid_by),
-        "amount": decimal_str(&expense.amount),
         "currency": expense.currency,
         "datetime": datetime_str(&expense.datetime),
-        "splits": expense.splits.iter().map(split_to_value).collect::<Vec<_>>(),
-        "split_mode": match expense.split_mode {
-            SplitMode::Equal => "equal",
-            SplitMode::Custom => "custom",
-            SplitMode::Remainder => "remainder",
+        "money": {
+            "amount": decimal_str(&expense.money.amount),
+            "split_mode": match expense.money.split_mode {
+                SplitMode::Equal => "equal",
+                SplitMode::Custom => "custom",
+                SplitMode::Remainder => "remainder",
+            },
+            "splits": expense.money.splits.iter().map(split_to_value).collect::<Vec<_>>(),
         },
     })
 }
@@ -723,7 +731,7 @@ pub fn envelope_from_wire(wire: &WireEnvelope) -> Result<EventEnvelope, String> 
 mod tests {
     use super::*;
     use crate::domain::{
-        DomainEvent, Expense, Ratio, ResolutionOutcome, Split, SplitKind, SplitMode,
+        DomainEvent, Expense, MoneySplit, Ratio, ResolutionOutcome, Split, SplitKind, SplitMode,
     };
 
     fn sample_expense() -> Expense {
@@ -732,30 +740,32 @@ mod tests {
             group_id: Uuid::new_v4(),
             description: "Dinner".to_string(),
             paid_by: Uuid::new_v4(),
-            amount: BigDecimal::from_str("120").expect("decimal"),
             currency: "CHF".to_string(),
             datetime: DateTime::from_timestamp(1_700_000_000, 0).expect("timestamp"),
-            splits: vec![
-                Split {
-                    member_id: Uuid::new_v4(),
-                    kind: SplitKind::Fixed(BigDecimal::from_str("20").expect("decimal")),
-                },
-                Split {
-                    member_id: Uuid::new_v4(),
-                    kind: SplitKind::Ratio(Ratio {
-                        numerator: BigInt::from(1),
-                        denominator: BigInt::from(2),
-                    }),
-                },
-            ],
-            split_mode: SplitMode::Custom,
+            money: MoneySplit {
+                amount: BigDecimal::from_str("120").expect("decimal"),
+                splits: vec![
+                    Split {
+                        member_id: Uuid::new_v4(),
+                        kind: SplitKind::Fixed(BigDecimal::from_str("20").expect("decimal")),
+                    },
+                    Split {
+                        member_id: Uuid::new_v4(),
+                        kind: SplitKind::Ratio(Ratio {
+                            numerator: BigInt::from(1),
+                            denominator: BigInt::from(2),
+                        }),
+                    },
+                ],
+                split_mode: SplitMode::Custom,
+            },
         }
     }
 
     fn expense_payload(splits: serde_json::Value) -> serde_json::Value {
         let expense = sample_expense();
         let mut value = expense_to_value(&expense);
-        value["splits"] = splits;
+        value["money"]["splits"] = splits;
         serde_json::json!({ "expense": value })
     }
 
@@ -782,14 +792,16 @@ mod tests {
         let value = payload_to_wire(&DomainEvent::ExpenseCreated {
             expense: expense.clone(),
         });
-        let splits = value["expense"]["splits"].as_array().expect("splits array");
+        let splits = value["expense"]["money"]["splits"]
+            .as_array()
+            .expect("splits array");
         // Flat tag: kind sits beside the amount fields, not around them.
         assert_eq!(
             splits[0],
             serde_json::json!({
                 "amount": "20",
                 "kind": "fixed",
-                "member_id": expense.splits[0].member_id.to_string(),
+                "member_id": expense.money.splits[0].member_id.to_string(),
             })
         );
         assert_eq!(
@@ -797,7 +809,7 @@ mod tests {
             serde_json::json!({
                 "fraction": { "denominator": "2", "numerator": "1" },
                 "kind": "ratio",
-                "member_id": expense.splits[1].member_id.to_string(),
+                "member_id": expense.money.splits[1].member_id.to_string(),
             })
         );
         let parsed = payload_from_wire("expense.created", &value).expect("wire parse");
@@ -848,7 +860,7 @@ mod tests {
         let member = Uuid::new_v4().to_string();
         let expense_with_amount = |amount: &str| {
             let mut value = expense_payload(serde_json::json!([]));
-            value["expense"]["amount"] = serde_json::json!(amount);
+            value["expense"]["money"]["amount"] = serde_json::json!(amount);
             value
         };
         for amount in [
@@ -1031,8 +1043,8 @@ mod tests {
         let mut extended = clean.clone();
         extended["x_future"] = serde_json::json!({ "nested": [true, { "deep": "value" }] });
         extended["expense"]["x_future"] = serde_json::json!("kept in the arena");
-        extended["expense"]["splits"][0]["x_future"] = serde_json::json!(42);
-        extended["expense"]["splits"][1]["fraction"]["x_future"] = serde_json::json!(null);
+        extended["expense"]["money"]["splits"][0]["x_future"] = serde_json::json!(42);
+        extended["expense"]["money"]["splits"][1]["fraction"]["x_future"] = serde_json::json!(null);
         assert_eq!(
             payload_from_wire("expense.created", &extended).expect("unknown members tolerated"),
             payload_from_wire("expense.created", &clean).expect("clean parse")

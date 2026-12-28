@@ -50,6 +50,7 @@ pub fn share_of(expense: &Expense, member_id: Uuid) -> Exact {
     // bypassed hydration, so fixed sums and shares are never double-counted.
     let mut seen = BTreeSet::new();
     let all_fixed = expense
+        .money
         .splits
         .iter()
         .filter(|split| seen.insert(split.member_id))
@@ -57,9 +58,10 @@ pub fn share_of(expense: &Expense, member_id: Uuid) -> Exact {
             SplitKind::Fixed(amount) => sum + exact_decimal(amount),
             SplitKind::Ratio(_) => sum,
         });
-    let remainder = exact_decimal(&expense.amount) - all_fixed;
+    let remainder = exact_decimal(&expense.money.amount) - all_fixed;
 
     let Some(split) = expense
+        .money
         .splits
         .iter()
         .find(|split| split.member_id == member_id)
@@ -91,6 +93,7 @@ pub fn exact_balances(
     for expense in expenses.iter().filter(|e| e.group_id == group_id) {
         let mut seen = BTreeSet::new();
         for split in expense
+            .money
             .splits
             .iter()
             .filter(|split| seen.insert(split.member_id))
@@ -99,7 +102,7 @@ pub fn exact_balances(
             *entry(&mut balances, (split.member_id, expense.currency.clone())) -= share;
         }
         *entry(&mut balances, (expense.paid_by, expense.currency.clone())) +=
-            exact_decimal(&expense.amount);
+            exact_decimal(&expense.money.amount);
     }
 
     for settlement in settlements.iter().filter(|s| s.group_id == group_id) {
@@ -237,7 +240,7 @@ pub fn format_rational_display(amount: &Exact, currency: &str) -> (String, bool)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::{Ratio, Split, SplitMode};
+    use crate::domain::{MoneySplit, Ratio, Split, SplitMode};
     use chrono::Utc;
     use num_traits::Signed;
     use std::str::FromStr;
@@ -248,11 +251,13 @@ mod tests {
             group_id: group,
             description: String::new(),
             paid_by,
-            amount: BigDecimal::from_str(amount).unwrap(),
             currency: "CHF".to_string(),
             datetime: Utc::now(),
-            splits,
-            split_mode: SplitMode::Equal,
+            money: MoneySplit {
+                amount: BigDecimal::from_str(amount).unwrap(),
+                split_mode: SplitMode::Equal,
+                splits,
+            },
         }
     }
 

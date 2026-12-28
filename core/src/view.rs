@@ -638,7 +638,7 @@ fn expense_summary(expense: &Expense) -> String {
     format!(
         "{}, {}",
         expense.description,
-        plain_amount(&expense.amount, &expense.currency)
+        plain_amount(&expense.money.amount, &expense.currency)
     )
 }
 
@@ -761,7 +761,7 @@ fn expense_row(model: &Model, group_id: Uuid, expense: &Expense) -> ExpenseRowVm
             (
                 YourShareKind::Lent,
                 "lent",
-                accounting::exact_decimal(&expense.amount) - own_share,
+                accounting::exact_decimal(&expense.money.amount) - own_share,
             )
         } else {
             // ui-screen-data: a non-payer outside the split owes exact zero.
@@ -774,7 +774,7 @@ fn expense_row(model: &Model, group_id: Uuid, expense: &Expense) -> ExpenseRowVm
             text: format!("you {verb} {amount}"),
         }
     });
-    let split = match expense.split_mode {
+    let split = match expense.money.split_mode {
         SplitMode::Equal => "equally",
         SplitMode::Custom => "custom",
         SplitMode::Remainder => "remainder",
@@ -784,7 +784,7 @@ fn expense_row(model: &Model, group_id: Uuid, expense: &Expense) -> ExpenseRowVm
         date_text: expense.datetime.format("%b %-d").to_string(),
         description: expense.description.clone(),
         meta: format!("{} paid, split {split}", name_of(model, expense.paid_by)),
-        total_text: plain_amount(&expense.amount, &expense.currency),
+        total_text: plain_amount(&expense.money.amount, &expense.currency),
         your_share,
     }
 }
@@ -1441,7 +1441,7 @@ fn dispute_vm(model: &Model, index: &CausalIndex, dispute: &Dispute) -> DisputeV
                 let (summary, amount_text) = match &choice.expense {
                     Some(expense) => (
                         expense.description.clone(),
-                        Some(plain_amount(&expense.amount, &expense.currency)),
+                        Some(plain_amount(&expense.money.amount, &expense.currency)),
                     ),
                     None => ("Deleted".to_string(), None),
                 };
