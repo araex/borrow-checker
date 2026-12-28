@@ -73,7 +73,7 @@ impl PlanError {
                 "{currency} has {n} members with nonzero balances. Settlement plans support at most 32. Settle some balances manually first."
             ),
             PlanError::SumNotZero => format!(
-                "Balances in {currency} do not sum to zero. This is a bug — please report it."
+                "Balances in {currency} do not sum to zero. This is a bug. Please report it."
             ),
         }
     }

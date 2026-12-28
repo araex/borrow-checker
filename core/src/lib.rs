@@ -928,7 +928,7 @@ pub enum Effect {
 #[derive(Debug, Default)]
 pub struct BorrowChecker;
 
-pub(crate) const SAVE_ERROR: &str = "Couldn't save locally — the change wasn't saved. Try again.";
+pub(crate) const SAVE_ERROR: &str = "Couldn't save locally. The change wasn't saved. Try again.";
 pub(crate) const CHECKING_SAVE_OUTCOME: &str = "Checking whether your change was saved…";
 pub(crate) const SAVE_OUTCOME_CHECK_FAILED: &str = "Couldn't check whether your change was saved.";
 pub(crate) const SAVED_DATA_CHANGED: &str =
@@ -939,7 +939,7 @@ pub(crate) const SAVE_INTEGRITY_ERROR: &str =
 pub(crate) const EXPENSE_CHANGED: &str =
     "This expense changed since you opened it. Review the conflict, then try again.";
 const GROUP_SWITCH_BUSY: &str = "Wait for the group to finish loading before making changes.";
-const VERSIONS_CHANGED: &str = "The versions changed while saving — review again.";
+const VERSIONS_CHANGED: &str = "The versions changed while saving. Review again.";
 const DRAFT_GROUP_MISMATCH: &str =
     "This draft belongs to another group. Return to that group before saving.";
 const NO_IDENTITY: &str = "Choose who you are in this group before making changes.";
@@ -5064,7 +5064,7 @@ mod tests {
         core.process_event(save_failed(&core, &original));
         assert_eq!(
             core.view().recovery_message.as_deref(),
-            Some("Couldn't save locally — the change wasn't saved. Try again.")
+            Some("Couldn't save locally. The change wasn't saved. Try again.")
         );
 
         core.process_event(Event::SaveSucceeded {

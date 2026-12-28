@@ -132,8 +132,8 @@ component Target inherits Rectangle {
     }
     Rectangle {
         width: 100%; height: 100%;
-        border-width: root.focused ? 2px : 0px;
-        border-color: Colors.focus;
+        border-width: 2px;
+        border-color: root.focused ? Colors.focus : transparent;
         border-radius: Metrics.radius-card;
         accessible-role: none;
     }
@@ -522,7 +522,7 @@ component SegmentedControl inherits Rectangle {
                 border-radius: 20px;
                 background: root.selected == index ? Colors.sheet : Colors.card;
                 border-color: root.selected == index ? Colors.focus : Colors.card;
-                border-width: root.selected == index ? 1px : 0px;
+                border-width: 1px;
                 Text {
                     text: name;
                     color: root.selected == index ? Colors.positive : Colors.muted;
@@ -697,7 +697,7 @@ component TextField inherits Rectangle {
     Rectangle {
         background: Colors.card;
         border-color: editor.has-focus ? Colors.focus : Colors.outline;
-        border-width: editor.has-focus ? 2px : 1px;
+        border-width: 1px;
         border-radius: Metrics.radius-card;
         HorizontalLayout {
             padding-left: Metrics.s4;
@@ -1589,7 +1589,7 @@ export component AppWindow inherits Window {
     in-out property <string> selection-save-error: "";
     in-out property <bool> initial-loading: false;
     in-out property <string> participant-overflow-label: "";
-    in-out property <string> empty-expenses-text: "No expenses yet — tap + to add one";
+    in-out property <string> empty-expenses-text: "No expenses yet. Tap + to add one.";
     in-out property <string> pending-label: "";
     in-out property <string> pending-count-text: "0";
     in-out property <string> focus-target: "";
@@ -2146,7 +2146,7 @@ export component AppWindow inherits Window {
                             color: Colors.muted;
                         }
                         if root.entities.length == 0: EmptyState {
-                            text: "No members yet — create the first one below.";
+                            text: "No members yet. Create the first one below.";
                         }
                         for entity in root.entities: Target {
                             background: Colors.card;

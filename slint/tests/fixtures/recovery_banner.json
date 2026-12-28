@@ -3,7 +3,7 @@
   "settings-group-id": "10000000-0000-0000-0000-000000000001",
   "settings-group-name": "Lisbon",
   "settings-can-rename": false,
-  "error-text": "Couldn't save locally — the change wasn't saved. Try again.",
+  "error-text": "Couldn't save locally. The change wasn't saved. Try again.",
   "error-retry-visible": true,
   "recovery-retry-label": "Retry save",
   "recovery-operation-kind": "RemoveMember",

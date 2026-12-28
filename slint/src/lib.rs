@@ -706,7 +706,7 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
         if group.is_some_and(|group| group.participants.is_empty()) {
             "No expenses yet."
         } else {
-            "No expenses yet — tap + to add one"
+            "No expenses yet. Tap + to add one."
         },
     ));
     ui.set_pending_label(ss(format!("{} pending", vm.pending)));

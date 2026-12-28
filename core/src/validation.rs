@@ -73,13 +73,13 @@ pub(crate) fn parse_share_input(input: &str, currency: &str) -> Result<Option<Sp
     }
     if let Some((num, den)) = t.split_once('/') {
         let num = BigInt::from_str(num.trim())
-            .map_err(|_| format!("'{t}' is not a valid ratio — use e.g. 1/2"))?;
+            .map_err(|_| format!("'{t}' is not a valid ratio. Use e.g. 1/2"))?;
         let den = BigInt::from_str(den.trim())
-            .map_err(|_| format!("'{t}' is not a valid ratio — use e.g. 1/2"))?;
+            .map_err(|_| format!("'{t}' is not a valid ratio. Use e.g. 1/2"))?;
         return Ok(Some(SplitKind::Ratio(Ratio::new(num, den)?)));
     }
     let amount = BigDecimal::from_str(t)
-        .map_err(|_| format!("'{t}' is not a valid amount or ratio — use 20 or 1/2"))?
+        .map_err(|_| format!("'{t}' is not a valid amount or ratio. Use 20 or 1/2"))?
         // User input is normalized to the canonical decimal form (§12):
         // "12.50" is stored and emitted as "12.5".
         .normalized();
