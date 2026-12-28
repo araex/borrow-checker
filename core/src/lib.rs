@@ -2504,6 +2504,13 @@ impl App for BorrowChecker {
                 *model = *loaded;
                 model.session.history = history;
                 model.session.history_generation = history_generation;
+                // A fresh device has no current group, which would leave the
+                // onboarding identity gate with an empty member list even when
+                // the store holds groups (e.g. adopted from a primed remote).
+                // Default to the first group so its members can be picked.
+                if model.session.current_group.is_none() {
+                    model.session.current_group = model.groups.first().map(|g| g.id);
+                }
                 model.restrict_to_current_group();
                 model.session.target_revalidations = target_revalidations;
                 model.session.revalidation_attempt_id = revalidation_attempt_id;
