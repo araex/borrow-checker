@@ -2111,7 +2111,7 @@ export component AppWindow inherits Window {
                             accepted => { root.submit-backend-setup(); }
                         }
                         if root.setup-backend == "git": TextField {
-                            label: "Access token (https) or SSH key path";
+                            label: root.setup-remote-url.to-lowercase().starts-with("https://") ? "Access token (paste the token itself)" : "SSH key file path or pasted key contents";
                             input-type: InputType.password;
                             value <=> root.setup-secret;
                             enabled: !root.setup-busy;
@@ -2158,23 +2158,28 @@ export component AppWindow inherits Window {
                             }
                             if root.invite-qr-visible: VerticalLayout {
                                 spacing: Metrics.s3;
-                                alignment: center;
-                                Rectangle {
-                                    width: 264px;
-                                    height: 264px;
-                                    background: #FFFFFF;
-                                    border-radius: Metrics.radius-bar;
-                                    accessible-role: image;
-                                    accessible-label: "Invite QR code for " + root.invite-remote-label;
-                                    Path {
-                                        x: Metrics.s4;
-                                        y: Metrics.s4;
-                                        width: parent.width - 2 * Metrics.s4;
-                                        height: parent.height - 2 * Metrics.s4;
-                                        commands: root.invite-qr-commands;
-                                        viewbox-width: root.invite-qr-viewbox;
-                                        viewbox-height: root.invite-qr-viewbox;
-                                        fill: #101214;
+                                // Center only the QR box horizontally and let
+                                // it fill the available width (capped); the
+                                // caption, hint and button below stay full width.
+                                VerticalLayout {
+                                    cross-axis-alignment: center;
+                                    Rectangle {
+                                        width: min(parent.width, 400px);
+                                        height: self.width;
+                                        background: #FFFFFF;
+                                        border-radius: Metrics.radius-bar;
+                                        accessible-role: image;
+                                        accessible-label: "Invite QR code for " + root.invite-remote-label;
+                                        Path {
+                                            x: Metrics.s4;
+                                            y: Metrics.s4;
+                                            width: parent.width - 2 * Metrics.s4;
+                                            height: parent.height - 2 * Metrics.s4;
+                                            commands: root.invite-qr-commands;
+                                            viewbox-width: root.invite-qr-viewbox;
+                                            viewbox-height: root.invite-qr-viewbox;
+                                            fill: #101214;
+                                        }
                                     }
                                 }
                                 Small {
