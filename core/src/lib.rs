@@ -4654,7 +4654,7 @@ mod tests {
         let vm = core.view();
         let group = vm.group.unwrap();
         assert_eq!(group.expenses.len(), 1);
-        assert_eq!(group.expenses[0].meta, "Bo paid · split equally");
+        assert_eq!(group.expenses[0].meta, "Bo paid, split equally");
     }
 
     #[test]
@@ -4709,7 +4709,7 @@ mod tests {
         let row = &group.expenses[0];
         assert_eq!(row.date_text, expense.datetime.format("%b %-d").to_string());
         assert_eq!(row.description, "Lunch");
-        assert_eq!(row.meta, "Ana paid · split equally");
+        assert_eq!(row.meta, "Ana paid, split equally");
         assert_eq!(row.total_text, "12.00 EUR");
         let share = row.your_share.as_ref().unwrap();
         assert_eq!(share.kind, YourShareKind::Lent);
@@ -4868,7 +4868,7 @@ mod tests {
         let vm = core.view();
         assert_eq!(vm.activity.len(), 1);
         assert_eq!(vm.activity[0].verb, "added");
-        assert_eq!(vm.activity[0].summary, "Lunch · 12.00 EUR");
+        assert_eq!(vm.activity[0].summary, "Lunch, 12.00 EUR");
         assert_eq!(vm.group.unwrap().activity.len(), 1);
     }
 
@@ -4890,8 +4890,8 @@ mod tests {
         assert_eq!(activity.len(), 5);
         assert_eq!(activity[0].verb, "deleted");
         assert_eq!(activity[0].version, deleted.events[0].id);
-        assert_eq!(activity[0].summary, "Lunch · 12.00 EUR");
-        assert_eq!(activity[0].text, "Ana · deleted · Lunch · 12.00 EUR");
+        assert_eq!(activity[0].summary, "Lunch, 12.00 EUR");
+        assert_eq!(activity[0].text, "Ana deleted Lunch, 12.00 EUR");
         assert_eq!(activity[1].verb, "added");
         assert_eq!(activity[1].version, created.events[0].id);
         assert!(!activity[0].pending);
@@ -7897,10 +7897,10 @@ mod tests {
         let vm = core.view();
         assert_eq!(vm.activity[0].actor, "Bo");
         assert_eq!(vm.activity[0].version, created.events[0].id);
-        assert_eq!(vm.activity[0].text, "Bo · added · Lunch · 12.00 EUR");
+        assert_eq!(vm.activity[0].text, "Bo added Lunch, 12.00 EUR");
         assert_eq!(
             vm.group.unwrap().expenses[0].meta,
-            "Ana paid · split equally"
+            "Ana paid, split equally"
         );
     }
 

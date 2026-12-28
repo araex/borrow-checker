@@ -544,10 +544,10 @@ fn creation_envelope(model: &Model, group_id: Uuid) -> Option<&EventEnvelope> {
 
 fn group_summary(model: &Model, group: &Group) -> GroupSummaryVm {
     let is_current = model.session.current_group == Some(group.id);
-    let member_summary = member_names(model, group).join(" · ");
+    let member_summary = member_names(model, group).join(", ");
     let creation = creation_envelope(model, group.id);
     let creation_detail =
-        creation.map(|envelope| format!("{} UTC", envelope.at.format("%b %-d, %Y · %H:%M:%S%.f")));
+        creation.map(|envelope| format!("{} UTC", envelope.at.format("%b %-d, %Y at %H:%M:%S%.f")));
     let name_collision = model
         .groups
         .iter()
@@ -612,7 +612,7 @@ fn group_summary(model: &Model, group: &Group) -> GroupSummaryVm {
             format!("{}. {member_summary}.", group.display_name)
         },
         creation_detail,
-        secondary_detail: secondary.join(" · "),
+        secondary_detail: secondary.join(". "),
         member_summary,
     }
 }
@@ -636,7 +636,7 @@ fn exact_zero() -> accounting::Exact {
 
 fn expense_summary(expense: &Expense) -> String {
     format!(
-        "{} · {}",
+        "{}, {}",
         expense.description,
         plain_amount(&expense.amount, &expense.currency)
     )
@@ -709,7 +709,7 @@ fn activity_entries(model: &Model, index: &CausalIndex) -> Vec<LocatedActivity> 
             crate::domain::DomainEvent::SettlementRecorded { settlement } => (
                 "settled",
                 format!(
-                    "{} → {} · {}",
+                    "{} paid {}, {}",
                     name(settlement.from),
                     name(settlement.to),
                     plain_amount(
@@ -721,7 +721,7 @@ fn activity_entries(model: &Model, index: &CausalIndex) -> Vec<LocatedActivity> 
         };
         let row = ActivityVm {
             version: envelope.id,
-            text: format!("{actor} · {verb} · {summary}"),
+            text: format!("{actor} {verb} {summary}"),
             actor,
             verb: verb.to_string(),
             summary,
@@ -782,7 +782,7 @@ fn expense_row(model: &Model, group_id: Uuid, expense: &Expense) -> ExpenseRowVm
         id: expense.id,
         date_text: expense.datetime.format("%b %-d").to_string(),
         description: expense.description.clone(),
-        meta: format!("{} paid · split {split}", name_of(model, expense.paid_by)),
+        meta: format!("{} paid, split {split}", name_of(model, expense.paid_by)),
         total_text: plain_amount(&expense.amount, &expense.currency),
         your_share,
     }

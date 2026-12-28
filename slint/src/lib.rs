@@ -251,7 +251,7 @@ fn expense_item(expense: &borrowchecker_core::ExpenseRowVm) -> ExpenseItem {
         share_lent,
         approximate,
         accessible_label: ss(format!(
-            "{} · {} · {}",
+            "{}, {}, {}",
             expense.description, expense.meta, expense.total_text
         )),
     }
@@ -300,10 +300,10 @@ fn dispute_item(dispute: &borrowchecker_core::DisputeVm) -> DisputeItem {
             .choices
             .iter()
             .map(|choice| {
-                let meta_label = format!("{} · {}", choice.author_name, choice.time_text);
+                let meta_label = format!("{}, {}", choice.author_name, choice.time_text);
                 let accessible_label = match &choice.amount_text {
-                    Some(amount) => format!("{} · {} · {}", meta_label, choice.summary, amount),
-                    None => format!("{} · {}", meta_label, choice.summary),
+                    Some(amount) => format!("{}, {}, {}", meta_label, choice.summary, amount),
+                    None => format!("{}, {}", meta_label, choice.summary),
                 };
                 ChoiceItem {
                     version: ss(choice.version_id.to_string()),
@@ -687,7 +687,7 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
                 .iter()
                 .map(|participant| participant.display_name.clone())
                 .collect::<Vec<_>>()
-                .join(" · ")
+                .join(", ")
         })
         .unwrap_or_default()));
     let participant_count = group.map_or(0, |group| group.participants.len());
