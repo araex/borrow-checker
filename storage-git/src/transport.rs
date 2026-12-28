@@ -277,7 +277,7 @@ fn with_ssh<R>(
     })?;
     if !creds::home_is_initialized(home) {
         return Err(invalid(
-            "the process HOME is not the app-owned credential home; call initialize_credential_home once at startup before workers start",
+            "the app-owned credential home is not initialized; call initialize_credential_home once at startup before workers start",
         ));
     }
     // Host key: verify the invitation material, then pin. Without an
@@ -311,7 +311,11 @@ fn with_ssh<R>(
     .with_key(
         key_file.path().to_path_buf(),
         key.passphrase.as_ref().map(|p| p.expose().to_string()),
-    );
+    )
+    // Explicit known_hosts from the app-owned credential home: the process
+    // HOME is deliberately not mutated, so the transport must not fall back
+    // to $HOME/.ssh/known_hosts.
+    .with_known_hosts_path(home.join(".ssh/known_hosts"));
     let result = f(&mut transport);
     drop(transport);
     drop(key_file);
