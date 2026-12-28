@@ -15,11 +15,13 @@
 //!   existing pin is `HostKeyChanged` and is never silently replaced; a
 //!   missing pin is `HostKeyChanged` too — there is no first-contact prompt.
 //! - The app-owned home is established once at startup by
-//!   [`initialize_credential_home`], which points `HOME` at it and removes
-//!   `SSH_AUTH_SOCK` before workers start. No per-connection global `HOME`
-//!   mutation happens here; `puregit` reads `$HOME/.ssh/known_hosts` at
-//!   connect time, so the startup initializer and this module must agree on
-//!   the same directory.
+//!   [`initialize_credential_home`], which creates the directory, marker and
+//!   `.ssh`, and removes `SSH_AUTH_SOCK` (no ambient agent) before workers
+//!   start. The process `HOME` is deliberately NOT mutated: that would
+//!   silently relocate the app's own XDG paths (config, data, cache) under
+//!   the credential home. Instead the SSH transport is handed the app-owned
+//!   `known_hosts` path explicitly (see `transport::with_ssh` and puregit's
+//!   `SshTransport::with_known_hosts_path`).
 //! - Passwords, tokens and private keys never appear in persisted URLs,
 //!   config or journals; those carry only the sanitized bound URL.
 
@@ -464,10 +466,11 @@ pub fn cleanup_startup_keys(home: &Path) -> Result<(), StorageError> {
 
 /// Establishes the app-owned credential home once at startup, before workers
 /// start: validates (or creates) the directory, writes the ownership marker,
-/// creates `.ssh`, points the process `HOME` at it once, and removes
-/// `SSH_AUTH_SOCK` once. `puregit` reads `$HOME/.ssh/known_hosts` at connect
-/// time, so this must happen before any connection; no per-connection global
-/// environment mutation is performed anywhere else.
+/// creates `.ssh`, and removes `SSH_AUTH_SOCK` once. The process `HOME` is
+/// NOT mutated — mutating it would relocate the app's own XDG paths under the
+/// credential home; the SSH transport receives the known_hosts path explicitly
+/// instead. No per-connection global environment mutation is performed
+/// anywhere else.
 ///
 /// Also sweeps temporary key files left behind by a previous crash.
 pub fn initialize_credential_home(home: &Path) -> Result<(), StorageError> {
@@ -509,19 +512,21 @@ pub fn initialize_credential_home(home: &Path) -> Result<(), StorageError> {
     }
     cleanup_startup_keys(home)?;
     // Once, at startup, before workers start — never per connection.
+    // NOTE: HOME is intentionally left alone (see the function docs); only the
+    // ambient ssh-agent socket is dropped.
     // SAFETY: callers must invoke this during single-threaded app
     // initialization, before any worker threads read the environment; the
     // function documentation states this requirement.
     unsafe {
-        std::env::set_var("HOME", home);
         std::env::remove_var("SSH_AUTH_SOCK");
     }
     Ok(())
 }
 
 /// Whether the process `HOME` currently points at the given app-owned home.
+/// Whether the app-owned credential home has been initialized — checked via
+/// the ownership marker file, NOT via the process `HOME` (which must stay
+/// untouched so the app's XDG paths don't move).
 pub fn home_is_initialized(home: &Path) -> bool {
-    std::env::var_os("HOME")
-        .map(|current| Path::new(&current) == home)
-        .unwrap_or(false)
+    home.join(HOME_MARKER).is_file()
 }

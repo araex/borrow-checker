@@ -115,8 +115,10 @@ pub fn credential_home_dir() -> PathBuf {
 }
 
 /// Establish the app-owned credential home once at startup, before any worker
-/// or connection exists. Idempotent while the process `HOME` already points
-/// at this home.
+/// or connection exists. Idempotent (checked via the ownership marker). The
+/// process `HOME` is deliberately NOT mutated — that would silently relocate
+/// the app's own XDG paths (config/data/cache) under the credential home; the
+/// SSH transport is handed the known_hosts path explicitly instead.
 pub fn initialize_credential_home() -> Result<(), StorageError> {
     let home = credential_home_dir();
     if creds::home_is_initialized(&home) {

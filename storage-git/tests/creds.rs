@@ -281,12 +281,16 @@ fn credential_home_initializer_sets_home_once_and_sweeps_keys() {
     std::fs::create_dir_all(&home).unwrap();
     std::fs::write(&leftover, b"stale").unwrap();
 
+    let home_before = std::env::var_os("HOME");
     creds::initialize_credential_home(&home).unwrap();
     assert!(creds::home_is_initialized(&home));
     assert!(home.join(creds::HOME_MARKER).is_file());
     assert!(home.join(".ssh").is_dir());
     assert!(!leftover.exists(), "startup sweep removed the stale key");
     assert!(std::env::var_os("SSH_AUTH_SOCK").is_none());
+    // Regression: the process HOME must NOT be repointed at the credential
+    // home — that would move the app's own XDG config/data/cache paths.
+    assert_eq!(std::env::var_os("HOME"), home_before, "HOME must stay unchanged");
 
     // A symlinked home is refused.
     let real = dir.join("real");

@@ -60,6 +60,11 @@ pub struct SshTransport {
     password: Option<String>,
     /// An explicit private-key file (OpenSSH PEM) and optional passphrase.
     key: Option<(std::path::PathBuf, Option<String>)>,
+    /// PATCH (borrow-checker): explicit known_hosts path. Without this, the
+    /// client falls back to `$HOME/.ssh/known_hosts`, which would force the
+    /// host app to mutate its process-global HOME (relocating all of the app's
+    /// own XDG paths). Callers with an app-owned credential home set this.
+    known_hosts_path: Option<std::path::PathBuf>,
     /// The live connection, opened lazily on the first `discover`.
     shared: Option<SharedClient>,
     /// The exec channel for the in-flight conversation.
@@ -85,6 +90,7 @@ impl SshTransport {
             algo,
             password: None,
             key: None,
+            known_hosts_path: None,
             shared: None,
             stream: None,
             service: None,
@@ -153,6 +159,14 @@ impl SshTransport {
         self
     }
 
+    /// PATCH (borrow-checker): use this `known_hosts` file instead of
+    /// `$HOME/.ssh/known_hosts` (an absent file yields an empty store, so an
+    /// unknown host is rejected rather than blindly trusted).
+    pub fn with_known_hosts_path(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.known_hosts_path = Some(path.into());
+        self
+    }
+
     /// The command run on the remote for a service, e.g.
     /// `git-upload-pack 'group/repo.git'`.
     ///
@@ -172,9 +186,16 @@ impl SshTransport {
     /// the user's `~/.ssh/known_hosts` (an absent file yields an empty store, so
     /// an unknown host is rejected rather than blindly trusted).
     fn ssh_config(&self) -> Config {
-        let known = std::env::var("HOME")
-            .ok()
-            .map(|home| std::path::PathBuf::from(home).join(".ssh/known_hosts"))
+        // PATCH (borrow-checker): prefer the explicit known_hosts path over
+        // `$HOME/.ssh/known_hosts` so the host app need not mutate HOME.
+        let known = self
+            .known_hosts_path
+            .clone()
+            .or_else(|| {
+                std::env::var("HOME")
+                    .ok()
+                    .map(|home| std::path::PathBuf::from(home).join(".ssh/known_hosts"))
+            })
             .and_then(|path| KnownHosts::load(path).ok())
             .unwrap_or_default();
         Config::with_known_hosts(Arc::new(Mutex::new(known)))
