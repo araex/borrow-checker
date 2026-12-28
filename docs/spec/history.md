@@ -24,6 +24,13 @@ If Ana and Bo edit the same expense offline, keep both versions. Each edit
 points to the version it replaced. Show every version with no successor,
 including deletions. Timestamps and file merges never decide the outcome.
 
+Conflicts are detected when the pulled log is replayed and shown immediately,
+but **pushing is blocked until every conflict is resolved locally**
+(resolve-before-push): the shared log never contains an open dispute. The sync
+re-checks the conflict count after every fetch, right before the push, so
+conflicts that appear between resolving and pushing abort the push instead of
+being synced.
+
 While disputed, pause edits to that expense, hide the ledger's balances and
 block settlement suggestions and new payments. Keep existing payments,
 unrelated edits and other ledgers available.
@@ -51,7 +58,7 @@ Use the same cases with each frontend and backend.
 
 | Action | Expected result |
 |---|---|
-| Ana edits CHF 12 to 15, Bo to 18. Sync in either order and restart. | Both devices show both authors and amounts. |
+| Ana edits CHF 12 to 15, Bo to 18. Sync in either order and restart. | The second device shows both authors and amounts on pull and must resolve before it can push. |
 | Ana chooses Bo's CHF 18 version. Sync twice. | Count CHF 18 once. One decision by Ana links both edits. |
 | Confirm deletion over a competing edit. | Both versions remain in history only. |
 | Another version arrives during review. | Refresh the choices and require confirmation again. |

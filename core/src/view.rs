@@ -403,6 +403,9 @@ pub struct ViewModel {
     pub nav: Option<NavTab>,
     /// Local-only adapters have no remote queue in this milestone.
     pub pending: u32,
+    /// True while open expense conflicts block pushing (resolve-before-push).
+    #[serde(default)]
+    pub sync_blocked: bool,
     pub error: Option<String>,
     pub load_error: Option<String>,
     #[serde(default)]
@@ -1754,6 +1757,7 @@ pub fn build(model: &Model) -> ViewModel {
         screen,
         nav: screen.nav_tab(),
         pending: model.session.pending_sync,
+        sync_blocked: !model.disputes.is_empty(),
         setup: BackendSetupVm {
             backend: model.session.setup_backend.clone(),
             remote_url: model.session.setup_remote_url.clone(),

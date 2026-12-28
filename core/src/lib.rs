@@ -666,6 +666,8 @@ pub enum Event {
         pending: Vec<Uuid>,
         version: u64,
         model: Option<Box<Model>>,
+        /// Open conflicts that gated the push (resolve-before-push).
+        conflicts: usize,
         error: Option<String>,
     },
     // Backend setup (first run / change backend)
@@ -2778,6 +2780,7 @@ impl App for BorrowChecker {
                 pending,
                 version,
                 model: pulled,
+                conflicts,
                 error,
             } => {
                 if !model.session.syncing || attempt_id != model.session.sync_attempt {
@@ -2808,6 +2811,15 @@ impl App for BorrowChecker {
                     // time as a toast overlay.
                     model.session.sync_error = Some(error);
                     return render::render();
+                }
+                if conflicts > 0 {
+                    // Resolve-before-push: the pull integrated a conflicting
+                    // branch and the push was gated. The disputes are visible
+                    // now (hydrated above); pushing waits for resolution.
+                    return notify(
+                        "Conflicting changes were pulled. Resolve them, then sync again."
+                            .to_string(),
+                    );
                 }
                 render::render()
             }
@@ -6501,6 +6513,7 @@ mod tests {
             pending: Vec::new(),
             version: submitted.model.version + 1,
             model: Some(Box::new(pulled)),
+            conflicts: 0,
             error: None,
         });
 
@@ -6677,6 +6690,7 @@ mod tests {
             pending: Vec::new(),
             version: submitted.model.version + 1,
             model: Some(Box::new(pulled)),
+            conflicts: 0,
             error: None,
         });
 
@@ -7072,6 +7086,7 @@ mod tests {
             pending: Vec::new(),
             version: 1,
             model: None,
+            conflicts: 0,
             error: None,
         });
         assert!(
@@ -7089,9 +7104,42 @@ mod tests {
             pending: vec![Uuid::new_v4()],
             version: 9,
             model: None,
+            conflicts: 0,
             error: None,
         });
         assert_eq!(core.view().pending, 0);
+    }
+
+    #[test]
+    fn sync_with_open_conflicts_notifies_and_keeps_push_blocked() {
+        let core = setup_two_members();
+        let effects = core.process_event(Event::Sync);
+        let attempt_id = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Sync(op) => Some(op.operation.attempt_id),
+                _ => None,
+            })
+            .expect("sync emits one Sync effect");
+
+        // The pull integrated a conflicting branch: the report gates the
+        // push and the user is told to resolve before syncing again.
+        let effects = core.process_event(Event::Synced {
+            attempt_id,
+            integrated: 1,
+            pushed: false,
+            pending: vec![Uuid::new_v4()],
+            version: 2,
+            model: None,
+            conflicts: 1,
+            error: None,
+        });
+        assert!(effects.iter().any(|effect| match effect {
+            Effect::Notify(op) => op.operation.message.contains("Resolve them"),
+            _ => false,
+        }));
+        // The conflicting change stays pending: it was not pushed.
+        assert_eq!(core.view().pending, 1);
     }
 
     #[test]
@@ -7115,6 +7163,7 @@ mod tests {
             pending: pending.clone(),
             version: 1,
             model: None,
+            conflicts: 0,
             error: None,
         });
         assert_eq!(core.view().pending, 2);
@@ -7146,6 +7195,7 @@ mod tests {
             pending: Vec::new(),
             version: 5,
             model: Some(Box::new(reloaded)),
+            conflicts: 0,
             error: None,
         });
         assert_eq!(core.view().pending, 0);
@@ -7168,6 +7218,7 @@ mod tests {
             pending: Vec::new(),
             version: 5,
             model: None,
+            conflicts: 0,
             error: Some("offline".to_string()),
         });
         assert_eq!(core.view().sync_error.as_deref(), Some("offline"));
@@ -7208,6 +7259,7 @@ mod tests {
             pending: vec![Uuid::new_v4()],
             version: 7,
             model: Some(Box::new(reloaded)),
+            conflicts: 0,
             error: Some("push rejected".to_string()),
         });
 

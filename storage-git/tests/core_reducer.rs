@@ -23,7 +23,12 @@ fn app_reducer() -> Reducer {
             .iter()
             .map(|e| serde_json::from_slice(e.canonical_bytes()).expect("canonical bytes are JSON"))
             .collect();
-        borrowchecker_core::replay::reducer_json(state, &entries)
+        borrowchecker_core::replay::reducer_json(state, &entries).map(|(state, open_conflicts)| {
+            borrowchecker_storage::Fold {
+                state,
+                open_conflicts,
+            }
+        })
     })
 }
 

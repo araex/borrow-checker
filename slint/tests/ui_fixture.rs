@@ -1702,6 +1702,7 @@ fn shell_failed_sync_shows_persistent_banner_until_next_attempt() {
         pending: vec![],
         version,
         model: None,
+        conflicts: 0,
         error: Some(SYNC_ERROR.to_string()),
     });
     // The failure leaves a persistent banner, and the same message is not

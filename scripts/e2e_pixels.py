@@ -1251,12 +1251,12 @@ class Acceptance:
                 return False, f"Keep did not apply picked version: {lunch['description']!r}"
             updates = [
                 event for event in doc["history"]
-                if event["event_type"] == "expense.updated"
+                if event["event_type"] == "expense.resolved"
                 and event["payload"].get("payload", {}).get("expense_id") == lunch_id
             ]
             if not updates:
-                return False, "Keep emitted no expense.updated"
-            return True, f"Keep applied {lunch['description']!r}; expense.updated={len(updates)}"
+                return False, "Keep emitted no expense.resolved"
+            return True, f"Keep applied {lunch['description']!r}; expense.resolved={len(updates)}"
 
         keep_detail = tap_text_retry(
             self.device,
@@ -1276,12 +1276,12 @@ class Acceptance:
                 return False, "Lunch still present after dispute Delete"
             events = [
                 event for event in doc["history"]
-                if event["event_type"] == "expense.deleted"
+                if event["event_type"] == "expense.resolved"
                 and event["payload"].get("payload", {}).get("expense_id") == lunch_id
             ]
             if not events:
-                return False, "dispute Delete emitted no expense.deleted"
-            return True, f"Lunch deleted by dispute; expense.deleted={len(events)}; expenses={len(self.expenses(doc))}"
+                return False, "dispute Delete emitted no expense.resolved"
+            return True, f"Lunch deleted by dispute; expense.resolved={len(events)}; expenses={len(self.expenses(doc))}"
 
         delete_detail = tap_text_retry(
             self.device,

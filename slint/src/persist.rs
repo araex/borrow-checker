@@ -36,6 +36,9 @@ pub fn reducer() -> Reducer {
             .map(envelope_from_storage)
             .collect::<Result<Vec<_>, _>>()?;
         let model = Model::replay(&envelopes)?;
+        // Replay derives open disputes from the record heads; storage gates
+        // publication on that count (resolve-before-push).
+        let open_conflicts = model.disputes.len();
         let mut value = serde_json::to_value(model).map_err(|e| e.to_string())?;
         // The replay-derived session is always the device-local default;
         // storage overlays the document's stored session under "local_session"
@@ -44,7 +47,10 @@ pub fn reducer() -> Reducer {
         if let Some(object) = value.as_object_mut() {
             object.remove("session");
         }
-        Ok(value)
+        Ok(borrowchecker_storage::Fold {
+            state: value,
+            open_conflicts,
+        })
     })
 }
 

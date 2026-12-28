@@ -1196,14 +1196,16 @@ fn wire_roundtrip_preserves_envelopes_and_reducer_rejects_bad_candidates() {
     // "session" key: storage overlays the document's device-local session on
     // load, and nothing replay-derived may be clobbered by that overlay.
     let model = validate_candidate(&history).expect("valid history");
-    let reduced = reducer_json(serde_json::Value::Null, &values).expect("reducer accepts");
+    let (reduced, open_conflicts) =
+        reducer_json(serde_json::Value::Null, &values).expect("reducer accepts");
     let mut expected = serde_json::to_value(&model).expect("model JSON");
     expected
         .as_object_mut()
         .expect("model is an object")
         .remove("session");
     assert_eq!(reduced, expected);
-    let reduced_over_state =
+    assert_eq!(open_conflicts, model.disputes.len());
+    let (reduced_over_state, _) =
         reducer_json(serde_json::json!({"groups": [{"id": "stale"}]}), &values)
             .expect("reducer ignores prior state");
     assert_eq!(reduced_over_state, expected);

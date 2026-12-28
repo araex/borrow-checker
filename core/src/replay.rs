@@ -929,15 +929,19 @@ pub fn validate_candidate(envelopes: &[EventEnvelope]) -> Result<Model, String> 
 /// from the complete candidate, so a rejected candidate cannot partially
 /// mutate prior state and replay is independent of input order. Storage calls
 /// this with the complete candidate union before any ref mutation.
+/// Returns the materialized state plus the number of open record conflicts the
+/// domain derived from the candidate — the input storage uses to gate
+/// publication (resolve-before-push).
 pub fn reducer_json(
     _state: serde_json::Value,
     entries: &[serde_json::Value],
-) -> Result<serde_json::Value, String> {
+) -> Result<(serde_json::Value, usize), String> {
     let envelopes = entries
         .iter()
         .map(wire::envelope_from_value)
         .collect::<Result<Vec<_>, _>>()?;
     let model = validate_candidate(&envelopes)?;
+    let open_conflicts = model.disputes.len();
     let mut value = serde_json::to_value(&model).map_err(|e| e.to_string())?;
     // The replay-derived session is always the device-local default; storage
     // overlays the document's stored session on load. Never emit a
@@ -945,7 +949,7 @@ pub fn reducer_json(
     if let Some(object) = value.as_object_mut() {
         object.remove("session");
     }
-    Ok(value)
+    Ok((value, open_conflicts))
 }
 
 /// Causal index over a history for historical name resolution in views.

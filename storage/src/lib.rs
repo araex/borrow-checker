@@ -65,13 +65,24 @@ fn default_format_version() -> u32 {
     STORAGE_FORMAT_VERSION
 }
 
+/// The result of folding a candidate history through a [`Reducer`]: the
+/// materialized state plus the number of open record conflicts the domain
+/// derived from that history. Storage gates publication on
+/// `open_conflicts` (resolve-before-push: a conflicting branch is resolved
+/// locally before it is ever pushed).
+#[derive(Debug, Clone)]
+pub struct Fold {
+    pub state: serde_json::Value,
+    pub open_conflicts: usize,
+}
+
 /// Folds persisted history into a materialized state value. Implemented by the
 /// host (e.g. via the core's event replay); the storage crate itself stays
 /// domain-agnostic and treats state as an opaque JSON value. Events arrive as
 /// validated [`Envelope`]s: read the typed fields through [`Envelope::header`]
 /// and the payload through [`Envelope::payload`].
 pub type Reducer =
-    Arc<dyn Fn(serde_json::Value, &[Envelope]) -> Result<serde_json::Value, String> + Send + Sync>;
+    Arc<dyn Fn(serde_json::Value, &[Envelope]) -> Result<Fold, String> + Send + Sync>;
 
 /// The dataset identity manifest. Persisted at the root of every backend;
 /// immutable once initialized. A manifest-only dataset (no events yet) is
@@ -250,13 +261,16 @@ pub enum HistoryScope {
 /// Result of a [`Storage::sync`] call. Partial integration is retained and
 /// reportable: `integrated` counts events actually added locally, `pending`
 /// lists event IDs still awaiting push, and `failure` carries the error that
-/// stopped the sync after any partial progress.
+/// stopped the sync after any partial progress. `conflicts` is the number of
+/// open record conflicts in the integrated log when the push was gated
+/// (resolve-before-push); zero otherwise.
 #[derive(Debug)]
 pub struct SyncReport {
     pub integrated: usize,
     pub pushed: bool,
     pub pending: Vec<Uuid>,
     pub failure: Option<StorageError>,
+    pub conflicts: usize,
 }
 
 /// Errors a storage adapter can return.

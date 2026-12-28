@@ -28,7 +28,7 @@ Status: **done** / **partial** / **out of MVP scope**. All milestones M1-M5 land
 | 8 Sync / refresh | out of MVP scope | `pull`/`push` are no-ops on the local adapters |
 | 9 Settings, export/import config | partial (no QR) | entity/ledger management + `user.reset`; no QR (`config.exported/imported` out of scope) |
 | 10 Inspect history | out of MVP scope (UI) | history is stored and readable via `Storage::read_history`; no UI yet |
-| 11 Resolve expense conflict | out of MVP scope | no sync → no conflicts; envelope `previous` links already recorded |
+| 11 Resolve expense conflict | done (resolve-before-push) | disputes derived from record heads during replay; sync gates the push on open conflicts (`SyncReport.conflicts`) and re-checks after every fetch; resolution is a durable `expense.resolved` linking all reviewed heads |
 
 ## Spec features (docs/spec/features.md)
 
@@ -48,7 +48,7 @@ Status: **done** / **partial** / **out of MVP scope**. All milestones M1-M5 land
 | `entity.added` / `entity.renamed` / `entity.removed` | pending |
 | `ledger.created` / `ledger.renamed` / `ledger.participant_added` / `ledger.participant_removed` | pending |
 | `expense.created` / `expense.updated` / `expense.deleted` | pending |
-| `expense.resolved` | out of MVP scope (no conflicts without sync) |
+| `expense.resolved` | done | tagged `outcome` (replacement/deletion); envelope `previous` links every reviewed head |
 | `settlement.recorded` | done |
 | `group.joined` | out of MVP scope (no remote groups) |
 | `entity.selected` / `user.reset` / `ledger.switched` | done (local session events) |

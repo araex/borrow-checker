@@ -22,7 +22,10 @@ pub const ACTOR: &str = "11111111-1111-4111-8111-111111111111";
 pub fn dummy_reducer() -> Reducer {
     Arc::new(|state, events: &[Envelope]| {
         let n = state.get("events").and_then(|v| v.as_u64()).unwrap_or(0) + events.len() as u64;
-        Ok(serde_json::json!({ "events": n }))
+        Ok(crate::Fold {
+            state: serde_json::json!({ "events": n }),
+            open_conflicts: 0,
+        })
     })
 }
 
@@ -41,7 +44,10 @@ pub fn rejecting_reducer() -> Reducer {
             }
         }
         let n = state.get("events").and_then(|v| v.as_u64()).unwrap_or(0) + events.len() as u64;
-        Ok(serde_json::json!({ "events": n }))
+        Ok(crate::Fold {
+            state: serde_json::json!({ "events": n }),
+            open_conflicts: 0,
+        })
     })
 }
 

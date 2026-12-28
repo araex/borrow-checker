@@ -984,6 +984,10 @@ enum Attempt {
     /// The remote is authoritatively uninitialized and the local dataset has
     /// no established identity: no publication follows.
     NoPublication,
+    /// The integrated log has open record conflicts: integration is retained
+    /// locally, but the push is gated (resolve-before-push) until they are
+    /// resolved. The count is reported so the shell can surface it.
+    ConflictBlocked(usize),
     /// The remote moved; restart with a fresh fetch and validation.
     Moved,
     /// A storage failure; partial integration is preserved.
@@ -1117,8 +1121,10 @@ fn attempt_inner(
     let union = candidate.union;
     let added = candidate.added.len();
 
-    // Core gate on the complete candidate before any ref mutation.
-    adapter_ops::validate_candidate(&union, ctx.reducer)?;
+    // Core gate on the complete candidate before any ref mutation. The fold
+    // also carries the domain-derived open-conflict count used to gate the
+    // push below.
+    let fold = adapter_ops::validate_candidate(&union, ctx.reducer)?;
 
     // Integrate.
     let fetched_contains_local = validate::contains_envelopes(&fetched.events, &view.events);
@@ -1228,6 +1234,14 @@ fn attempt_inner(
         // nothing to push; delivery is confirmed.
         return Ok(Attempt::Synced);
     }
+    // Resolve-before-push gate: the integrated log keeps the conflicting
+    // branch locally (it was validated and integrated above), but nothing is
+    // published until every conflict is resolved. Each attempt re-runs this
+    // check after a fresh fetch, so conflicts that appear between resolving
+    // and pushing abort the push instead of being synced.
+    if fold.open_conflicts > 0 {
+        return Ok(Attempt::ConflictBlocked(fold.open_conflicts));
+    }
     let outcome = push_cas(ctx, bound_url, pushed, expected, None);
     settle_push(ctx, outcome)
 }
@@ -1262,6 +1276,7 @@ fn make_report(
     integrated: usize,
     pushed: bool,
     failure: Option<StorageError>,
+    conflicts: usize,
 ) -> Result<SyncReport, StorageError> {
     let view = load_log(ctx.repo, ctx.repo_dir)?;
     let pending = pending_ids(&view, true);
@@ -1270,6 +1285,7 @@ fn make_report(
         pushed,
         pending,
         failure,
+        conflicts,
     })
 }
 
@@ -1292,12 +1308,13 @@ pub fn run_sync(ctx: &mut SyncCtx) -> Result<SyncReport, StorageError> {
     let mut restarts = 0usize;
     loop {
         match attempt(ctx, &bound_url, &mut integrated) {
-            Attempt::Synced => return make_report(ctx, integrated, true, None),
-            Attempt::NoPublication => return make_report(ctx, integrated, false, None),
-            Attempt::Failed(e) => return make_report(ctx, integrated, false, Some(e)),
+            Attempt::Synced => return make_report(ctx, integrated, true, None, 0),
+            Attempt::NoPublication => return make_report(ctx, integrated, false, None, 0),
+            Attempt::ConflictBlocked(n) => return make_report(ctx, integrated, false, None, n),
+            Attempt::Failed(e) => return make_report(ctx, integrated, false, Some(e), 0),
             Attempt::Moved => {
                 if restarts >= MAX_RESTARTS {
-                    return make_report(ctx, integrated, false, Some(StorageError::RemoteBusy));
+                    return make_report(ctx, integrated, false, Some(StorageError::RemoteBusy), 0);
                 }
                 restarts += 1;
             }
@@ -1437,6 +1454,10 @@ fn adopt_via_sync(ctx: &mut SyncCtx, bound_url: &str) -> Result<(), StorageError
         match attempt(ctx, bound_url, &mut integrated) {
             Attempt::Synced => return Ok(()),
             Attempt::NoPublication | Attempt::Moved => continue,
+            // A pristine cache adopting the remote tip has nothing of its own
+            // to push, so the conflict gate never fires here; treat it as a
+            // failed adoption rather than publishing.
+            Attempt::ConflictBlocked(_) => return Err(StorageError::RemoteBusy),
             Attempt::Failed(e) => return Err(e),
         }
     }

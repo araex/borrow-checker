@@ -959,3 +959,172 @@ fn sync_empty_remote_rejects_structurally_invalid_local_log() {
         cleanup(&dir);
     }
 }
+
+/// A reducer that reports open conflicts structurally: a record (payload `record`
+/// field) with more than one causal head (event id not referenced by any other
+/// event's `previous`). Stands in for the domain reducer, which derives expense
+/// disputes the same way during replay.
+fn conflict_counting_reducer() -> borrowchecker_storage::Reducer {
+    use std::collections::{BTreeMap, BTreeSet};
+    std::sync::Arc::new(|_state, events: &[borrowchecker_storage::Envelope]| {
+        let mut referenced: BTreeSet<Uuid> = BTreeSet::new();
+        let mut by_record: BTreeMap<Uuid, Vec<Uuid>> = BTreeMap::new();
+        for event in events {
+            let header = event.header();
+            referenced.extend(header.previous.iter().copied());
+            if let Some(record) = event.payload().get("record").and_then(|v| v.as_str())
+                && let Ok(record) = record.parse::<Uuid>()
+            {
+                by_record.entry(record).or_default().push(header.id);
+            }
+        }
+        let open_conflicts = by_record
+            .values()
+            .filter(|ids| ids.iter().filter(|id| !referenced.contains(id)).count() > 1)
+            .count();
+        Ok(borrowchecker_storage::Fold {
+            state: serde_json::json!({ "events": events.len() }),
+            open_conflicts,
+        })
+    })
+}
+
+fn record_entry(
+    id: Uuid,
+    change_id: Uuid,
+    group_id: Uuid,
+    record: Uuid,
+    previous: Vec<Uuid>,
+    note: &str,
+) -> borrowchecker_storage::HistoryEntry {
+    let mut e = testing::entry(id, change_id, group_id, "expense.updated");
+    e.payload = serde_json::json!({ "record": record.to_string(), "note": note });
+    e.previous = previous;
+    e
+}
+
+#[test]
+fn sync_gates_push_on_open_conflicts_until_resolved() {
+    let dir = temp_dir("conflict-gate");
+    let remote = init_remote(&dir);
+    let a = open(
+        bound_config(&dir.join("a"), &remote),
+        conflict_counting_reducer(),
+    )
+    .unwrap();
+    let b = open(
+        bound_config(&dir.join("b"), &remote),
+        conflict_counting_reducer(),
+    )
+    .unwrap();
+
+    a.initialize_dataset().unwrap();
+    let report = b.sync().unwrap();
+    assert!(report.failure.is_none(), "{:?}", report.failure);
+
+    // A creates a shared group and pushes it; B adopts it.
+    let group = Uuid::new_v4();
+    let creator = Uuid::new_v4();
+    let ga = testing::create_group_change(Uuid::new_v4(), group, creator, 1);
+    a.commit(&ga).unwrap();
+    let ra = a.sync().unwrap();
+    assert!(ra.pushed && ra.conflicts == 0, "{:?}", ra.failure);
+    let rb = b.sync().unwrap();
+    assert!(
+        rb.failure.is_none() && rb.integrated > 0,
+        "{:?}",
+        rb.failure
+    );
+
+    // Both devices edit the same record offline: two causal heads.
+    let record = Uuid::new_v4();
+    let e1 = record_entry(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        group,
+        record,
+        vec![],
+        "from A",
+    );
+    let e2 = record_entry(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        group,
+        record,
+        vec![],
+        "from B",
+    );
+    a.commit(&testing::change(
+        Uuid::new_v4(),
+        a.current_version().unwrap(),
+        vec![e1.clone()],
+    ))
+    .unwrap();
+    b.commit(&testing::change(
+        Uuid::new_v4(),
+        b.current_version().unwrap(),
+        vec![e2.clone()],
+    ))
+    .unwrap();
+
+    // A syncs first: its version pushes cleanly.
+    let ra = a.sync().unwrap();
+    assert!(ra.pushed && ra.conflicts == 0, "{:?}", ra.failure);
+
+    // B syncs: A's version is integrated, leaving two heads. The push is gated —
+    // B's conflicting branch is retained locally but never published.
+    let rb = b.sync().unwrap();
+    assert!(rb.failure.is_none(), "{:?}", rb.failure);
+    assert_eq!(rb.integrated, 1);
+    assert!(!rb.pushed, "push must be gated while a conflict is open");
+    assert_eq!(rb.conflicts, 1);
+    assert!(
+        !rb.pending.is_empty(),
+        "B's conflicting change stays pending"
+    );
+
+    // The remote never received B's branch: a fresh device sees only A's.
+    let c = open(
+        bound_config(&dir.join("c"), &remote),
+        conflict_counting_reducer(),
+    )
+    .unwrap();
+    let rc = c.sync().unwrap();
+    assert!(rc.failure.is_none(), "{:?}", rc.failure);
+    let ids: std::collections::BTreeSet<Uuid> = c
+        .read_history(HistoryScope::All)
+        .unwrap()
+        .iter()
+        .map(|e| e.id())
+        .collect();
+    assert!(ids.contains(&e1.id) && !ids.contains(&e2.id));
+
+    // B resolves: a new head linking both reviewed versions.
+    let resolution = record_entry(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        group,
+        record,
+        vec![e1.id, e2.id],
+        "resolved",
+    );
+    b.commit(&testing::change(
+        Uuid::new_v4(),
+        b.current_version().unwrap(),
+        vec![resolution],
+    ))
+    .unwrap();
+
+    // The next sync re-checks after a fresh fetch: no open conflicts left, so
+    // the resolution and B's branch are pushed.
+    let rb = b.sync().unwrap();
+    assert!(rb.failure.is_none(), "{:?}", rb.failure);
+    assert!(rb.pushed, "after resolution the push goes through");
+    assert_eq!(rb.conflicts, 0);
+
+    // A converges onto the resolved state.
+    let ra = a.sync().unwrap();
+    assert!(ra.failure.is_none(), "{:?}", ra.failure);
+    assert_eq!(canonical_set(&a), canonical_set(&b));
+    cleanup(&dir);
+}

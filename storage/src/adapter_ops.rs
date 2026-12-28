@@ -311,7 +311,9 @@ pub fn materialize(
         return Ok(serde_json::Value::Null);
     };
     validate_format(d)?;
-    let mut state = reducer(serde_json::Value::Null, &d.history).map_err(StorageError::Corrupt)?;
+    let mut state = reducer(serde_json::Value::Null, &d.history)
+        .map_err(StorageError::Corrupt)?
+        .state;
     if let Some(session) = &d.session {
         if !state.is_object() {
             state = serde_json::json!({});
@@ -358,13 +360,14 @@ pub fn history_envelopes(doc: &Document) -> Vec<Envelope> {
 }
 
 /// Validates the complete candidate union through the reducer before any ref
-/// mutation. Returns the materialized state on success. This is the core
-/// pre-integration validation required by sync, import_group, and
-/// restore_dataset.
+/// mutation. Returns the fold (materialized state plus the domain-derived open
+/// conflict count) on success. This is the core pre-integration validation
+/// required by sync, import_group, and restore_dataset; sync additionally
+/// gates the push on `open_conflicts`.
 pub fn validate_candidate(
     envelopes: &[Envelope],
     reducer: &Reducer,
-) -> Result<serde_json::Value, StorageError> {
+) -> Result<crate::Fold, StorageError> {
     reducer(serde_json::Value::Null, envelopes).map_err(StorageError::Rejected)
 }
 
@@ -526,6 +529,7 @@ pub fn local_sync_report() -> crate::SyncReport {
         pushed: false,
         pending: Vec::new(),
         failure: None,
+        conflicts: 0,
     }
 }
 

@@ -1196,12 +1196,13 @@ fn dispatch_backend(
             }
             Effect::Sync(request) => {
                 let attempt_id = request.operation.attempt_id;
-                let (integrated, pushed, pending, failure) = match backend.sync() {
+                let (integrated, pushed, pending, failure, conflicts) = match backend.sync() {
                     Ok(report) => (
                         report.integrated,
                         report.pushed,
                         report.pending,
                         report.failure,
+                        report.conflicts,
                     ),
                     Err(error) => {
                         let pending = backend
@@ -1210,7 +1211,7 @@ fn dispatch_backend(
                             .flatten()
                             .map(|state| state.pending)
                             .unwrap_or_default();
-                        (0, false, pending, Some(error))
+                        (0, false, pending, Some(error), 0)
                     }
                 };
                 // Hydrate whenever the sync integrated remote events — even
@@ -1257,6 +1258,7 @@ fn dispatch_backend(
                         pending,
                         version,
                         model: model.map(Box::new),
+                        conflicts,
                         error: failure.map(|error| persist::sync_error_message(&error)),
                     },
                     last_form_context,
