@@ -339,7 +339,7 @@ fn onboarding_global_retries_and_identity_callbacks() {
     // suppressed, so a single banner never pushes the app bar away.
     assert_label(
         &app,
-        "Couldn't save locally. The change wasn't saved. Try again.",
+        "Couldn't save locally — the change wasn't saved. Try again.",
     );
     assert!(
         ElementHandle::find_by_accessible_label(&app, "Something went wrong. Try again.")

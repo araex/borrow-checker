@@ -5209,19 +5209,9 @@ mod tests {
         let persisted = persist_effects(&core, Event::SubmitExpense);
         assert_eq!(core.view().editor.error, None);
         let expense = &persisted[0].model.expenses[0];
-        assert!(
-            expense
-                .splits
-                .iter()
-                .all(|split| split.member_id != bo)
-        );
-        assert!(
-            expense
-                .splits
-                .iter()
-                .any(|split| split.member_id == cleo
-                    && matches!(&split.kind, SplitKind::Ratio(r) if r.to_string() == "1/1"))
-        );
+        assert!(expense.splits.iter().all(|split| split.member_id != bo));
+        assert!(expense.splits.iter().any(|split| split.member_id == cleo
+            && matches!(&split.kind, SplitKind::Ratio(r) if r.to_string() == "1/1")));
 
         // Re-opening loads the excluded member as an explicit 0, not a blank
         // row — otherwise saving would enroll Bo in the remainder.

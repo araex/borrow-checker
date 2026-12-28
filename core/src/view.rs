@@ -1354,8 +1354,7 @@ fn build_editor(model: &Model) -> EditorVm {
         // excludes the member, so any valid participating row is enough.
         SplitMode::Remainder => custom_shares.iter().any(|share| {
             share.valid
-                && (share.input.trim().is_empty()
-                    || !validation::is_zero_amount(&share.input))
+                && (share.input.trim().is_empty() || !validation::is_zero_amount(&share.input))
         }),
     };
     let can_save = selection_valid && draft_impacts.is_empty();

@@ -792,7 +792,13 @@ mod tests {
             .expect("canonical emission parses");
     }
 
-    fn remainder_draft(amount: &str, ana: Uuid, bo: Uuid, ana_input: &str, bo_input: &str) -> ExpenseDraft {
+    fn remainder_draft(
+        amount: &str,
+        ana: Uuid,
+        bo: Uuid,
+        ana_input: &str,
+        bo_input: &str,
+    ) -> ExpenseDraft {
         ExpenseDraft {
             description: "Dinner".to_string(),
             amount_text: amount.to_string(),
@@ -868,7 +874,10 @@ mod tests {
         let payload = wire::payload_to_wire(&DomainEvent::ExpenseCreated {
             expense: expense.clone(),
         });
-        assert_eq!(payload["expense"]["split_mode"], serde_json::json!("remainder"));
+        assert_eq!(
+            payload["expense"]["split_mode"],
+            serde_json::json!("remainder")
+        );
         let parsed = wire::payload_from_wire("expense.created", &payload).expect("parses");
         let DomainEvent::ExpenseCreated { expense: back } = parsed else {
             panic!("expected expense.created");
@@ -932,12 +941,7 @@ mod tests {
         let draft = remainder_draft("4", ana, bo, "4", "0");
         let expense =
             build_expense(&model, group_id, Uuid::new_v4(), &draft, None).expect("valid draft");
-        assert!(
-            expense
-                .splits
-                .iter()
-                .all(|split| split.member_id != bo)
-        );
+        assert!(expense.splits.iter().all(|split| split.member_id != bo));
         // Rebuilding the draft from the stored splits must keep Bo excluded
         // (a blank row would enroll Bo in the remainder).
         validate_expense(&model, &expense).expect("excluded member stays excluded");
