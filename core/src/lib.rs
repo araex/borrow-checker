@@ -317,6 +317,7 @@ pub enum ManagementOperationKind {
     SelectIdentity,
     CreateGroup,
     RenameGroup,
+    SetHomeCurrency,
     AddMember,
     RemoveMember,
 }
@@ -725,6 +726,11 @@ pub enum Event {
     RenameGroup {
         group_id: Uuid,
         new_display_name: String,
+    },
+    /// Set the group's home currency (fx-multi-currency design D6).
+    SetHomeCurrency {
+        group_id: Uuid,
+        home_currency: String,
     },
     /// Add a new group-local member record by display name. Duplicate names
     /// are allowed; identity is the fresh member UUID.
@@ -1212,6 +1218,7 @@ fn event_would_persist(event: &Event) -> bool {
             | Event::GroupLoaded { .. }
             | Event::CreateGroup
             | Event::RenameGroup { .. }
+            | Event::SetHomeCurrency { .. }
             | Event::AddMember { .. }
             | Event::RenameMember { .. }
             | Event::RemoveMember { .. }
@@ -1378,12 +1385,18 @@ pub fn apply_domain_event(model: &mut Model, group_id: Uuid, payload: &DomainEve
                     id: *id,
                     display_name: display_name.clone(),
                     members: Vec::new(),
+                    home_currency: None,
                 });
             }
         }
         DomainEvent::GroupRenamed { display_name } => {
             if let Some(group) = model.groups.iter_mut().find(|g| g.id == group_id) {
                 group.display_name = display_name.clone();
+            }
+        }
+        DomainEvent::GroupHomeCurrencySet { home_currency } => {
+            if let Some(group) = model.groups.iter_mut().find(|g| g.id == group_id) {
+                group.home_currency = Some(home_currency.clone());
             }
         }
         DomainEvent::MemberAdded {
@@ -2015,6 +2028,9 @@ fn acknowledge_save(
                     model.session.rename_group = None;
                 }
                 announcement = Some(format!("Group renamed to {group_name}."));
+            }
+            ManagementOperationKind::SetHomeCurrency => {
+                announcement = Some(format!("Home currency set to {}.", pending.name));
             }
             ManagementOperationKind::AddMember => {
                 if pending.draft_revision == model.session.add_person_revision
@@ -3244,6 +3260,48 @@ impl App for BorrowChecker {
                 )
                 .0
             }
+            Event::SetHomeCurrency {
+                group_id,
+                home_currency,
+            } => {
+                let Some(group) = model.groups.iter().find(|g| g.id == group_id) else {
+                    model.session.error = Some(
+                        "This group is no longer available. Choose another group.".to_string(),
+                    );
+                    return render::render();
+                };
+                if group.home_currency() == home_currency.trim() {
+                    return render::render();
+                }
+                let home_currency = match validation::validate_home_currency(&home_currency) {
+                    Ok(currency) => currency,
+                    Err(error) => {
+                        model.session.error = Some(error);
+                        return render::render();
+                    }
+                };
+                let by = match require_actor(model, group_id) {
+                    Ok(by) => by,
+                    Err(command) => return command,
+                };
+                let continuation = ManagementContinuation {
+                    change_id: Uuid::new_v4(),
+                    kind: ManagementOperationKind::SetHomeCurrency,
+                    target_id: group_id,
+                    member_id: None,
+                    created_member_ids: Vec::new(),
+                    name: home_currency.clone(),
+                    draft_revision: model.session.management_revision,
+                };
+                domain_change_batch(
+                    model,
+                    group_id,
+                    by,
+                    vec![DomainEvent::GroupHomeCurrencySet { home_currency }],
+                    Some(DeferredAction::Management(continuation)),
+                )
+                .0
+            }
             Event::AddMember { group_id, name } => {
                 model.session.add_person_name = name.clone();
                 model.session.add_person_group = Some(group_id);
@@ -4184,6 +4242,13 @@ impl App for BorrowChecker {
                     description: expense.description.clone(),
                     amount_text: expense.money.amount.to_string(),
                     currency: expense.currency.clone(),
+                    convert_currency: expense.money.converted_currency.clone().unwrap_or_default(),
+                    rate_text: expense
+                        .money
+                        .exchange_rate
+                        .as_ref()
+                        .and_then(validation::ratio_to_decimal_text)
+                        .unwrap_or_default(),
                     datetime_text: expense.datetime.to_rfc3339(),
                     paid_by: Some(expense.paid_by),
                     split_mode: expense.money.split_mode,
@@ -4621,6 +4686,8 @@ mod tests {
             description: vm.description.clone(),
             amount_text: vm.amount_text.clone(),
             currency: vm.currency.clone(),
+            convert_currency: String::new(),
+            rate_text: String::new(),
             datetime_text: vm.datetime_text.clone(),
             paid_by: vm.paid_by,
             split_mode: vm.split_mode,
@@ -4961,6 +5028,9 @@ mod tests {
                     kind: SplitKind::Ratio(domain::Ratio::equal_share(1).unwrap()),
                 }],
                 split_mode: SplitMode::Equal,
+                exchange_rate: None,
+                converted_amount: None,
+                converted_currency: None,
             },
         };
         let effects = core.process_event(Event::GroupLoaded {
@@ -6790,6 +6860,9 @@ mod tests {
                     },
                 ],
                 split_mode: SplitMode::Equal,
+                exchange_rate: None,
+                converted_amount: None,
+                converted_currency: None,
             },
         });
 
@@ -6969,6 +7042,9 @@ mod tests {
                     kind: SplitKind::Ratio(domain::Ratio::one()),
                 }],
                 split_mode: SplitMode::Custom,
+                exchange_rate: None,
+                converted_amount: None,
+                converted_currency: None,
             },
         });
 
@@ -7336,6 +7412,7 @@ mod tests {
             groups: vec![domain::Group {
                 id: Uuid::new_v4(),
                 display_name: "New".into(),
+                home_currency: None,
                 members: vec![domain::Member {
                     id: Uuid::new_v4(),
                     display_name: "New".into(),
@@ -7483,6 +7560,7 @@ mod tests {
         reloaded.groups.push(domain::Group {
             id: Uuid::new_v4(),
             display_name: "Remote".into(),
+            home_currency: None,
             members: vec![],
         });
         core.process_event(Event::Synced {
@@ -7549,6 +7627,7 @@ mod tests {
         reloaded.groups.push(domain::Group {
             id: Uuid::new_v4(),
             display_name: "Remote".into(),
+            home_currency: None,
             members: vec![],
         });
         let effects = core.process_event(Event::Synced {
@@ -8879,6 +8958,9 @@ mod tests {
                     },
                 ],
                 split_mode: SplitMode::Equal,
+                exchange_rate: None,
+                converted_amount: None,
+                converted_currency: None,
             },
         };
         let effects = core.process_event(Event::GroupLoaded {

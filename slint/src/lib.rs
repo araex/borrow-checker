@@ -100,6 +100,7 @@ fn management_kind_name(kind: ManagementOperationKind) -> &'static str {
         ManagementOperationKind::SelectIdentity => "SelectIdentity",
         ManagementOperationKind::CreateGroup => "CreateGroup",
         ManagementOperationKind::RenameGroup => "RenameGroup",
+        ManagementOperationKind::SetHomeCurrency => "SetHomeCurrency",
         ManagementOperationKind::AddMember => "AddMember",
         ManagementOperationKind::RemoveMember => "RemoveMember",
     }
@@ -1068,6 +1069,7 @@ fn complete_management_ui(ui: &AppWindow, completion: &ManagementOutcomeVm) -> O
         }
         ManagementOperationKind::SelectIdentity
         | ManagementOperationKind::RenameGroup
+        | ManagementOperationKind::SetHomeCurrency
         | ManagementOperationKind::AddMember
         | ManagementOperationKind::RemoveMember => None,
     }

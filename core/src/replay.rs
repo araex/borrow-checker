@@ -86,6 +86,43 @@ fn check_currency(currency: &str, what: &str) -> Result<(), String> {
 fn validate_expense_money(expense: &Expense) -> Result<(), String> {
     check_amount(&expense.money.amount, "expense amount")?;
     check_currency(&expense.currency, "expense")?;
+    // Optional manual conversion (fx-multi-currency design): all three fields
+    // together or none; exact frozen math; distinct currencies; splits then
+    // cover the CONVERTED amount in the converted currency. The trio lives in
+    // the money unit.
+    let tracking_amount = match (
+        &expense.money.exchange_rate,
+        &expense.money.converted_amount,
+        &expense.money.converted_currency,
+    ) {
+        (Some(rate), Some(converted), Some(converted_currency)) => {
+            if !rate.is_reduced() {
+                return Err(format!("expense exchange rate {rate} is not reduced"));
+            }
+            check_currency(converted_currency, "expense converted currency")?;
+            if converted_currency == &expense.currency {
+                return Err(
+                    "expense conversion currency must differ from the expense currency".to_string(),
+                );
+            }
+            check_amount(converted, "expense converted amount")?;
+            if !is_whole_payment_unit(converted) {
+                return Err("expense converted amount is not a whole payment unit".to_string());
+            }
+            let expected = crate::accounting::round_to_payment_unit(
+                &(exact_decimal(&expense.money.amount) * rate.rational()),
+            );
+            if exact_decimal(&expected) != exact_decimal(converted) {
+                return Err(format!(
+                    "expense converted amount {converted} does not match amount {} at rate {rate}",
+                    expense.money.amount
+                ));
+            }
+            converted.clone()
+        }
+        (None, None, None) => expense.money.amount.clone(),
+        _ => return Err("expense conversion fields must be all present or all absent".to_string()),
+    };
     if expense.money.splits.is_empty() {
         return Err("expense has no splits".to_string());
     }
@@ -120,13 +157,13 @@ fn validate_expense_money(expense: &Expense) -> Result<(), String> {
         }
     }
     if has_ratio {
-        if fixed_sum >= expense.money.amount {
+        if fixed_sum >= tracking_amount {
             return Err("fixed shares already cover the total".to_string());
         }
         if ratio_sum != Exact::from_integer(BigInt::from(1)) {
             return Err("split ratios do not total 1".to_string());
         }
-    } else if fixed_sum != expense.money.amount {
+    } else if fixed_sum != tracking_amount {
         return Err("fixed shares do not total the amount".to_string());
     }
     Ok(())
@@ -177,6 +214,7 @@ fn kind_rank(payload: &DomainEvent) -> u8 {
         DomainEvent::MemberRenamed { .. } => 2,
         DomainEvent::MemberRemoved { .. } => 3,
         DomainEvent::GroupRenamed { .. } => 4,
+        DomainEvent::GroupHomeCurrencySet { .. } => 4,
         DomainEvent::ExpenseCreated { .. } => 5,
         DomainEvent::ExpenseUpdated { .. } => 6,
         DomainEvent::ExpenseDeleted { .. } => 7,
@@ -702,6 +740,20 @@ impl<'a> Candidate<'a> {
                             ));
                         }
                     }
+                    DomainEvent::GroupHomeCurrencySet { home_currency } => {
+                        if home_currency.trim().is_empty() {
+                            return Err(format!(
+                                "event {} has an empty home currency",
+                                envelope.id
+                            ));
+                        }
+                        if !context_records.contains(&group_id) {
+                            return Err(format!(
+                                "event {} sets home currency of group {group_id} outside its causal context",
+                                envelope.id
+                            ));
+                        }
+                    }
                     DomainEvent::MemberAdded {
                         member_id: _,
                         display_name,
@@ -851,6 +903,9 @@ impl<'a> Candidate<'a> {
 /// The record-level value carried by an envelope: `None` for non-expense
 /// events, `Deleted` for deletions, `Expense(e)` for create/update and
 /// resolution replacements (updates are full replacements).
+// Cold replay path; the FX conversion trio grew Expense past clippy's
+// large-enum threshold (see ResolutionOutcome).
+#[allow(clippy::large_enum_variant)]
 enum RecordValue {
     Expense(Expense),
     Deleted,
@@ -939,6 +994,9 @@ fn common_base_expense(
 
 /// Result of attempting a deterministic field-group auto-merge of one
 /// expense record's head versions.
+// Cold auto-merge path; the FX conversion trio grew Expense past clippy's
+// large-enum threshold (see ResolutionOutcome).
+#[allow(clippy::large_enum_variant)]
 enum AutoMerge {
     /// All groups resolved; the merged whole expense.
     Merged(Expense),

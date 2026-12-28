@@ -92,6 +92,9 @@ static SPLIT_SCHEMA: PayloadField = PayloadField::Object(&[
 ]);
 static MONEY_SCHEMA: PayloadField = PayloadField::Object(&[
     ("amount", PayloadField::Scalar),
+    ("converted_amount", PayloadField::Scalar),
+    ("converted_currency", PayloadField::Scalar),
+    ("exchange_rate", FRACTION_SCHEMA),
     ("split_mode", PayloadField::Scalar),
     ("splits", PayloadField::Array(&SPLIT_SCHEMA)),
 ]);
@@ -124,6 +127,8 @@ static GROUP_CREATED_SCHEMA: PayloadField = PayloadField::Object(&[
 ]);
 static DISPLAY_NAME_SCHEMA: PayloadField =
     PayloadField::Object(&[("display_name", PayloadField::Scalar)]);
+static HOME_CURRENCY_SCHEMA: PayloadField =
+    PayloadField::Object(&[("home_currency", PayloadField::Scalar)]);
 static MEMBER_NAME_SCHEMA: PayloadField = PayloadField::Object(&[
     ("display_name", PayloadField::Scalar),
     ("member_id", PayloadField::Scalar),
@@ -150,6 +155,7 @@ pub fn payload_schema(event_type: &str) -> Option<PayloadField> {
     Some(match event_type {
         "group.created" => GROUP_CREATED_SCHEMA,
         "group.renamed" => DISPLAY_NAME_SCHEMA,
+        "group.home_currency_set" => HOME_CURRENCY_SCHEMA,
         "member.added" | "member.renamed" => MEMBER_NAME_SCHEMA,
         "member.removed" => MEMBER_ID_SCHEMA,
         "expense.created" => EXPENSE_CREATED_SCHEMA,
@@ -407,6 +413,32 @@ fn parse_expense(value: &serde_json::Value) -> Result<Expense, String> {
         .iter()
         .map(parse_split)
         .collect::<Result<Vec<_>, _>>()?;
+    // Optional manual conversion: all three fields present together or all
+    // absent (financial validation of the conversion happens on replay).
+    // The trio lives in the money object (one consistency unit with amount
+    // and splits).
+    let rated = money_object.contains_key("exchange_rate")
+        || money_object.contains_key("converted_amount")
+        || money_object.contains_key("converted_currency");
+    let (exchange_rate, converted_amount, converted_currency) = if rated {
+        (
+            Some(parse_ratio(
+                "expense exchange_rate",
+                member_value(money_object, "exchange_rate", "expense money")?,
+            )?),
+            Some(parse_decimal(
+                "expense converted_amount",
+                &member_string(money_object, "converted_amount", "expense money")?,
+            )?),
+            Some(member_string(
+                money_object,
+                "converted_currency",
+                "expense money",
+            )?),
+        )
+    } else {
+        (None, None, None)
+    };
     Ok(Expense {
         id: parse_uuid("expense id", &member_string(object, "id", "expense")?)?,
         group_id: parse_uuid(
@@ -430,12 +462,15 @@ fn parse_expense(value: &serde_json::Value) -> Result<Expense, String> {
             )?,
             split_mode,
             splits,
+            exchange_rate,
+            converted_amount,
+            converted_currency,
         },
     })
 }
 
 fn expense_to_value(expense: &Expense) -> serde_json::Value {
-    serde_json::json!({
+    let mut value = serde_json::json!({
         "id": uuid_str(expense.id),
         "group_id": uuid_str(expense.group_id),
         "description": expense.description,
@@ -451,7 +486,19 @@ fn expense_to_value(expense: &Expense) -> serde_json::Value {
             },
             "splits": expense.money.splits.iter().map(split_to_value).collect::<Vec<_>>(),
         },
-    })
+    });
+    // The conversion trio rides inside the money object (one consistency
+    // unit with amount and splits).
+    if let (Some(rate), Some(amount), Some(currency)) = (
+        &expense.money.exchange_rate,
+        &expense.money.converted_amount,
+        &expense.money.converted_currency,
+    ) {
+        value["money"]["exchange_rate"] = ratio_to_value(rate);
+        value["money"]["converted_amount"] = serde_json::Value::String(decimal_str(amount));
+        value["money"]["converted_currency"] = serde_json::Value::String(currency.clone());
+    }
+    value
 }
 
 fn parse_settlement(value: &serde_json::Value) -> Result<Settlement, String> {
@@ -549,6 +596,9 @@ pub fn payload_to_wire(event: &DomainEvent) -> serde_json::Value {
         DomainEvent::GroupRenamed { display_name } => serde_json::json!({
             "display_name": display_name,
         }),
+        DomainEvent::GroupHomeCurrencySet { home_currency } => serde_json::json!({
+            "home_currency": home_currency,
+        }),
         DomainEvent::MemberAdded {
             member_id,
             display_name,
@@ -611,6 +661,9 @@ pub fn payload_from_wire(
         }),
         "group.renamed" => Ok(DomainEvent::GroupRenamed {
             display_name: member_string(object, "display_name", &what)?,
+        }),
+        "group.home_currency_set" => Ok(DomainEvent::GroupHomeCurrencySet {
+            home_currency: member_string(object, "home_currency", &what)?,
         }),
         "member.added" => Ok(DomainEvent::MemberAdded {
             member_id: parse_uuid("member_id", &member_string(object, "member_id", &what)?)?,
@@ -758,6 +811,9 @@ mod tests {
                     },
                 ],
                 split_mode: SplitMode::Custom,
+                exchange_rate: None,
+                converted_amount: None,
+                converted_currency: None,
             },
         }
     }
@@ -1063,6 +1119,57 @@ mod tests {
             payload_from_wire("expense.resolved", &value)
                 .expect("unknown outcome members tolerated"),
             resolved
+        );
+    }
+
+    #[test]
+    fn rated_expense_round_trips_with_frozen_conversion() {
+        let mut expense = sample_expense();
+        expense.money.exchange_rate =
+            Some(Ratio::new(BigInt::from(119), BigInt::from(125)).unwrap());
+        expense.money.converted_amount = Some(BigDecimal::from_str("95.2").unwrap());
+        expense.money.converted_currency = Some("EUR".to_string());
+        let value = payload_to_wire(&DomainEvent::ExpenseCreated {
+            expense: expense.clone(),
+        });
+        assert_eq!(
+            value["expense"]["money"]["converted_amount"],
+            serde_json::json!("95.2")
+        );
+        assert_eq!(
+            value["expense"]["money"]["exchange_rate"],
+            serde_json::json!({ "denominator": "125", "numerator": "119" })
+        );
+        let parsed = payload_from_wire("expense.created", &value).expect("wire parse");
+        assert_eq!(parsed, DomainEvent::ExpenseCreated { expense });
+    }
+
+    #[test]
+    fn rated_expense_fields_are_all_or_nothing() {
+        let expense = sample_expense();
+        let mut value = expense_to_value(&expense);
+        value["money"]["exchange_rate"] =
+            serde_json::json!({ "denominator": "125", "numerator": "119" });
+        // Only the rate present: the trio is incomplete and must be refused.
+        assert!(
+            payload_from_wire("expense.created", &serde_json::json!({ "expense": value })).is_err()
+        );
+    }
+
+    #[test]
+    fn home_currency_event_round_trips() {
+        let event = DomainEvent::GroupHomeCurrencySet {
+            home_currency: "CHF".to_string(),
+        };
+        let value = payload_to_wire(&event);
+        assert_eq!(value, serde_json::json!({ "home_currency": "CHF" }));
+        assert_eq!(
+            payload_from_wire("group.home_currency_set", &value).expect("wire parse"),
+            event
+        );
+        assert_eq!(
+            payload_schema("group.home_currency_set"),
+            Some(HOME_CURRENCY_SCHEMA)
         );
     }
 

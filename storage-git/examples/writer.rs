@@ -79,6 +79,9 @@ fn main() {
                 kind: SplitKind::Ratio(Ratio::equal_share(1).expect("ratio")),
             }],
             split_mode: SplitMode::Equal,
+            exchange_rate: None,
+            converted_amount: None,
+            converted_currency: None,
         },
     };
     let mut expense = testing::entry(

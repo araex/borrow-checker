@@ -1036,6 +1036,8 @@ mod tests {
             description: description.to_string(),
             amount_text: amount.to_string(),
             currency: editor.currency,
+            convert_currency: String::new(),
+            rate_text: String::new(),
             datetime_text: editor.datetime_text,
             paid_by: editor.paid_by,
             split_mode: editor.split_mode,

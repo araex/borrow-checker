@@ -669,6 +669,9 @@ fn activity_entries(model: &Model, index: &CausalIndex) -> Vec<LocatedActivity> 
             crate::domain::DomainEvent::GroupRenamed { display_name } => {
                 ("renamed", display_name.clone())
             }
+            crate::domain::DomainEvent::GroupHomeCurrencySet { home_currency } => {
+                ("home currency set to", home_currency.clone())
+            }
             crate::domain::DomainEvent::MemberAdded { display_name, .. } => {
                 ("member added", display_name.clone())
             }
