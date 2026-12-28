@@ -3,24 +3,35 @@
 //! being set up (spec: features.md "QR onboarding", user-flows.md flow 9 —
 //! `config.exported` / `config.imported`).
 //!
-//! Payload shape (one compact JSON document):
+//! Current shape (version 2, compact — dense QR codes scan more reliably):
+//!
+//! ```text
+//! BC2{"b":"git","url":"https://…","token":"…","user":"…"}
+//! ```
+//!
+//! - The `BC`-prefix carries format + version (`BC` + [`INVITATION_VERSION`]),
+//!   replacing the verbose v1 `format`/`version` envelope fields.
+//! - Always present: the backend tag `b` (the storage type).
+//! - Storage-dependent: the remaining keys, interpreted per `b`. For `git`:
+//!   `url` (required), `token` and `user` (optional, omitted when absent).
+//!   Device-local fields (`repo_dir`, `home_dir`, the JSON state path) are
+//!   never shared; the receiving device regenerates them on import.
+//! - Version 2 carries git HTTPS remotes with a PAT only, like v1 did. SSH
+//!   key material and host-key invitations are deliberately NOT exported yet
+//!   (storage-git already verifies and pins `HostKeyInvitation` material when
+//!   it arrives). Key material must never be serialized as JSON byte arrays
+//!   (measured 3.6× inflation) — base64 or a binary section when SSH lands.
+//! - Plaintext by design: the QR image is itself the secret — anyone who
+//!   scans it gets access. The payload and the rendered path are never logged.
+//!
+//! Decoding accepts both the current compact shape and the legacy v1 envelope
+//! (below), so invitations rendered before this format existed still import:
 //!
 //! ```json
 //! {"format":"borrowchecker.storage-invitation","version":"1",
 //!  "backend":"git",
 //!  "config":{"remote_url":"https://…","credentials":{"https_token":"…"}}}
 //! ```
-//!
-//! - Always present: `format`, `version`, `backend` (the storage type).
-//! - Storage-dependent: `config` — only the shareable fields of that backend.
-//!   Device-local fields (`repo_dir`, `home_dir`, the JSON state path) are
-//!   never shared; the receiving device regenerates them on import.
-//! - Version 1 carries git HTTPS remotes with a PAT only. SSH key material
-//!   and host-key invitations are deliberately NOT exported yet (storage-git
-//!   already verifies and pins `HostKeyInvitation` material when it arrives).
-//! - Plaintext by design in v1: the QR image is itself the secret — anyone
-//!   who scans it gets access. The payload and the rendered path are never
-//!   logged.
 
 use std::fmt::Write as _;
 
@@ -28,10 +39,17 @@ use serde_json::{Map, Value};
 
 use crate::config::{self, BackendConfig};
 
-/// The invitation `format` tag.
-pub const INVITATION_FORMAT: &str = "borrowchecker.storage-invitation";
-/// The invitation `version` this build encodes and accepts.
-pub const INVITATION_VERSION: &str = "1";
+/// The invitation format version this build encodes (compact `BC`-prefixed
+/// shape). Bump when the payload shape changes; the decoder keeps accepting
+/// older versions.
+pub const INVITATION_VERSION: &str = "2";
+/// The payload prefix tagging format + version: `BC` + [`INVITATION_VERSION`].
+/// Keep in sync with the version constant (asserted in tests).
+pub const INVITATION_PREFIX: &str = "BC2";
+/// Legacy v1 envelope tags, accepted on decode only.
+pub const LEGACY_FORMAT: &str = "borrowchecker.storage-invitation";
+/// Legacy v1 envelope version, accepted on decode only.
+pub const LEGACY_VERSION: &str = "1";
 
 /// The QR quiet zone: modules of light border on each side, per the QR spec.
 const QUIET_ZONE: usize = 4;
@@ -52,7 +70,8 @@ pub fn is_shareable(app_state: &BackendConfig) -> bool {
     }
 }
 
-/// Encode the shareable subset of `app_state` as invitation payload bytes.
+/// Encode the shareable subset of `app_state` as invitation payload bytes
+/// (compact v2 shape: [`INVITATION_PREFIX`] + a flat JSON object).
 ///
 /// Only what another device needs to open the same storage is included:
 /// the remote URL and the HTTPS credentials. Device-local paths and SSH
@@ -69,26 +88,20 @@ pub fn encode_invitation(app_state: &BackendConfig) -> Result<Vec<u8>, String> {
                     "Only HTTPS git remotes can be shared by QR code in this version.".to_string(),
                 );
             }
-            let mut credentials = Map::new();
+            let mut body = Map::new();
+            body.insert("b".to_string(), Value::from("git"));
+            body.insert("url".to_string(), Value::from(remote_url));
             if let Some(token) = &git.credentials.https_token {
-                credentials.insert("https_token".to_string(), Value::from(token.expose()));
+                body.insert("token".to_string(), Value::from(token.expose()));
             }
             if let Some(user) = &git.credentials.https_user {
-                credentials.insert("https_user".to_string(), Value::from(user.as_str()));
+                body.insert("user".to_string(), Value::from(user.as_str()));
             }
-            let mut invite_config = Map::new();
-            invite_config.insert("remote_url".to_string(), Value::from(remote_url));
-            if !credentials.is_empty() {
-                invite_config.insert("credentials".to_string(), Value::Object(credentials));
-            }
-            let payload = serde_json::json!({
-                "format": INVITATION_FORMAT,
-                "version": INVITATION_VERSION,
-                "backend": "git",
-                "config": Value::Object(invite_config),
-            });
-            serde_json::to_vec(&payload)
-                .map_err(|e| format!("Could not encode the invitation: {e}"))
+            let json = serde_json::to_vec(&Value::Object(body))
+                .map_err(|e| format!("Could not encode the invitation: {e}"))?;
+            let mut payload = INVITATION_PREFIX.as_bytes().to_vec();
+            payload.extend_from_slice(&json);
+            Ok(payload)
         }
         BackendConfig::Json(_) => Err(
             "The local JSON file backend is device-local and cannot be shared by QR code."
@@ -100,7 +113,96 @@ pub fn encode_invitation(app_state: &BackendConfig) -> Result<Vec<u8>, String> {
 /// Decode and validate invitation payload bytes into a [`BackendConfig`] ready
 /// for [`config::open_storage`] — the same shape the setup form produces, so
 /// importing reuses the whole open/validate flow unchanged.
+///
+/// Dispatches on the prefix: `BC`-prefixed payloads take the compact path
+/// ([`decode_compact`]); anything else is tried as the legacy v1 envelope
+/// ([`decode_legacy`]).
 pub fn decode_invitation(bytes: &[u8]) -> Result<BackendConfig, String> {
+    if bytes.starts_with(b"BC") {
+        decode_compact(bytes)
+    } else {
+        decode_legacy(bytes)
+    }
+}
+
+/// Decode the compact shape: `BC<version>` + a flat JSON object whose `b` tag
+/// selects the per-backend fields.
+fn decode_compact(bytes: &[u8]) -> Result<BackendConfig, String> {
+    let rest = &bytes[2..]; // strip "BC" (dispatch guarantees it)
+    let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 {
+        return Err("The invitation prefix is malformed (expected BC<version>).".to_string());
+    }
+    let version = std::str::from_utf8(&rest[..digits]).unwrap_or("");
+    if version != INVITATION_VERSION {
+        return Err(format!(
+            "Invitation version {version:?} is not supported (expected {INVITATION_VERSION:?})."
+        ));
+    }
+
+    let value: Value = serde_json::from_slice(&rest[digits..])
+        .map_err(|_| "The invitation payload is not valid JSON.".to_string())?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| "The invitation payload must be a JSON object.".to_string())?;
+
+    let backend = object
+        .get("b")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "The invitation payload has no backend tag \"b\".".to_string())?;
+    if backend != "git" {
+        return Err(format!(
+            "Invitation backend {backend:?} is not supported in this version."
+        ));
+    }
+
+    let remote_url = object
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    if remote_url.is_empty() {
+        return Err("The invitation has no remote URL.".to_string());
+    }
+    if !is_https(remote_url) {
+        return Err(format!(
+            "Only HTTPS remotes are supported in invitation version {INVITATION_VERSION}."
+        ));
+    }
+
+    // Optional credentials with strict keys: unknown fields are refused, and
+    // SSH material fails loudly instead of being silently dropped.
+    let mut credentials = Map::new();
+    for (key, value) in object {
+        match key.as_str() {
+            "b" | "url" => {}
+            "token" | "user" => {
+                let text = value
+                    .as_str()
+                    .ok_or_else(|| format!("The invitation field {key:?} must be a string."))?;
+                let credential_key = if key == "token" {
+                    "https_token"
+                } else {
+                    "https_user"
+                };
+                credentials.insert(credential_key.to_string(), Value::from(text));
+            }
+            "ssh_key" | "host_key" => {
+                return Err(
+                    "SSH key material in invitations is not supported in this version.".to_string(),
+                );
+            }
+            other => {
+                return Err(format!("Unknown invitation field {other:?}."));
+            }
+        }
+    }
+
+    finish_git_setup(remote_url, credentials)
+}
+
+/// Decode the legacy v1 envelope (`format`/`version`/`backend`/`config`).
+fn decode_legacy(bytes: &[u8]) -> Result<BackendConfig, String> {
     let value: Value = serde_json::from_slice(bytes)
         .map_err(|_| "The invitation payload is not valid JSON.".to_string())?;
     let object = value
@@ -108,7 +210,7 @@ pub fn decode_invitation(bytes: &[u8]) -> Result<BackendConfig, String> {
         .ok_or_else(|| "The invitation payload must be a JSON object.".to_string())?;
 
     match object.get("format").and_then(Value::as_str) {
-        Some(INVITATION_FORMAT) => {}
+        Some(LEGACY_FORMAT) => {}
         Some(other) => {
             return Err(format!(
                 "Not a BorrowChecker storage invitation (format {other:?})."
@@ -121,9 +223,9 @@ pub fn decode_invitation(bytes: &[u8]) -> Result<BackendConfig, String> {
         .get("version")
         .and_then(Value::as_str)
         .ok_or_else(|| "The invitation payload has no version.".to_string())?;
-    if version != INVITATION_VERSION {
+    if version != LEGACY_VERSION {
         return Err(format!(
-            "Invitation version {version:?} is not supported (expected {INVITATION_VERSION:?})."
+            "Invitation version {version:?} is not supported (expected {LEGACY_VERSION:?})."
         ));
     }
 
@@ -151,7 +253,9 @@ pub fn decode_invitation(bytes: &[u8]) -> Result<BackendConfig, String> {
         return Err("The invitation has no remote URL.".to_string());
     }
     if !is_https(remote_url) {
-        return Err("Only HTTPS remotes are supported in invitation version 1.".to_string());
+        return Err(format!(
+            "Only HTTPS remotes are supported in invitation version {LEGACY_VERSION}."
+        ));
     }
 
     // Credentials are optional; v1 accepts the PAT pair only. SSH material is
@@ -183,6 +287,16 @@ pub fn decode_invitation(bytes: &[u8]) -> Result<BackendConfig, String> {
         }
     }
 
+    finish_git_setup(remote_url, credentials)
+}
+
+/// Build the setup-form value for a git HTTPS remote and parse it into a
+/// [`BackendConfig`] — the shared tail of both decode paths, so imported
+/// invitations land exactly like hand-entered setup form data.
+fn finish_git_setup(
+    remote_url: &str,
+    credentials: Map<String, Value>,
+) -> Result<BackendConfig, String> {
     let mut setup = Map::new();
     setup.insert("remote_url".to_string(), Value::from(remote_url));
     if !credentials.is_empty() {
@@ -258,20 +372,58 @@ mod tests {
         config::backend_config_from_setup("git", &config).expect("git setup config")
     }
 
+    /// The legacy v1 envelope for the same data, built the way v1 encoders
+    /// emitted it (used to prove decode compatibility and size savings).
+    fn legacy_v1_payload(remote_url: &str, token: &str, user: Option<&str>) -> Vec<u8> {
+        let mut credentials = serde_json::json!({ "https_token": token });
+        if let Some(user) = user {
+            credentials["https_user"] = serde_json::json!(user);
+        }
+        serde_json::to_vec(&serde_json::json!({
+            "format": LEGACY_FORMAT,
+            "version": LEGACY_VERSION,
+            "backend": "git",
+            "config": { "remote_url": remote_url, "credentials": credentials },
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn prefix_stays_in_sync_with_the_version() {
+        assert_eq!(INVITATION_PREFIX, format!("BC{INVITATION_VERSION}"));
+    }
+
+    #[test]
+    fn encode_emits_compact_v2_shape() {
+        let app_state = git_app_state(serde_json::json!({
+            "https_token": "test-pat",
+            "https_user": "oauth2",
+        }));
+        let payload = encode_invitation(&app_state).expect("encode");
+        assert!(
+            payload.starts_with(INVITATION_PREFIX.as_bytes()),
+            "payload must start with the {INVITATION_PREFIX:?} prefix"
+        );
+
+        let body = &payload[INVITATION_PREFIX.len()..];
+        let value: Value = serde_json::from_slice(body).unwrap();
+        assert_eq!(value["b"], "git");
+        assert_eq!(value["url"], HTTPS_URL);
+        assert_eq!(value["token"], "test-pat");
+        assert_eq!(value["user"], "oauth2");
+        // The verbose v1 envelope keys are gone, and device-local fields
+        // never leave the device.
+        for gone in [
+            "format", "version", "backend", "config", "repo_dir", "home_dir",
+        ] {
+            assert!(value.get(gone).is_none(), "v2 payload keeps key {gone:?}");
+        }
+    }
+
     #[test]
     fn encode_decode_roundtrip_https_pat() {
         let app_state = git_app_state(serde_json::json!({ "https_token": "test-pat" }));
         let payload = encode_invitation(&app_state).expect("encode");
-
-        let value: Value = serde_json::from_slice(&payload).unwrap();
-        assert_eq!(value["format"], INVITATION_FORMAT);
-        assert_eq!(value["version"], INVITATION_VERSION);
-        assert_eq!(value["backend"], "git");
-        assert_eq!(value["config"]["remote_url"], HTTPS_URL);
-        assert_eq!(value["config"]["credentials"]["https_token"], "test-pat");
-        // Device-local fields never leave the device.
-        assert!(value["config"].get("repo_dir").is_none());
-        assert!(value["config"].get("home_dir").is_none());
 
         match decode_invitation(&payload).expect("decode") {
             BackendConfig::Git(git) => {
@@ -289,11 +441,13 @@ mod tests {
     }
 
     #[test]
-    fn encode_without_token_omits_credentials() {
+    fn encode_without_token_omits_the_token_key() {
         let app_state = git_app_state(serde_json::Value::Null);
         let payload = encode_invitation(&app_state).expect("encode");
-        let value: Value = serde_json::from_slice(&payload).unwrap();
-        assert!(value["config"].get("credentials").is_none());
+        let body = &payload[INVITATION_PREFIX.len()..];
+        let value: Value = serde_json::from_slice(body).unwrap();
+        assert!(value.get("token").is_none());
+        assert!(value.get("user").is_none());
         match decode_invitation(&payload).expect("decode") {
             BackendConfig::Git(git) => assert!(git.credentials.https_token.is_none()),
             other => panic!("expected git backend, got {other:?}"),
@@ -368,7 +522,7 @@ mod tests {
         assert!(!is_shareable(&local));
         assert!(encode_invitation(&local).is_err());
 
-        // SSH remotes (scp-style and ssh://) are not shareable in v1.
+        // SSH remotes (scp-style and ssh://) are not shareable in this version.
         for url in [
             "git@example.com:group/repo.git",
             "ssh://git@example.com/group/repo.git",
@@ -390,8 +544,25 @@ mod tests {
     }
 
     #[test]
+    fn decode_accepts_legacy_v1_payloads() {
+        let legacy = legacy_v1_payload(HTTPS_URL, "test-pat", Some("oauth2"));
+        match decode_invitation(&legacy).expect("legacy v1 decode") {
+            BackendConfig::Git(git) => {
+                assert_eq!(git.remote_url.as_deref(), Some(HTTPS_URL));
+                assert_eq!(
+                    git.credentials.https_token.as_ref().unwrap().expose(),
+                    "test-pat"
+                );
+                assert_eq!(git.credentials.https_user.as_deref(), Some("oauth2"));
+            }
+            other => panic!("expected git backend, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn decode_rejects_malformed_payloads() {
         let cases: Vec<(&[u8], &str)> = vec![
+            // Legacy envelope cases (exercise the legacy decode path).
             (b"not json", "not valid JSON"),
             (b"[1, 2]", "must be a JSON object"),
             (b"{}", "no format"),
@@ -428,10 +599,6 @@ mod tests {
                 "Only HTTPS remotes",
             ),
             (
-                br#"{"format":"borrowchecker.storage-invitation","version":"1","backend":"git","config":{"remote_url":"git@example.com:r.git"}}"#,
-                "Only HTTPS remotes",
-            ),
-            (
                 br#"{"format":"borrowchecker.storage-invitation","version":"1","backend":"git","config":{"remote_url":"https://example.com/r.git","credentials":"x"}}"#,
                 "credentials must be an object",
             ),
@@ -440,16 +607,36 @@ mod tests {
                 "SSH key material",
             ),
             (
-                br#"{"format":"borrowchecker.storage-invitation","version":"1","backend":"git","config":{"remote_url":"https://example.com/r.git","credentials":{"host_key":{"host":"example.com"}}}}"#,
-                "SSH key material",
+                br#"{"format":"borrowchecker.storage-invitation","version":"1","backend":"git","config":{"remote_url":"https://example.com/r.git","credentials":{"unknown":"x"}}}"#,
+                "Unknown invitation credential field",
+            ),
+            // Compact v2 cases (exercise the compact decode path).
+            (b"BC9{\"b\":\"git\"}", "not supported"),
+            (b"BC{", "malformed"),
+            (b"BC2not json", "not valid JSON"),
+            (b"BC2[1, 2]", "must be a JSON object"),
+            (b"BC2{}", "no backend"),
+            (br#"BC2{"b":"json"}"#, "backend \"json\" is not supported"),
+            (br#"BC2{"b":"git"}"#, "no remote URL"),
+            (
+                br#"BC2{"b":"git","url":"ssh://git@example.com/r.git"}"#,
+                "Only HTTPS remotes",
             ),
             (
-                br#"{"format":"borrowchecker.storage-invitation","version":"1","backend":"git","config":{"remote_url":"https://example.com/r.git","credentials":{"https_token":5}}}"#,
+                br#"BC2{"b":"git","url":"https://example.com/r.git","token":5}"#,
                 "must be a string",
             ),
             (
-                br#"{"format":"borrowchecker.storage-invitation","version":"1","backend":"git","config":{"remote_url":"https://example.com/r.git","credentials":{"unknown":"x"}}}"#,
-                "Unknown invitation credential field",
+                br#"BC2{"b":"git","url":"https://example.com/r.git","ssh_key":{}}"#,
+                "SSH key material",
+            ),
+            (
+                br#"BC2{"b":"git","url":"https://example.com/r.git","host_key":{}}"#,
+                "SSH key material",
+            ),
+            (
+                br#"BC2{"b":"git","url":"https://example.com/r.git","unknown":"x"}"#,
+                "Unknown invitation field",
             ),
         ];
         for (bytes, expected) in cases {
@@ -471,6 +658,67 @@ mod tests {
         let decoded = decode_invitation(&payload).expect("decode");
         let re_encoded = encode_invitation(&decoded).expect("re-encode");
         assert_eq!(payload, re_encoded, "decode→encode must be byte-stable");
+    }
+
+    #[test]
+    fn legacy_v1_upgrades_to_compact_v2_on_reencode() {
+        let legacy = legacy_v1_payload(HTTPS_URL, "test-pat", Some("oauth2"));
+        let decoded = decode_invitation(&legacy).expect("legacy decode");
+        let upgraded = encode_invitation(&decoded).expect("re-encode");
+        assert!(
+            upgraded.starts_with(INVITATION_PREFIX.as_bytes()),
+            "re-encoded payload must use the compact prefix"
+        );
+        // Same data as encoding the equivalent app-state directly.
+        let direct = encode_invitation(&git_app_state(serde_json::json!({
+            "https_token": "test-pat",
+            "https_user": "oauth2",
+        })))
+        .unwrap();
+        assert_eq!(upgraded, direct);
+    }
+
+    #[test]
+    fn compact_payload_beats_legacy_size() {
+        // Realistic inputs: a GitHub HTTPS remote URL and a fine-grained PAT.
+        let url = "https://github.com/Wuestenschiff/bc-40c3-test.git";
+        let token = format!("github_pat_{}Aa", "A1b2C3d4".repeat(10));
+        let app_state = config::backend_config_from_setup(
+            "git",
+            &serde_json::json!({
+                "remote_url": url,
+                "credentials": { "https_token": token },
+            }),
+        )
+        .unwrap();
+
+        let compact = encode_invitation(&app_state).expect("encode compact");
+        let legacy = legacy_v1_payload(url, &token, None);
+
+        assert!(
+            compact.len() < legacy.len(),
+            "compact {} bytes must beat legacy {} bytes",
+            compact.len(),
+            legacy.len()
+        );
+        assert!(
+            compact.len() <= 200,
+            "compact payload is {} bytes, over the 200-byte density budget",
+            compact.len()
+        );
+        // Both shapes decode to the same storage.
+        for payload in [&compact, &legacy] {
+            match decode_invitation(payload).expect("decode") {
+                BackendConfig::Git(git) => {
+                    assert_eq!(git.remote_url.as_deref(), Some(url));
+                    assert_eq!(
+                        git.credentials.https_token.as_ref().unwrap().expose(),
+                        token
+                    );
+                }
+                other => panic!("expected git backend, got {other:?}"),
+            }
+        }
     }
 
     /// Parse the generated path commands back into the set of dark modules
