@@ -737,6 +737,28 @@ pub(super) fn fixture(name: &str) -> AppWindow {
             app.set_invite_qr_visible(true);
         }
     }
+    // Storage invitation import: a "scan" object renders a real invitation
+    // payload into a grayscale frame — the same pixels a camera sees pointing
+    // at the invite QR — and shows the scan overlay with it, so captures
+    // exercise the same pipeline as the app instead of a hand-written image.
+    if let Some(scan) = value.get("scan") {
+        let remote_url = text(scan, "remote_url");
+        let mut setup = serde_json::json!({ "remote_url": remote_url.as_str() });
+        if let Some(token) = scan.get("https_token").and_then(|v| v.as_str()) {
+            setup["credentials"] = serde_json::json!({ "https_token": token });
+        }
+        let app_state = borrowchecker_slint::config::backend_config_from_setup("git", &setup)
+            .expect("fixture scan app-state");
+        let payload = borrowchecker_slint::invitation::encode_invitation(&app_state)
+            .expect("fixture scan payload");
+        let frame = borrowchecker_slint::scan::render_qr_gray_for_test(&payload, 6);
+        app.set_scan_available(true);
+        app.set_scan_status(text(scan, "status"));
+        if boolean(scan, "active") {
+            app.set_scan_frame(borrowchecker_slint::testing::scan_frame_image(&frame));
+            app.set_scan_active(true);
+        }
+    }
     app.show().unwrap();
     if !initial_sheet.is_empty() {
         app.set_sheet(initial_sheet);

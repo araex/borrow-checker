@@ -1596,6 +1596,13 @@ export component AppWindow inherits Window {
     in-out property <string> invite-qr-commands: "";
     in-out property <float> invite-qr-viewbox: 0;
     in-out property <string> invite-remote-label: "";
+    // Storage invitation import (QR scan): shell-owned scan-session state,
+    // like the invite card — never part of the core ViewModel. Camera frames
+    // and the decoded payload (a secret) stay in the shell.
+    in-out property <bool> scan-available: false;
+    in-out property <bool> scan-active: false;
+    in-out property <string> scan-status: "";
+    in-out property <image> scan-frame;
     in-out property <string> participant-overflow: "";
     in-out property <bool> expense-action-enabled: true;
     in-out property <string> new-group-action-label: "New group";
@@ -1791,6 +1798,8 @@ export component AppWindow inherits Window {
     callback submit-backend-setup();
     callback invite-qr-clicked();
     callback invite-qr-close();
+    callback scan-invite-clicked();
+    callback scan-cancel-clicked();
 
     function record-event(name: string) {
         root.last-event = name;
@@ -2151,6 +2160,11 @@ export component AppWindow inherits Window {
                             accessible-label: "Continue";
                             clicked => { root.record-event("submit_backend_setup"); root.submit-backend-setup(); }
                         }
+                        if root.scan-available && !root.scan-active: Btn {
+                            text: "Scan invite QR code";
+                            accessible-label: "Scan invite QR code";
+                            clicked => { root.record-event("scan_invite"); root.scan-invite-clicked(); }
+                        }
                         if root.invite-available: Card {
                             Small {
                                 text: "Invite another device";
@@ -2212,6 +2226,42 @@ export component AppWindow inherits Window {
                                     clicked => { root.record-event("hide_invite_qr"); root.invite-qr-close(); }
                                 }
                             }
+                        }
+                    }
+                }
+
+                // QR import scan overlay: covers the setup form while a scan
+                // session runs (shell-owned state, see the scan-* properties).
+                if root.page == "backend-setup" && root.scan-active: Rectangle {
+                    x: root.safe-area-insets.left;
+                    y: root.safe-area-insets.top + global-banners.height;
+                    width: root.width - self.x - root.safe-area-insets.right;
+                    height: root.height - self.y - max(root.safe-area-insets.bottom, root.keyboard-height);
+                    background: Colors.surface;
+                    VerticalLayout {
+                        padding: Metrics.s6;
+                        spacing: Metrics.s4;
+                        Heading {
+                            text: "Scan invite QR code";
+                            font-size: 24px;
+                            accessible-label: "Scan invite QR code";
+                        }
+                        Image {
+                            source: root.scan-frame;
+                            image-fit: contain;
+                            vertical-stretch: 1;
+                            min-height: 120px;
+                            accessible-label: "Camera preview";
+                        }
+                        Body {
+                            text: root.scan-status;
+                            color: Colors.muted;
+                            horizontal-alignment: center;
+                        }
+                        Btn {
+                            text: "Cancel";
+                            accessible-label: "Cancel scanning";
+                            clicked => { root.record-event("scan_cancel"); root.scan-cancel-clicked(); }
                         }
                     }
                 }
