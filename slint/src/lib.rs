@@ -2768,6 +2768,16 @@ pub mod testing {
         persist::hydrate_model(version, state)
     }
 
+    /// Load the persisted model exactly like `run()`'s cold start does
+    /// (`persist::load_strict`): hydrated from storage, restricted to the
+    /// current group's records, with a first group auto-selected when the
+    /// device has no current group yet (`Model::ensure_current_group`).
+    pub fn load_strict(
+        storage: &dyn borrowchecker_storage::Storage,
+    ) -> Result<Option<borrowchecker_core::Model>, borrowchecker_storage::StorageError> {
+        persist::load_strict(storage)
+    }
+
     pub fn form_context() -> Rc<RefCell<FormContext>> {
         Rc::new(RefCell::new(FormContext::initial()))
     }

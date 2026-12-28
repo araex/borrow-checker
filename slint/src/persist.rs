@@ -350,6 +350,10 @@ pub fn load_strict(storage: &dyn Storage) -> Result<Option<Model>, StorageError>
     let Some(mut model) = load_reconciliation(storage)? else {
         return Ok(None);
     };
+    // Cold start (run()) and backend-switch build the core straight from this
+    // funnel without dispatching ModelLoaded, so the fresh-device group
+    // auto-select must happen here, before records are restricted.
+    model.ensure_current_group();
     model.restrict_to_current_group();
     Ok(Some(model))
 }

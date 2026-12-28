@@ -148,6 +148,16 @@ impl Model {
         Self::sanitize_expense_splits(&mut self.expenses);
     }
 
+    /// A fresh device has no current group, which would leave the onboarding
+    /// identity gate with an empty member list even when the store holds
+    /// groups (e.g. adopted from a primed remote); default to the first group
+    /// so its members can be picked.
+    pub fn ensure_current_group(&mut self) {
+        if self.session.current_group.is_none() {
+            self.session.current_group = self.groups.first().map(|g| g.id);
+        }
+    }
+
     /// Hydrate from the storage envelope, not the possibly stale version inside
     /// the serialized model. The high-water mark is transient session state.
     pub fn set_authoritative_version(&mut self, version: u64) {
@@ -2504,13 +2514,9 @@ impl App for BorrowChecker {
                 *model = *loaded;
                 model.session.history = history;
                 model.session.history_generation = history_generation;
-                // A fresh device has no current group, which would leave the
-                // onboarding identity gate with an empty member list even when
-                // the store holds groups (e.g. adopted from a primed remote).
-                // Default to the first group so its members can be picked.
-                if model.session.current_group.is_none() {
-                    model.session.current_group = model.groups.first().map(|g| g.id);
-                }
+                // Default to the first group so a fresh device's identity gate
+                // lists its members (see Model::ensure_current_group).
+                model.ensure_current_group();
                 model.restrict_to_current_group();
                 model.session.target_revalidations = target_revalidations;
                 model.session.revalidation_attempt_id = revalidation_attempt_id;
