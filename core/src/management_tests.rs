@@ -1896,7 +1896,7 @@ fn duplicate_secondary_details_cover_creation_and_identical_timestamps() {
     let vm = crate::view::build(&model);
     let first_detail = &vm.groups[0].secondary_detail;
     let second_detail = &vm.groups[1].secondary_detail;
-    assert!(first_detail.contains("Ana · Bo"));
+    assert!(first_detail.contains("Ana, Bo"));
     assert!(second_detail.contains("Cy"));
     assert!(first_detail.contains("UTC"));
     assert!(second_detail.contains("UTC"));

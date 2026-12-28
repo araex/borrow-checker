@@ -4,7 +4,7 @@
   "has-group": true,
   "has-groups": true,
   "group-title": "Lisbon",
-  "participant-names": "Ana · Bo",
+  "participant-names": "Ana, Bo",
   "new-group-action-label": "Resume new group",
   "has-new-group-draft": true,
   "ledgers": [
@@ -13,16 +13,16 @@
       "name": "Lisbon",
       "current": true,
       "accessible_label": "Current group: Lisbon",
-      "detail_label": "Lisbon. Ana · Bo.",
-      "secondary_detail": "Ana · Bo · Dec 26, 2026 · 10:00:00 UTC"
+      "detail_label": "Lisbon. Ana, Bo.",
+      "secondary_detail": "Ana, Bo. Dec 26, 2026 at 10:00:00 UTC"
     },
     {
       "id": "10000000-0000-0000-0000-000000000002",
       "name": "Lisbon",
       "current": false,
       "accessible_label": "Choose group: Lisbon",
-      "detail_label": "Lisbon. Ana · Dee.",
-      "secondary_detail": "Ana · Dee · Dec 26, 2026 · 11:00:00 UTC"
+      "detail_label": "Lisbon. Ana, Dee.",
+      "secondary_detail": "Ana, Dee. Dec 26, 2026 at 11:00:00 UTC"
     }
   ]
 }

@@ -199,7 +199,7 @@ fn expense(value: &Value) -> ExpenseItem {
         accessible_label: text_or(
             value,
             "accessible_label",
-            format!("{description} · {meta} · {total}"),
+            format!("{description}, {meta}, {total}"),
         ),
         description,
         total,
@@ -255,11 +255,11 @@ fn choice(value: &Value) -> ChoiceItem {
     let summary = text(value, "summary");
     let amount = text(value, "amount");
     let is_deleted = boolean(value, "is_deleted");
-    let meta_label = text_or(value, "meta_label", format!("{author} · {time}"));
+    let meta_label = text_or(value, "meta_label", format!("{author}, {time}"));
     let default_label = if is_deleted {
-        format!("{meta_label} · {summary}")
+        format!("{meta_label}, {summary}")
     } else {
-        format!("{meta_label} · {summary} · {amount}")
+        format!("{meta_label}, {summary}, {amount}")
     };
     ChoiceItem {
         version: text(value, "version"),
@@ -744,7 +744,7 @@ fn home_fixture_tabs_sync_ledger_and_debug_hook() {
     i_slint_backend_testing::init_no_event_loop();
     let app = fixture("home.json");
     assert_label(&app, "You are owed 6.00 EUR");
-    assert_label(&app, "Ana paid · split equally");
+    assert_label(&app, "Ana paid, split equally");
     assert_label(&app, "12.00 EUR");
     assert_label(&app, "you lent 6.00 EUR");
 
@@ -753,7 +753,7 @@ fn home_fixture_tabs_sync_ledger_and_debug_hook() {
     assert_label(&app, "-6.00 EUR");
     click(&button(&app, "Activity"));
     assert_eq!(app.get_tab(), 2);
-    assert_label(&app, "Ana · added · Lunch · 12.00 EUR");
+    assert_label(&app, "Ana added Lunch, 12.00 EUR");
     assert_label(&app, "Pending");
 
     let syncs = counter();
@@ -917,7 +917,7 @@ fn review_fixture_choice_enablement_revise_and_deleted_once() {
     {
         let app = fixture("review.json");
         assert_label(&app, "Conflict review");
-        assert_label(&app, "Ana · Dec 25 12:53");
+        assert_label(&app, "Ana, Dec 25 12:53");
         assert_label(&app, "Lunch");
         assert_label(&app, "Second expense");
         assert_eq!(app.get_review_disputes().row_count(), 2);
@@ -940,7 +940,7 @@ fn review_fixture_choice_enablement_revise_and_deleted_once() {
             Some(true),
             "Delete expense never requires a pick"
         );
-        let choice = radio(&app, "Ana · Dec 25 12:53 · Lunch · 12.00 EUR");
+        let choice = radio(&app, "Ana, Dec 25 12:53, Lunch, 12.00 EUR");
         assert_eq!(choice.accessible_checked(), Some(false));
         let picks = Rc::new(RefCell::new(String::new()));
         let picks_clone = picks.clone();
