@@ -290,16 +290,19 @@ fn json_state_base(
 
 /// Resolve the setup form's secret field before it reaches core.
 ///
-/// An https remote takes an access token, passed through unchanged. For any
-/// other remote the field accepts a path to an SSH key file: the file is
-/// read here and its CONTENTS are passed through the setup secret, so core
+/// An https remote takes an access token: surrounding whitespace is trimmed
+/// (a token copied from a file or terminal often carries a trailing newline,
+/// which would otherwise fail auth with a misleading 401; PATs never contain
+/// whitespace). The token is never read from a file — paste the token itself.
+/// For any other remote the field accepts a path to an SSH key file: the file
+/// is read here and its CONTENTS are passed through the setup secret, so core
 /// emits the key bytes in storage-git's native shape and the credentials
 /// round-trip with no file bridge on the way back. Key contents pasted
 /// directly (anything that is not a path to an existing file) pass through
 /// unchanged.
 pub fn resolve_setup_secret(remote_url: &str, text: &str) -> Result<String, String> {
     if remote_url.trim().starts_with("https://") {
-        return Ok(text.to_string());
+        return Ok(text.trim().to_string());
     }
     let path = std::path::Path::new(text);
     if text.is_empty() || !path.is_file() {
@@ -501,6 +504,44 @@ mod tests {
         assert!(
             resolve_setup_secret("git@example.com:group/repo.git", bad_path.to_str().unwrap())
                 .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn https_secret_is_trimmed_but_never_read_from_a_file() {
+        // A token copied from a file or terminal often carries a trailing
+        // newline; it must not reach the credential (GitHub answers 401).
+        assert_eq!(
+            resolve_setup_secret("https://example.com/g/r.git", "  tok-en\t\n").unwrap(),
+            "tok-en"
+        );
+        assert_eq!(
+            resolve_setup_secret("https://example.com/g/r.git", "\r\n").unwrap(),
+            ""
+        );
+        // Whitespace-free input is unchanged.
+        assert_eq!(
+            resolve_setup_secret("https://example.com/g/r.git", "tok-en").unwrap(),
+            "tok-en"
+        );
+        // The token is still never read from a file, even when the text
+        // names an existing file (documented decision; the field label says
+        // to paste the token itself).
+        let dir = std::env::temp_dir().join(format!("borrowchecker-trim-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key_path = dir.join("pat.txt");
+        std::fs::write(&key_path, "file-contents\n").unwrap();
+        let key = key_path.to_str().unwrap();
+        assert_eq!(
+            resolve_setup_secret("https://example.com/g/r.git", key).unwrap(),
+            key
+        );
+        // The SSH branch is untouched: key file contents pass through as-is.
+        assert_eq!(
+            resolve_setup_secret("git@example.com:group/repo.git", key).unwrap(),
+            "file-contents\n"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
