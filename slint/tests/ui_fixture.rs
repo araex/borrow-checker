@@ -8,13 +8,13 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use borrowchecker_core::domain::Screen;
-use borrowchecker_core::{ChoiceVm, DisputeVm, Event, Model, SaveState};
+use borrowchecker_core::{ChoiceVm, DisputeVm, Event, HeaderKind, Model, SaveState};
 use borrowchecker_slint::SharedStorage;
 use borrowchecker_slint::testing;
 use borrowchecker_slint::{
     ActivityItem, AppWindow, BalanceItem, ChoiceItem, CustomShareItem, DisputeItem, EntityItem,
     ExpenseItem, FormContext, LedgerItem, NewGroupParticipantItem, ParticipantItem,
-    SettingsMemberItem, SharedCore, SplitSegment, StagedPersonItem,
+    SettlementTransferItem, SettingsMemberItem, SharedCore, SplitSegment, StagedPersonItem,
 };
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
 use serde_json::Value;
@@ -1226,6 +1226,9 @@ fn toast_is_below_navigation_and_hidden_during_sheets() {
 fn group_chooser_is_content_sized_and_clears_sync() {
     i_slint_backend_testing::init_no_event_loop();
     let app = fixture("home.json");
+    // Hide the settle-up action so the app bar keeps the three trailing
+    // buttons (sync, storage, debug) this test's geometry is written for.
+    app.set_has_group(false);
     app.set_group_title("Lisbon 2026".into());
     let chooser = |app: &AppWindow| button(app, "Choose group: Home group");
     let sync_left = button(&app, "Sync").absolute_position().x;
@@ -1256,6 +1259,90 @@ fn group_chooser_is_content_sized_and_clears_sync() {
     assert!(
         long_right <= sync_left && long_right >= sync_left - 24.0,
         "long name must elide just before Sync: right {long_right}, sync at {sync_left}"
+    );
+}
+
+#[test]
+fn settle_up_action_is_shown_for_a_group_and_fires() {
+    i_slint_backend_testing::init_no_event_loop();
+    let app = fixture("home.json");
+    let settles = counter();
+    app.on_settle_clicked(bump(&settles));
+    click(&button(&app, "Settle up"));
+    assert_eq!(settles.get(), 1);
+    assert_eq!(app.get_last_event(), "settle_up");
+    // The icon opens the settlement confirm sheet.
+    assert_eq!(app.get_sheet(), "settle");
+
+    // No group loaded: the settle-up action is not offered.
+    let app = fixture("home_empty.json");
+    assert!(
+        ElementHandle::find_by_accessible_label(&app, "Settle up")
+            .next()
+            .is_none(),
+        "settle-up action must be hidden without a group"
+    );
+}
+
+#[test]
+fn settle_sheet_lists_transfers_and_confirms_or_dismisses() {
+    i_slint_backend_testing::init_no_event_loop();
+    let app = fixture("home.json");
+    app.set_settlement_plan_requested(true);
+    app.set_has_settlement_plan(true);
+    app.set_settlement_plan_proven(true);
+    app.set_settlement_transfers(ModelRc::new(VecModel::from(vec![
+        SettlementTransferItem {
+            from_name: "Bo".into(),
+            to_name: "Ana".into(),
+            amount_text: "6.00".into(),
+            currency: "EUR".into(),
+            accessible_label: "Bo pays Ana 6.00 EUR".into(),
+        },
+        SettlementTransferItem {
+            from_name: "Cy".into(),
+            to_name: "Ana".into(),
+            amount_text: "4.00".into(),
+            currency: "EUR".into(),
+            accessible_label: "Cy pays Ana 4.00 EUR".into(),
+        },
+    ])));
+    app.set_sheet("settle".into());
+
+    assert_label(&app, "Settle up");
+    assert_label(&app, "Fewest possible transfers");
+    assert_label(&app, "Bo pays Ana 6.00 EUR");
+    assert_label(&app, "Cy pays Ana 4.00 EUR");
+
+    let records = counter();
+    app.on_record_settlement_plan(bump(&records));
+    click(&button(&app, "Record payments"));
+    assert_eq!(records.get(), 1);
+    assert_eq!(app.get_last_event(), "record_settlement_plan");
+    assert_eq!(app.get_sheet(), "", "confirm closes the sheet");
+
+    app.set_sheet("settle".into());
+    let dismissals = counter();
+    app.on_dismiss_settlement_plan(bump(&dismissals));
+    click(&button(&app, "Close"));
+    assert_eq!(dismissals.get(), 1);
+    assert_eq!(app.get_last_event(), "dismiss_settlement_plan");
+    assert_eq!(app.get_sheet(), "", "close dismisses the sheet");
+}
+
+#[test]
+fn settle_sheet_shows_empty_state_when_all_settled() {
+    i_slint_backend_testing::init_no_event_loop();
+    let app = fixture("home.json");
+    app.set_settlement_plan_requested(true);
+    app.set_has_settlement_plan(false);
+    app.set_sheet("settle".into());
+    assert_label(&app, "All settled");
+    assert!(
+        ElementHandle::find_by_accessible_label(&app, "Record payments")
+            .next()
+            .is_none(),
+        "no confirm button without a proposed plan"
     );
 }
 
@@ -1612,6 +1699,57 @@ fn shell_failed_sync_shows_persistent_banner_until_next_attempt() {
             .next()
             .is_none(),
         "the banner is gone once the next sync attempt starts"
+fn shell_settle_up_proposes_and_records_plan() {
+    i_slint_backend_testing::init_no_event_loop();
+    let fixture = ShellFixture::new("settle-plan");
+    fixture.wire();
+    // Ana paid 12.00 split equally between Ana and Bo: Bo owes Ana 6.00.
+    fixture.open_editor();
+    fixture.dispatch(Event::SubmitExpense);
+    assert_eq!(fixture.app.get_page(), "home");
+
+    // The equals icon proposes the plan (settlement.rs) and opens the sheet.
+    click(&button(&fixture.app, "Settle up"));
+    assert_eq!(fixture.app.get_sheet(), "settle");
+    assert!(fixture.app.get_settlement_plan_requested());
+    assert!(fixture.app.get_has_settlement_plan());
+    assert!(fixture.app.get_settlement_plan_proven());
+    assert_eq!(fixture.app.get_settlement_transfers().row_count(), 1);
+    assert_label(&fixture.app, "Bo pays Ana 6.00 EUR");
+
+    // Confirming records the transfer as a settlement and closes the sheet.
+    click(&button(&fixture.app, "Record payments"));
+    assert_eq!(fixture.app.get_sheet(), "");
+    let vm = fixture.core.borrow().view();
+    assert!(
+        vm.group
+            .as_ref()
+            .is_some_and(|group| group.header.kind == HeaderKind::AllSettled),
+        "balances are settled after recording the plan"
+    );
+    assert!(
+        vm.settlement_plans.is_empty(),
+        "the proposed plan is cleared once recorded"
+    );
+}
+
+#[test]
+fn shell_settle_up_dismiss_clears_plan() {
+    i_slint_backend_testing::init_no_event_loop();
+    let fixture = ShellFixture::new("settle-dismiss");
+    fixture.wire();
+    fixture.open_editor();
+    fixture.dispatch(Event::SubmitExpense);
+
+    click(&button(&fixture.app, "Settle up"));
+    assert_eq!(fixture.app.get_sheet(), "settle");
+    assert!(fixture.app.get_has_settlement_plan());
+
+    click(&button(&fixture.app, "Close"));
+    assert_eq!(fixture.app.get_sheet(), "");
+    assert!(
+        fixture.core.borrow().view().settlement_plans.is_empty(),
+        "dismissing the sheet clears the proposed plan"
     );
 }
 

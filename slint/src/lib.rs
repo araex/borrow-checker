@@ -744,6 +744,38 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
     ui.set_entities(mrc(vm.members.iter().map(entity_item).collect()));
     ui.set_selected_entity_name(ss(vm.selected_member_name.clone()));
     ui.set_ledgers(mrc(vm.groups.iter().map(ledger_item).collect()));
+    // Proposed settlement transfers for the settle-up confirm sheet.
+    ui.set_settlement_plan_requested(vm.settlement_plan_requested);
+    ui.set_settlement_transfers(mrc(
+        vm.settlement_plans
+            .iter()
+            .flat_map(|plan| {
+                plan.transfers.iter().map(|transfer| SettlementTransferItem {
+                    from_name: ss(transfer.from_name.clone()),
+                    to_name: ss(transfer.to_name.clone()),
+                    amount_text: ss(transfer.amount_text.clone()),
+                    currency: ss(transfer.currency.clone()),
+                    accessible_label: ss(format!(
+                        "{} pays {} {} {}",
+                        transfer.from_name, transfer.to_name, transfer.amount_text, transfer.currency
+                    )),
+                })
+            })
+            .collect(),
+    ));
+    ui.set_settlement_plan_errors(mrc(
+        vm.settlement_plan_errors
+            .iter()
+            .map(|error| SettlementPlanErrorItem {
+                currency: ss(error.currency.clone()),
+                message: ss(error.message.clone()),
+            })
+            .collect(),
+    ));
+    ui.set_has_settlement_plan(!vm.settlement_plans.is_empty());
+    ui.set_settlement_plan_proven(
+        !vm.settlement_plans.is_empty() && vm.settlement_plans.iter().all(|plan| plan.proven),
+    );
 
     let new_group = &vm.group_new;
     ui.set_new_group_name(ss(new_group.name.clone()));
@@ -1719,6 +1751,30 @@ fn wire_callbacks(
     }
 
     wire!(on_sync_clicked, (), { Event::Sync });
+    // The group view's sum icon: ask core to compute the settlement plan
+    // (core/src/settlement.rs) for the current group's balances, then open
+    // the confirm sheet so the proposed transfers can be reviewed.
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_settle_clicked(move || {
+            if let Some(ui) = ui_handle.upgrade() {
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::ProposeSettlementPlan,
+                    last_form_context.as_ref(),
+                );
+                ui.set_sheet_opener(ss("settle-up"));
+                ui.set_sheet(ss("settle"));
+            }
+        });
+    }
+    wire!(on_record_settlement_plan, (), { Event::RecordSettlementPlan });
+    wire!(on_dismiss_settlement_plan, (), { Event::DismissSettlementPlan });
     wire!(on_setup_backend_changed, (kind), {
         Event::SetSetupBackendKind(kind.to_string())
     });
@@ -2428,8 +2484,22 @@ fn wire_callbacks(
     }
     {
         let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
         ui.on_dismiss_sheet(move || {
             if let Some(ui) = ui_handle.upgrade() {
+                // Closing the settle sheet without confirming discards the
+                // proposed plan in core as well.
+                if ui.get_sheet().as_str() == "settle" {
+                    dispatch(
+                        &ui,
+                        &core,
+                        &storage,
+                        Event::DismissSettlementPlan,
+                        last_form_context.as_ref(),
+                    );
+                }
                 ui.set_sheet(ss(""));
             }
         });

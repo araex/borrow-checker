@@ -126,6 +126,19 @@ export struct StagedPersonItem {
     edit_label: string,
 }
 
+export struct SettlementTransferItem {
+    from_name: string,
+    to_name: string,
+    amount_text: string,
+    currency: string,
+    accessible_label: string,
+}
+
+export struct SettlementPlanErrorItem {
+    currency: string,
+    message: string,
+}
+
 export struct SettingsMemberItem {
     id: string,
     name: string,
