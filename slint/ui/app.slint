@@ -669,6 +669,9 @@ component TextField inherits Rectangle {
     in property <length> viewport-height: 0px;
     in property <length> viewport-y: 0px;
     in-out property <string> value;
+    // Horizontal shift of the editor inside its viewport (≤ 0): scrolls the
+    // text so the cursor stays visible (see cursor-position-changed below).
+    property <length> editor-x: 0px;
     public function request-focus() {
         editor.focus();
     }
@@ -688,6 +691,13 @@ component TextField inherits Rectangle {
         }
     }
     changed keyboard-height => { root.ensure-field-visible(); }
+    // Reset the horizontal scroll when the text fits again (e.g. after the
+    // value is replaced externally with a shorter one).
+    changed value => {
+        if editor.preferred-width <= editor-viewport.width {
+            root.editor-x = 0px;
+        }
+    }
     callback edited(text: string);
     callback accepted();
     height: root.big ? 80px : 64px;
@@ -725,24 +735,45 @@ component TextField inherits Rectangle {
                 vertical-alignment: center;
                 horizontal-stretch: 0;
             }
-            editor := TextInput {
-                enabled: root.enabled;
-                text <=> root.value;
-                accessible-label: root.label;
-                input-type: root.input-type;
-                single-line: true;
-                // A single-line TextInput reports its full unwrapped text
-                // width as layout min-width, which would let long text push
-                // the editor past the field and widen the page's scroll
-                // content. Let the layout shrink it; the editor clips and
-                // scrolls its own text to keep the cursor visible.
-                min-width: 0px;
-                font-size: root.big ? 30px : 16px;
-                color: Colors.ink;
-                vertical-alignment: center;
+            // Viewport for the editor. Slint's TextInput does not scroll on its own —
+            // its docs delegate that to the enclosing widget via
+            // cursor-position-changed — so the editor is as wide as its text
+            // and this clipped rectangle shows a window into it. The explicit
+            // min-width keeps the editor's text width from propagating out as
+            // the field's min-width (which would widen the page's scroll
+            // content again).
+            editor-viewport := Rectangle {
                 horizontal-stretch: 1;
-                edited => { root.edited(root.value); }
-                accepted => { root.accepted(); }
+                clip: true;
+                min-width: 0px;
+                editor := TextInput {
+                    enabled: root.enabled;
+                    text <=> root.value;
+                    accessible-label: root.label;
+                    input-type: root.input-type;
+                    single-line: true;
+                    font-size: root.big ? 30px : 16px;
+                    color: Colors.ink;
+                    vertical-alignment: center;
+                    width: max(parent.width, self.preferred-width);
+                    x: root.editor-x;
+                    // Keep the cursor inside the viewport by shifting the
+                    // editor (Slint's documented pattern for single-line
+                    // inputs), clamped to the scrollable range.
+                    cursor-position-changed(pos) => {
+                        if self.preferred-width <= parent.width {
+                            root.editor-x = 0px;
+                        } else if pos.x + root.editor-x < Metrics.s2 {
+                            root.editor-x = max(parent.width - self.width, min(0px, Metrics.s2 - pos.x));
+                        } else if pos.x + root.editor-x > parent.width - Metrics.s2 - self.text-cursor-width {
+                            root.editor-x = max(parent.width - self.width, parent.width - pos.x - Metrics.s2 - self.text-cursor-width);
+                        } else {
+                            root.editor-x = max(parent.width - self.width, min(0px, root.editor-x));
+                        }
+                    }
+                    edited => { root.edited(root.value); }
+                    accepted => { root.accepted(); }
+                }
             }
         }
     }
