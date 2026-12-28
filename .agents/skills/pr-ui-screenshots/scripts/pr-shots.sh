@@ -85,7 +85,7 @@ case "${1:-}" in
             esac
         done
 
-        if ! gh pr edit --help 2>&1 | grep -q -- '--attach'; then
+        if ! gh pr edit --help 2>&1 | grep -- '--attach' >/dev/null; then
             echo "a gh version with 'pr edit --attach' is required" >&2
             exit 2
         fi
