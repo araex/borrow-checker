@@ -25,6 +25,55 @@ use borrowchecker_core::{
     RecoveryAction, SaveFailure, SaveOutcome, SaveState, StagedPersonVm, ViewModel, YourShareKind,
 };
 use borrowchecker_storage::{LookupOutcome, Storage, StorageError};
+
+/// Fetch the daily FX rate table for one base currency from frankfurter.app
+/// (ECB reference rates, no API key, open source). One call returns the full
+/// table for the base. Blocking on the dispatch path like the existing git
+/// sync, with a global timeout so the UI cannot hang indefinitely; async
+/// fetch is follow-up work. Failures are reported to the core, never cached
+/// (fx-multi-currency design D8/D9).
+///
+/// Returns (rate date, rates as decimal strings per 1 unit of base, error).
+fn fetch_fx_rates(base: &str) -> (String, Vec<(String, String)>, Option<String>) {
+    let url = format!("https://api.frankfurter.app/latest?from={base}");
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(15)))
+        .build();
+    let agent = ureq::Agent::new_with_config(config);
+    let fail = |error: String| (String::new(), Vec::new(), Some(error));
+    let mut response = match agent.get(&url).call() {
+        Ok(response) => response,
+        Err(error) => {
+            return fail(format!("Exchange rates unavailable: {error}"));
+        }
+    };
+    let json: serde_json::Value = match response.body_mut().read_json() {
+        Ok(json) => json,
+        Err(error) => {
+            return fail(format!("Couldn't read exchange rates: {error}"));
+        }
+    };
+    let date = json["date"].as_str().unwrap_or_default().to_string();
+    let rates: Vec<(String, String)> = json["rates"]
+        .as_object()
+        .map(|object| {
+            object
+                .iter()
+                .filter_map(|(currency, rate)| {
+                    // The shortest round-trip decimal of the provider's
+                    // number; the core re-parses it as an exact decimal and
+                    // freezes whatever the user confirms.
+                    rate.as_f64()
+                        .map(|rate| (currency.clone(), rate.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if rates.is_empty() {
+        return fail("Exchange rates unavailable: empty rate table".to_string());
+    }
+    (date, rates, None)
+}
 // Only used by the debug-only `testing` module below.
 #[cfg(debug_assertions)]
 use borrowchecker_storage_json::JsonFile;
@@ -1733,6 +1782,22 @@ fn dispatch_backend(
                         );
                     }
                 }
+            }
+            Effect::FetchFxRates(request) => {
+                let base = request.operation.base.clone();
+                let (date, rates, error) = fetch_fx_rates(&base);
+                dispatch(
+                    ui,
+                    core,
+                    shared,
+                    Event::FxRatesLoaded {
+                        base,
+                        date,
+                        rates,
+                        error,
+                    },
+                    last_form_context,
+                );
             }
             Effect::ReadGroup(request) => {
                 let op = request.operation;

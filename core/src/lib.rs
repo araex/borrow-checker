@@ -416,6 +416,16 @@ pub(crate) struct ChangeLinks {
     pub corrects: Option<Uuid>,
 }
 
+/// One cached daily FX rate table. Session-only: never persisted, never
+/// synced (fx-multi-currency design D9).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FxRateTable {
+    /// The provider's rate date (ISO 8601 date).
+    pub date: String,
+    /// Currency → rate per 1 unit of the base currency, as exact decimals.
+    pub rates: BTreeMap<String, BigDecimal>,
+}
+
 /// Device-local session state (navigation, selection, form drafts).
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Session {
@@ -426,6 +436,17 @@ pub struct Session {
     /// Monotonic request generation used to reject delayed history responses.
     #[serde(skip)]
     pub history_generation: u64,
+    /// In-memory daily FX rate tables keyed by base currency. Session-only:
+    /// refetched on the next launch (fx-multi-currency design D9).
+    #[serde(skip)]
+    pub fx_rates: BTreeMap<String, FxRateTable>,
+    /// Bases with an in-flight fetch, so a render never double-requests.
+    #[serde(skip)]
+    pub fx_rates_pending: BTreeSet<String>,
+    /// Bases whose last fetch failed. Not auto-retried on every render; a
+    /// later session (or an explicit refresh) retries them.
+    #[serde(skip)]
+    pub fx_rates_failed: BTreeSet<String>,
     pub screen: Screen,
     /// Selected local identity per Group: group ID → member ID. Membership is
     /// group-local; a device convenience picker never implies shared members.
@@ -677,6 +698,16 @@ pub enum Event {
     CancelSave,
     // Sync: one validated storage sync effect and its report.
     Sync,
+    /// The shell answers a [`Effect::FetchFxRates`] request. `rates` are
+    /// exact decimal strings per 1 unit of `base`; `date` is the provider's
+    /// rate date. On failure `error` is set and nothing is cached, so a
+    /// later need can retry (fx-multi-currency design D9).
+    FxRatesLoaded {
+        base: String,
+        date: String,
+        rates: Vec<(String, String)>,
+        error: Option<String>,
+    },
     /// The single sync report. `pending` lists event IDs still awaiting push;
     /// `model` carries the authoritatively reloaded state when the sync
     /// integrated remote changes.
@@ -928,6 +959,21 @@ impl Operation for OpenBackendOperation {
     type Output = ();
 }
 
+/// Operation asking the shell to fetch the daily FX rate table for one base
+/// currency from the provider (frankfurter.app, ECB reference rates). The
+/// shell answers with [`Event::FxRatesLoaded`]. Requested lazily on first
+/// need and cached in memory for the session only — never persisted, never
+/// synced (fx-multi-currency design D8/D9).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchFxRatesOperation {
+    /// The base currency to fetch the table for (rates are per 1 unit of base).
+    pub base: String,
+}
+
+impl Operation for FetchFxRatesOperation {
+    type Output = ();
+}
+
 /// Side effects the core requests from the shell.
 #[effect]
 pub enum Effect {
@@ -940,6 +986,7 @@ pub enum Effect {
     Notify(NotifyOperation),
     Sync(SyncOperation),
     OpenBackend(OpenBackendOperation),
+    FetchFxRates(FetchFxRatesOperation),
 }
 
 // ---------------------------------------------------------------------------
@@ -2127,6 +2174,86 @@ fn notify(message: String) -> Command<Effect, Event> {
     render::render().then(Command::notify_shell(NotifyOperation { message }).into())
 }
 
+impl Session {
+    /// The cached daily rate for converting 1 unit of `from` into `to`.
+    /// Same-currency converts at exactly 1. None when the table for `from`
+    /// is not cached (fx-multi-currency design D9).
+    pub fn fx_rate(&self, from: &str, to: &str) -> Option<BigDecimal> {
+        if from == to {
+            return Some(BigDecimal::from(1));
+        }
+        self.fx_rates.get(from)?.rates.get(to).cloned()
+    }
+}
+
+/// The base currencies whose daily tables the current group's overview
+/// needs: every currency with nonzero exact balances that differs from the
+/// home currency (fx-multi-currency design D4/D9).
+fn fx_bases_needed(model: &Model, group_id: Uuid) -> Vec<String> {
+    let home = validation::group_currency(model, group_id);
+    let exact = accounting::exact_balances(group_id, &model.expenses, &model.settlements);
+    let mut bases = BTreeSet::new();
+    for ((_, currency), balance) in &exact {
+        if currency != &home && balance.numer() != &BigInt::from(0) {
+            bases.insert(currency.clone());
+        }
+    }
+    bases.into_iter().collect()
+}
+
+/// Apply a shell's answer to a FetchFxRates request (fx-multi-currency
+/// design D9): success caches the table for the session; failure caches
+/// nothing and marks the base failed so renders do not retry-storm — a
+/// later session (or an explicit refresh) retries.
+fn apply_fx_rates_loaded(
+    model: &mut Model,
+    base: String,
+    date: String,
+    rates: Vec<(String, String)>,
+    error: Option<String>,
+) {
+    model.session.fx_rates_pending.remove(&base);
+    if error.is_some() {
+        model.session.fx_rates_failed.insert(base);
+    } else {
+        model.session.fx_rates_failed.remove(&base);
+        let table = FxRateTable {
+            date,
+            rates: rates
+                .into_iter()
+                .filter_map(|(currency, rate)| {
+                    rate.parse::<BigDecimal>().ok().map(|rate| (currency, rate))
+                })
+                .collect(),
+        };
+        model.session.fx_rates.insert(base, table);
+    }
+}
+
+/// Render, lazily requesting any missing daily FX tables for the current
+/// group's overview: first need per session per base, at most one in-flight
+/// per base, failed bases not auto-retried (fx-multi-currency design D9).
+fn render_with_fx(model: &mut Model) -> Command<Effect, Event> {
+    let mut command = render::render();
+    let Some(group_id) = model.session.current_group else {
+        return command;
+    };
+    if !matches!(model.session.screen, Screen::GroupDetail | Screen::Settle) {
+        return command;
+    }
+    for base in fx_bases_needed(model, group_id) {
+        if model.session.fx_rates.contains_key(&base)
+            || model.session.fx_rates_pending.contains(&base)
+            || model.session.fx_rates_failed.contains(&base)
+        {
+            continue;
+        }
+        model.session.fx_rates_pending.insert(base.clone());
+        command = command.then(Command::notify_shell(FetchFxRatesOperation { base }).into());
+    }
+    command
+}
+
 fn editable_members(model: &Model, group_id: Uuid) -> Vec<Uuid> {
     model
         .group(group_id)
@@ -2995,8 +3122,17 @@ impl App for BorrowChecker {
                 if screen == Screen::Activity {
                     render::render().then(read_history_command(model))
                 } else {
-                    render::render()
+                    render_with_fx(model)
                 }
+            }
+            Event::FxRatesLoaded {
+                base,
+                date,
+                rates,
+                error,
+            } => {
+                apply_fx_rates_loaded(model, base, date, rates, error);
+                render::render()
             }
             Event::SelectIdentity {
                 group_id,
@@ -3082,7 +3218,10 @@ impl App for BorrowChecker {
                     model.session.screen = Screen::GroupDetail;
                     // Only now is the partial model safe to merge and persist.
                     // Keep the destination even if this session-only write fails.
-                    persist_selection(model, group_id)
+                    let command = persist_selection(model, group_id);
+                    // The overview may need daily FX tables for foreign
+                    // currencies (lazy first-need fetch, design D9).
+                    command.then(render_with_fx(model))
                 } else {
                     // A newer switch superseded this response.
                     render::render()
@@ -9544,5 +9683,163 @@ mod tests {
         assert_eq!(outcome.kind, ManagementOperationKind::RenameGroup);
         assert_eq!(outcome.outcome, ManagementOutcome::Cancelled);
         assert_eq!(core.view().group.unwrap().display_name, "Renamed");
+    }
+}
+
+#[cfg(test)]
+mod fx_tests {
+    use super::*;
+    use crate::domain::{Group, Member, Ratio, Split, SplitKind, SplitMode};
+    use std::str::FromStr;
+
+    fn model_with_foreign_expense() -> (Model, Uuid, Uuid, Uuid) {
+        let ana = Uuid::new_v4();
+        let bo = Uuid::new_v4();
+        let group_id = Uuid::new_v4();
+        let group = Group {
+            id: group_id,
+            display_name: "Trip".to_string(),
+            members: vec![
+                Member {
+                    id: ana,
+                    display_name: "Ana".to_string(),
+                    removed: false,
+                },
+                Member {
+                    id: bo,
+                    display_name: "Bo".to_string(),
+                    removed: false,
+                },
+            ],
+            home_currency: None,
+        };
+        // CHF 100 paid by Ana for both equally, rated to EUR 95.20.
+        let expense = Expense {
+            id: Uuid::new_v4(),
+            group_id,
+            description: "Dinner".to_string(),
+            paid_by: ana,
+            amount: BigDecimal::from_str("100").unwrap(),
+            currency: "CHF".to_string(),
+            datetime: Utc::now(),
+            splits: vec![
+                Split {
+                    member_id: ana,
+                    kind: SplitKind::Ratio(Ratio::equal_share(2).unwrap()),
+                },
+                Split {
+                    member_id: bo,
+                    kind: SplitKind::Ratio(Ratio::equal_share(2).unwrap()),
+                },
+            ],
+            split_mode: SplitMode::Equal,
+            exchange_rate: Some(Ratio::new(BigInt::from(119), BigInt::from(125)).unwrap()),
+            converted_amount: Some(BigDecimal::from_str("95.2").unwrap()),
+            converted_currency: Some("EUR".to_string()),
+        };
+        // An unrated USD expense keeps its own currency.
+        let mut usd = expense.clone();
+        usd.id = Uuid::new_v4();
+        usd.currency = "USD".to_string();
+        usd.amount = BigDecimal::from_str("40").unwrap();
+        usd.exchange_rate = None;
+        usd.converted_amount = None;
+        usd.converted_currency = None;
+        let mut model = Model::default();
+        model.groups.push(group);
+        model.expenses.push(expense);
+        model.expenses.push(usd);
+        model.session.current_group = Some(group_id);
+        model.session.screen = Screen::GroupDetail;
+        model
+            .session
+            .identities
+            .insert(group_id, ana);
+        (model, group_id, ana, bo)
+    }
+
+    #[test]
+    fn fx_bases_needed_lists_foreign_currencies_with_nonzero_balances() {
+        let (model, group_id, _, _) = model_with_foreign_expense();
+        // The rated CHF expense is tracked in EUR (the home currency), so
+        // only the unrated USD expense needs a table.
+        assert_eq!(fx_bases_needed(&model, group_id), vec!["USD".to_string()]);
+    }
+
+    #[test]
+    fn apply_fx_rates_loaded_caches_success_and_marks_failure() {
+        let (mut model, _, _, _) = model_with_foreign_expense();
+        model.session.fx_rates_pending.insert("USD".to_string());
+        apply_fx_rates_loaded(
+            &mut model,
+            "USD".to_string(),
+            "2026-12-28".to_string(),
+            vec![("EUR".to_string(), "0.92".to_string())],
+            None,
+        );
+        assert!(model.session.fx_rates_pending.is_empty());
+        assert!(model.session.fx_rates_failed.is_empty());
+        let table = model.session.fx_rates.get("USD").expect("cached");
+        assert_eq!(table.date, "2026-12-28");
+        assert_eq!(
+            model.session.fx_rate("USD", "EUR"),
+            Some(BigDecimal::from_str("0.92").unwrap())
+        );
+        // Same-currency converts at exactly 1; unknown bases are None.
+        assert_eq!(
+            model.session.fx_rate("EUR", "EUR"),
+            Some(BigDecimal::from(1))
+        );
+        assert_eq!(model.session.fx_rate("CHF", "EUR"), None);
+
+        // A failure caches nothing and marks the base failed.
+        model.session.fx_rates_pending.insert("CHF".to_string());
+        apply_fx_rates_loaded(
+            &mut model,
+            "CHF".to_string(),
+            String::new(),
+            Vec::new(),
+            Some("offline".to_string()),
+        );
+        assert!(!model.session.fx_rates.contains_key("CHF"));
+        assert!(model.session.fx_rates_failed.contains("CHF"));
+        assert!(model.session.fx_rates_pending.is_empty());
+    }
+
+    #[test]
+    fn render_with_fx_requests_only_missing_bases() {
+        let (mut model, _, _, _) = model_with_foreign_expense();
+        // First render on the group detail: one lazy fetch for USD.
+        let mut command = render_with_fx(&mut model);
+        let fetches: Vec<String> = command
+            .effects()
+            .filter_map(|effect| match effect {
+                Effect::FetchFxRates(request) => Some(request.operation.base),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fetches, vec!["USD".to_string()]);
+        assert!(model.session.fx_rates_pending.contains("USD"));
+
+        // A second render does not double-request the in-flight base.
+        let fetches = render_with_fx(&mut model)
+            .effects()
+            .filter(|effect| matches!(effect, Effect::FetchFxRates(_)))
+            .count();
+        assert_eq!(fetches, 0);
+
+        // Once cached, nothing is requested either.
+        apply_fx_rates_loaded(
+            &mut model,
+            "USD".to_string(),
+            "2026-12-28".to_string(),
+            vec![("EUR".to_string(), "0.92".to_string())],
+            None,
+        );
+        let fetches = render_with_fx(&mut model)
+            .effects()
+            .filter(|effect| matches!(effect, Effect::FetchFxRates(_)))
+            .count();
+        assert_eq!(fetches, 0);
     }
 }

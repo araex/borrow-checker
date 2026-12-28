@@ -73,6 +73,9 @@ pub fn redacted_effect(effect: &Effect) -> String {
         }
         Effect::Sync(request) => format!("Sync(attempt_id={})", request.operation.attempt_id),
         Effect::OpenBackend(request) => fmt_open_backend(&request.operation),
+        Effect::FetchFxRates(request) => {
+            format!("FetchFxRates(base={})", request.operation.base)
+        }
     }
 }
 

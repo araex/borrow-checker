@@ -945,6 +945,9 @@ mod tests {
                 Effect::Render(_) | Effect::Notify(_) => {}
                 // Sync/backend effects are driven by the shell, not these tests.
                 Effect::Sync(_) | Effect::OpenBackend(_) => {}
+                // FX fetches are driven by the shell; tests answer them
+                // explicitly with Event::FxRatesLoaded when needed.
+                Effect::FetchFxRates(_) => {}
             }
         }
     }
