@@ -17,7 +17,9 @@ use uuid::Uuid;
 
 use crate::Model;
 use crate::accounting::MAX_DECIMAL_SCALE;
-use crate::domain::{CustomShareDraft, Expense, ExpenseDraft, Ratio, Split, SplitKind, SplitMode};
+use crate::domain::{
+    CustomShareDraft, Expense, ExpenseDraft, MoneySplit, Ratio, Split, SplitKind, SplitMode,
+};
 
 /// Why a member cannot be removed from the currently loaded group. The
 /// predicate and the command share this type; frontends never infer eligibility.
@@ -307,6 +309,7 @@ pub fn remove_block_reason(
         expense.group_id == group_id
             && (expense.paid_by == member_id
                 || expense
+                    .money
                     .splits
                     .iter()
                     .any(|split| split.member_id == member_id))
@@ -472,11 +475,13 @@ pub fn build_expense(
         group_id,
         description: draft.description.trim().to_string(),
         paid_by,
-        amount,
         currency,
         datetime,
-        splits,
-        split_mode,
+        money: MoneySplit {
+            amount,
+            split_mode,
+            splits,
+        },
     })
 }
 
@@ -572,6 +577,7 @@ pub fn validate_expense(model: &Model, expense: &Expense) -> Result<(), String> 
         .ok_or_else(|| "This group is no longer available. Choose another group.".to_string())?;
     let mut split_ids = BTreeSet::new();
     if expense
+        .money
         .splits
         .iter()
         .any(|split| !split_ids.insert(split.member_id))
@@ -581,7 +587,7 @@ pub fn validate_expense(model: &Model, expense: &Expense) -> Result<(), String> 
     // In remainder mode a member absent from the splits was excluded with an
     // explicit 0 — a blank row would mean "share the remainder", so the
     // rebuild must start from "0" to round-trip the exclusion.
-    let excluded_input = if expense.split_mode == SplitMode::Remainder {
+    let excluded_input = if expense.money.split_mode == SplitMode::Remainder {
         "0".to_string()
     } else {
         String::new()
@@ -594,13 +600,13 @@ pub fn validate_expense(model: &Model, expense: &Expense) -> Result<(), String> 
             input: excluded_input.clone(),
         })
         .collect();
-    for split in &expense.splits {
+    for split in &expense.money.splits {
         let input = match &split.kind {
             SplitKind::Fixed(amount) => amount.to_string(),
             // In remainder mode a ratio split is exactly a blank row (an equal
             // share of the remainder), so it round-trips through blank.
             SplitKind::Ratio(ratio) => {
-                if expense.split_mode == SplitMode::Remainder {
+                if expense.money.split_mode == SplitMode::Remainder {
                     String::new()
                 } else {
                     ratio.to_string()
@@ -621,12 +627,17 @@ pub fn validate_expense(model: &Model, expense: &Expense) -> Result<(), String> 
     }
     let draft = ExpenseDraft {
         description: expense.description.clone(),
-        amount_text: expense.amount.to_string(),
+        amount_text: expense.money.amount.to_string(),
         currency: expense.currency.clone(),
         datetime_text: expense.datetime.to_rfc3339(),
         paid_by: Some(expense.paid_by),
-        split_mode: expense.split_mode,
-        split_among: expense.splits.iter().map(|split| split.member_id).collect(),
+        split_mode: expense.money.split_mode,
+        split_among: expense
+            .money
+            .splits
+            .iter()
+            .map(|split| split.member_id)
+            .collect(),
         custom,
         error: None,
     };
@@ -637,7 +648,7 @@ pub fn validate_expense(model: &Model, expense: &Expense) -> Result<(), String> 
         &draft,
         Some(expense.datetime),
     )?;
-    if rebuilt.splits != expense.splits {
+    if rebuilt.money.splits != expense.money.splits {
         return Err("That conflict version is no longer valid.".to_string());
     }
     Ok(())
@@ -724,13 +735,16 @@ mod tests {
         let expense =
             build_expense(&model, group_id, Uuid::new_v4(), &draft, None).expect("valid draft");
         // The stored value is canonical…
-        assert_eq!(expense.amount.to_string(), "12.5");
+        assert_eq!(expense.money.amount.to_string(), "12.5");
         // …and the wire emission is canonical (§12), so the receiving
         // side's strict wire parse accepts our own events.
         let payload = wire::payload_to_wire(&DomainEvent::ExpenseCreated {
             expense: expense.clone(),
         });
-        assert_eq!(payload["expense"]["amount"], serde_json::json!("12.5"));
+        assert_eq!(
+            payload["expense"]["money"]["amount"],
+            serde_json::json!("12.5")
+        );
         // The emitted payload round-trips through the strict wire parse.
         wire::payload_from_wire("expense.created", &payload).expect("canonical emission parses");
 
@@ -752,6 +766,7 @@ mod tests {
         let expense =
             build_expense(&model, group_id, Uuid::new_v4(), &draft, None).expect("valid draft");
         let fixed: Vec<&BigDecimal> = expense
+            .money
             .splits
             .iter()
             .filter_map(|split| match &split.kind {
@@ -828,15 +843,15 @@ mod tests {
         let draft = remainder_draft("12", ana, bo, "4", "");
         let expense =
             build_expense(&model, group_id, Uuid::new_v4(), &draft, None).expect("valid draft");
-        assert_eq!(expense.split_mode, SplitMode::Remainder);
-        assert_eq!(expense.splits.len(), 2);
+        assert_eq!(expense.money.split_mode, SplitMode::Remainder);
+        assert_eq!(expense.money.splits.len(), 2);
         assert!(
-            matches!(&expense.splits[0].kind, SplitKind::Fixed(a) if a.to_string() == "4")
-                && expense.splits[0].member_id == ana
+            matches!(&expense.money.splits[0].kind, SplitKind::Fixed(a) if a.to_string() == "4")
+                && expense.money.splits[0].member_id == ana
         );
         assert!(
-            matches!(&expense.splits[1].kind, SplitKind::Ratio(r) if r.to_string() == "1/1")
-                && expense.splits[1].member_id == bo
+            matches!(&expense.money.splits[1].kind, SplitKind::Ratio(r) if r.to_string() == "1/1")
+                && expense.money.splits[1].member_id == bo
         );
         // share_of: fixed first, ratio takes the remainder.
         assert_eq!(
@@ -850,6 +865,7 @@ mod tests {
             build_expense(&model, group_id, Uuid::new_v4(), &draft, None).expect("valid draft");
         assert!(
             expense
+                .money
                 .splits
                 .iter()
                 .all(|s| matches!(&s.kind, SplitKind::Ratio(r) if r.to_string() == "1/2"))
@@ -860,10 +876,10 @@ mod tests {
         let draft = remainder_draft("12", ana, bo, "0.00", "");
         let expense =
             build_expense(&model, group_id, Uuid::new_v4(), &draft, None).expect("valid draft");
-        assert_eq!(expense.splits.len(), 1);
+        assert_eq!(expense.money.splits.len(), 1);
         assert!(
-            expense.splits[0].member_id == bo
-                && matches!(&expense.splits[0].kind, SplitKind::Ratio(r) if r.to_string() == "1/1")
+            expense.money.splits[0].member_id == bo
+                && matches!(&expense.money.splits[0].kind, SplitKind::Ratio(r) if r.to_string() == "1/1")
         );
         assert_eq!(
             crate::accounting::share_of(&expense, ana),
@@ -875,7 +891,7 @@ mod tests {
             expense: expense.clone(),
         });
         assert_eq!(
-            payload["expense"]["split_mode"],
+            payload["expense"]["money"]["split_mode"],
             serde_json::json!("remainder")
         );
         let parsed = wire::payload_from_wire("expense.created", &payload).expect("parses");
@@ -919,9 +935,10 @@ mod tests {
         let draft = remainder_draft("12", ana, bo, "5", "7");
         let expense =
             build_expense(&model, group_id, Uuid::new_v4(), &draft, None).expect("valid draft");
-        assert_eq!(expense.split_mode, SplitMode::Remainder);
+        assert_eq!(expense.money.split_mode, SplitMode::Remainder);
         assert!(
             expense
+                .money
                 .splits
                 .iter()
                 .all(|s| matches!(&s.kind, SplitKind::Fixed(_)))
@@ -941,7 +958,13 @@ mod tests {
         let draft = remainder_draft("4", ana, bo, "4", "0");
         let expense =
             build_expense(&model, group_id, Uuid::new_v4(), &draft, None).expect("valid draft");
-        assert!(expense.splits.iter().all(|split| split.member_id != bo));
+        assert!(
+            expense
+                .money
+                .splits
+                .iter()
+                .all(|split| split.member_id != bo)
+        );
         // Rebuilding the draft from the stored splits must keep Bo excluded
         // (a blank row would enroll Bo in the remainder).
         validate_expense(&model, &expense).expect("excluded member stays excluded");

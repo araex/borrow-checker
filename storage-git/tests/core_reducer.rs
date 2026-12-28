@@ -7,7 +7,9 @@
 
 mod common;
 
-use borrowchecker_core::domain::{DomainEvent, Expense, Ratio, Split, SplitKind, SplitMode};
+use borrowchecker_core::domain::{
+    DomainEvent, Expense, MoneySplit, Ratio, Split, SplitKind, SplitMode,
+};
 use borrowchecker_core::wire::payload_to_wire;
 use borrowchecker_storage::testing;
 use borrowchecker_storage::{HistoryScope, Reducer, Storage};
@@ -55,16 +57,18 @@ fn written_dataset_loads_through_the_app_reducer() {
         group_id: group,
         description: "Dinner".into(),
         paid_by: creator,
-        amount: "12.5".parse().unwrap(),
         currency: "CHF".into(),
         datetime: chrono::DateTime::parse_from_rfc3339("2026-12-27T10:15:30Z")
             .unwrap()
             .to_utc(),
-        splits: vec![Split {
-            member_id: creator,
-            kind: SplitKind::Ratio(Ratio::equal_share(1).unwrap()),
-        }],
-        split_mode: SplitMode::Equal,
+        money: MoneySplit {
+            amount: "12.5".parse().unwrap(),
+            splits: vec![Split {
+                member_id: creator,
+                kind: SplitKind::Ratio(Ratio::equal_share(1).unwrap()),
+            }],
+            split_mode: SplitMode::Equal,
+        },
     };
     let mut entry = testing::entry(Uuid::new_v4(), Uuid::new_v4(), group, "expense.created");
     entry.payload = payload_to_wire(&DomainEvent::ExpenseCreated {
@@ -84,7 +88,7 @@ fn written_dataset_loads_through_the_app_reducer() {
     let model: serde_json::Value = loaded.state;
     assert_eq!(model["groups"].as_array().unwrap().len(), 1);
     assert_eq!(model["expenses"].as_array().unwrap().len(), 1);
-    assert_eq!(model["expenses"][0]["amount"], "12.5");
+    assert_eq!(model["expenses"][0]["money"]["amount"], "12.5");
     assert_eq!(storage.read_history(HistoryScope::All).unwrap().len(), 3);
 
     // A second adapter over the same repository agrees.

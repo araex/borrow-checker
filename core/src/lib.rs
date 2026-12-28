@@ -133,7 +133,10 @@ impl Model {
     pub fn sanitize_expense_splits(expenses: &mut [Expense]) {
         for expense in expenses {
             let mut seen = BTreeSet::new();
-            expense.splits.retain(|split| seen.insert(split.member_id));
+            expense
+                .money
+                .splits
+                .retain(|split| seen.insert(split.member_id));
         }
     }
 
@@ -3390,20 +3393,28 @@ impl App for BorrowChecker {
                         return notify("Unknown expense".to_string());
                     };
                     draft.description = expense.description.clone();
-                    draft.amount_text = expense.amount.to_string();
+                    draft.amount_text = expense.money.amount.to_string();
                     draft.currency = expense.currency.clone();
                     draft.datetime_text = expense.datetime.to_rfc3339();
                     draft.paid_by = Some(expense.paid_by);
-                    draft.split_mode = expense.split_mode;
+                    draft.split_mode = expense.money.split_mode;
                     // Keep membership in both representations so changing the
                     // mode never silently drops the people in the expense.
-                    draft.split_among =
-                        expense.splits.iter().map(|split| split.member_id).collect();
-                    if matches!(expense.split_mode, SplitMode::Custom | SplitMode::Remainder) {
+                    draft.split_among = expense
+                        .money
+                        .splits
+                        .iter()
+                        .map(|split| split.member_id)
+                        .collect();
+                    if matches!(
+                        expense.money.split_mode,
+                        SplitMode::Custom | SplitMode::Remainder
+                    ) {
                         draft.custom = participants
                             .iter()
                             .map(|id| {
                                 let input = expense
+                                    .money
                                     .splits
                                     .iter()
                                     .find(|split| split.member_id == *id)
@@ -3413,7 +3424,7 @@ impl App for BorrowChecker {
                                         // equal share of the remainder, i.e. a
                                         // blank row in the editor.
                                         SplitKind::Ratio(ratio) => {
-                                            if expense.split_mode == SplitMode::Remainder {
+                                            if expense.money.split_mode == SplitMode::Remainder {
                                                 String::new()
                                             } else {
                                                 ratio.to_string()
@@ -3425,7 +3436,7 @@ impl App for BorrowChecker {
                                     // blank row would silently enroll them in
                                     // the remainder on the next save.
                                     .unwrap_or_else(|| {
-                                        if expense.split_mode == SplitMode::Remainder {
+                                        if expense.money.split_mode == SplitMode::Remainder {
                                             "0".to_string()
                                         } else {
                                             String::new()
@@ -4171,12 +4182,17 @@ impl App for BorrowChecker {
                 let participants = editable_members(model, group_id);
                 let mut draft = ExpenseDraft {
                     description: expense.description.clone(),
-                    amount_text: expense.amount.to_string(),
+                    amount_text: expense.money.amount.to_string(),
                     currency: expense.currency.clone(),
                     datetime_text: expense.datetime.to_rfc3339(),
                     paid_by: Some(expense.paid_by),
-                    split_mode: expense.split_mode,
-                    split_among: expense.splits.iter().map(|split| split.member_id).collect(),
+                    split_mode: expense.money.split_mode,
+                    split_among: expense
+                        .money
+                        .splits
+                        .iter()
+                        .map(|split| split.member_id)
+                        .collect(),
                     custom: participants
                         .iter()
                         .map(|id| CustomShareDraft {
@@ -4186,18 +4202,22 @@ impl App for BorrowChecker {
                         .collect(),
                     error: None,
                 };
-                if matches!(expense.split_mode, SplitMode::Custom | SplitMode::Remainder) {
+                if matches!(
+                    expense.money.split_mode,
+                    SplitMode::Custom | SplitMode::Remainder
+                ) {
                     draft.custom = participants
                         .iter()
                         .map(|id| {
                             let input = expense
+                                .money
                                 .splits
                                 .iter()
                                 .find(|split| split.member_id == *id)
                                 .map(|split| match &split.kind {
                                     SplitKind::Fixed(amount) => amount.to_string(),
                                     SplitKind::Ratio(ratio) => {
-                                        if expense.split_mode == SplitMode::Remainder {
+                                        if expense.money.split_mode == SplitMode::Remainder {
                                             String::new()
                                         } else {
                                             ratio.to_string()
@@ -4208,7 +4228,7 @@ impl App for BorrowChecker {
                                 // excluded with an explicit 0 — not a blank
                                 // remainder participant.
                                 .unwrap_or_else(|| {
-                                    if expense.split_mode == SplitMode::Remainder {
+                                    if expense.money.split_mode == SplitMode::Remainder {
                                         "0".to_string()
                                     } else {
                                         String::new()
@@ -4932,14 +4952,16 @@ mod tests {
             group_id: first_group,
             description: "stored".into(),
             paid_by: ana,
-            amount: bigdecimal::BigDecimal::from(12),
             currency: "EUR".into(),
             datetime: Utc::now(),
-            splits: vec![domain::Split {
-                member_id: ana,
-                kind: SplitKind::Ratio(domain::Ratio::equal_share(1).unwrap()),
-            }],
-            split_mode: SplitMode::Equal,
+            money: domain::MoneySplit {
+                amount: bigdecimal::BigDecimal::from(12),
+                splits: vec![domain::Split {
+                    member_id: ana,
+                    kind: SplitKind::Ratio(domain::Ratio::equal_share(1).unwrap()),
+                }],
+                split_mode: SplitMode::Equal,
+            },
         };
         let effects = core.process_event(Event::GroupLoaded {
             group_id: first_group,
@@ -5147,9 +5169,10 @@ mod tests {
         let group = core.view().group.unwrap();
         assert!(group.expenses[0].meta.contains("split remainder"));
         let expense = &persisted[0].model.expenses[0];
-        assert_eq!(expense.split_mode, SplitMode::Remainder);
+        assert_eq!(expense.money.split_mode, SplitMode::Remainder);
         let kind_of = |id: Uuid| {
             expense
+                .money
                 .splits
                 .iter()
                 .find(|split| split.member_id == id)
@@ -5209,9 +5232,21 @@ mod tests {
         let persisted = persist_effects(&core, Event::SubmitExpense);
         assert_eq!(core.view().editor.error, None);
         let expense = &persisted[0].model.expenses[0];
-        assert!(expense.splits.iter().all(|split| split.member_id != bo));
-        assert!(expense.splits.iter().any(|split| split.member_id == cleo
-            && matches!(&split.kind, SplitKind::Ratio(r) if r.to_string() == "1/1")));
+        assert!(
+            expense
+                .money
+                .splits
+                .iter()
+                .all(|split| split.member_id != bo)
+        );
+        assert!(
+            expense
+                .money
+                .splits
+                .iter()
+                .any(|split| split.member_id == cleo
+                    && matches!(&split.kind, SplitKind::Ratio(r) if r.to_string() == "1/1"))
+        );
 
         // Re-opening loads the excluded member as an explicit 0, not a blank
         // row — otherwise saving would enroll Bo in the remainder.
@@ -5233,6 +5268,7 @@ mod tests {
         let resaved_expense = &resaved[0].model.expenses.last().unwrap();
         assert!(
             resaved_expense
+                .money
                 .splits
                 .iter()
                 .all(|split| split.member_id != bo)
@@ -5259,10 +5295,10 @@ mod tests {
         let ana = entity_id(&core, "Ana");
         let bo = entity_id(&core, "Bo");
         let equal = add_expense(&core, "12");
-        assert_eq!(equal.model.expenses[0].split_mode, SplitMode::Equal);
+        assert_eq!(equal.model.expenses[0].money.split_mode, SplitMode::Equal);
         let json = serde_json::to_string(&equal.model).unwrap();
         let restored: Model = serde_json::from_str(&json).unwrap();
-        assert_eq!(restored.expenses[0].split_mode, SplitMode::Equal);
+        assert_eq!(restored.expenses[0].money.split_mode, SplitMode::Equal);
 
         let expense_id = equal.model.expenses[0].id;
         core.process_event(Event::OpenExpenseForm(Some(expense_id)));
@@ -5276,16 +5312,17 @@ mod tests {
             input: "6".into(),
         });
         let custom = persist_effects(&core, Event::SubmitExpense).remove(0);
-        assert_eq!(custom.model.expenses[0].split_mode, SplitMode::Custom);
+        assert_eq!(custom.model.expenses[0].money.split_mode, SplitMode::Custom);
         assert!(
             custom.model.expenses[0]
+                .money
                 .splits
                 .iter()
                 .all(|split| matches!(split.kind, SplitKind::Fixed(_)))
         );
         let json = serde_json::to_string(&custom.model).unwrap();
         let restored: Model = serde_json::from_str(&json).unwrap();
-        assert_eq!(restored.expenses[0].split_mode, SplitMode::Custom);
+        assert_eq!(restored.expenses[0].money.split_mode, SplitMode::Custom);
     }
 
     #[test]
@@ -6420,7 +6457,7 @@ mod tests {
         .remove(0);
         assert_eq!(resolved.events[0].event_type, "expense.resolved");
         assert_eq!(
-            resolved.model.expenses[0].amount,
+            resolved.model.expenses[0].money.amount,
             bigdecimal::BigDecimal::from(12)
         );
         assert_eq!(
@@ -6738,20 +6775,22 @@ mod tests {
             group_id,
             description: "remote".into(),
             paid_by: bo,
-            amount: bigdecimal::BigDecimal::from(6),
             currency: "EUR".into(),
             datetime: Utc::now(),
-            splits: vec![
-                domain::Split {
-                    member_id: ana,
-                    kind: SplitKind::Ratio(half.clone()),
-                },
-                domain::Split {
-                    member_id: bo,
-                    kind: SplitKind::Ratio(half),
-                },
-            ],
-            split_mode: SplitMode::Equal,
+            money: domain::MoneySplit {
+                amount: bigdecimal::BigDecimal::from(6),
+                splits: vec![
+                    domain::Split {
+                        member_id: ana,
+                        kind: SplitKind::Ratio(half.clone()),
+                    },
+                    domain::Split {
+                        member_id: bo,
+                        kind: SplitKind::Ratio(half),
+                    },
+                ],
+                split_mode: SplitMode::Equal,
+            },
         });
 
         let effects = core.process_event(Event::Sync);
@@ -6921,14 +6960,16 @@ mod tests {
             group_id,
             description: "remote USD".into(),
             paid_by: ana,
-            amount: bigdecimal::BigDecimal::from(100_000_000_000_000_000u64),
             currency: "USD".into(),
             datetime: Utc::now(),
-            splits: vec![domain::Split {
-                member_id: bo,
-                kind: SplitKind::Ratio(domain::Ratio::one()),
-            }],
-            split_mode: SplitMode::Custom,
+            money: domain::MoneySplit {
+                amount: bigdecimal::BigDecimal::from(100_000_000_000_000_000u64),
+                splits: vec![domain::Split {
+                    member_id: bo,
+                    kind: SplitKind::Ratio(domain::Ratio::one()),
+                }],
+                split_mode: SplitMode::Custom,
+            },
         });
 
         let effects = core.process_event(Event::Sync);
@@ -7142,7 +7183,7 @@ mod tests {
         assert_eq!(current_members(&back).len(), 2);
         assert_eq!(back.expenses.len(), 1);
         assert_eq!(back.record_heads.len(), model.record_heads.len());
-        assert_eq!(back.expenses[0].split_mode, SplitMode::Equal);
+        assert_eq!(back.expenses[0].money.split_mode, SplitMode::Equal);
         assert_eq!(back.disputes, model.disputes);
         assert!(back.session.fixture_disputes.is_empty());
         assert!(back.session.reviewing_dispute.is_none());
@@ -7223,7 +7264,7 @@ mod tests {
         assert_eq!(restored.session.draft.split_mode, SplitMode::Equal);
         assert!(restored.session.draft.datetime_text.is_empty());
         assert!(restored.session.draft.custom.is_empty());
-        assert_eq!(restored.expenses[0].split_mode, SplitMode::Equal);
+        assert_eq!(restored.expenses[0].money.split_mode, SplitMode::Equal);
     }
 
     #[test]
@@ -8095,7 +8136,7 @@ mod tests {
         }
         let created = persist_effects(&core, Event::SubmitExpense).remove(0);
         let mut invalid = created.model.expenses[0].clone();
-        invalid.amount = bigdecimal::BigDecimal::from(13);
+        invalid.money.amount = bigdecimal::BigDecimal::from(13);
         let expense_id = invalid.id;
         let group_id = invalid.group_id;
         let version_id = Uuid::new_v4();
@@ -8668,9 +8709,13 @@ mod tests {
             core.process_event(Event::SetDraftSplitMode(mode));
             let operation = persist_effects(&core, Event::SubmitExpense).remove(0);
             let expense = &operation.model.expenses[0];
-            assert_eq!(expense.splits.len(), 2);
-            let unique: BTreeSet<Uuid> =
-                expense.splits.iter().map(|split| split.member_id).collect();
+            assert_eq!(expense.money.splits.len(), 2);
+            let unique: BTreeSet<Uuid> = expense
+                .money
+                .splits
+                .iter()
+                .map(|split| split.member_id)
+                .collect();
             assert_eq!(unique.len(), 2);
             let balances = accounting::exact_balances(
                 expense.group_id,
@@ -8815,24 +8860,26 @@ mod tests {
             group_id,
             description: "duplicate".into(),
             paid_by: ana,
-            amount: bigdecimal::BigDecimal::from(12),
             currency: "EUR".into(),
             datetime: Utc::now(),
-            splits: vec![
-                domain::Split {
-                    member_id: ana,
-                    kind: SplitKind::Ratio(half.clone()),
-                },
-                domain::Split {
-                    member_id: ana,
-                    kind: SplitKind::Ratio(half.clone()),
-                },
-                domain::Split {
-                    member_id: bo,
-                    kind: SplitKind::Ratio(half),
-                },
-            ],
-            split_mode: SplitMode::Equal,
+            money: domain::MoneySplit {
+                amount: bigdecimal::BigDecimal::from(12),
+                splits: vec![
+                    domain::Split {
+                        member_id: ana,
+                        kind: SplitKind::Ratio(half.clone()),
+                    },
+                    domain::Split {
+                        member_id: ana,
+                        kind: SplitKind::Ratio(half.clone()),
+                    },
+                    domain::Split {
+                        member_id: bo,
+                        kind: SplitKind::Ratio(half),
+                    },
+                ],
+                split_mode: SplitMode::Equal,
+            },
         };
         let effects = core.process_event(Event::GroupLoaded {
             group_id,
@@ -8850,7 +8897,7 @@ mod tests {
             })
             .unwrap();
         let hydrated = &operation.model.expenses[0];
-        assert_eq!(hydrated.splits.len(), 2);
+        assert_eq!(hydrated.money.splits.len(), 2);
         assert_eq!(
             accounting::share_of(hydrated, ana),
             accounting::Exact::from_integer(6.into())
@@ -8871,12 +8918,12 @@ mod tests {
 
         // The startup restrict/load path applies the same keep-first rule.
         let mut restarted = operation.model.clone();
-        restarted.expenses[0].splits.push(domain::Split {
+        restarted.expenses[0].money.splits.push(domain::Split {
             member_id: ana,
             kind: SplitKind::Ratio(domain::Ratio::equal_share(2).unwrap()),
         });
         restarted.restrict_to_current_group();
-        assert_eq!(restarted.expenses[0].splits.len(), 2);
+        assert_eq!(restarted.expenses[0].money.splits.len(), 2);
     }
 
     #[test]

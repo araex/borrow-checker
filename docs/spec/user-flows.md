@@ -403,6 +403,11 @@ sequenceDiagram
 
 ## Flow 11 — Resolve an expense conflict
 
+Disjoint concurrent edits of one expense (different top-level fields)
+auto-merge without a dispute; a dispute opens only for same-field edits,
+delete-vs-edit, or a merge that would be invalid
+([history](history.md#expense-conflicts)).
+
 1. Open a dispute from the group or sync result. Compare authors, times and
    changes, including deletions.
 2. Pick a version or revise the expense. Closing without confirming leaves it open.

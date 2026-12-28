@@ -2119,7 +2119,6 @@ mod tests {
         ])
         .unwrap();
         let expense = CanonicalValue::object([
-            ("amount", CanonicalValue::string("20")),
             ("currency", CanonicalValue::string("EUR")),
             ("datetime", CanonicalValue::string("2026-12-27T09:00:00Z")),
             ("description", CanonicalValue::string("Lunch")),
@@ -2129,8 +2128,15 @@ mod tests {
             ),
             ("id", CanonicalValue::string(Uuid::new_v4().to_string())),
             ("paid_by", CanonicalValue::string(member_id.to_string())),
-            ("split_mode", CanonicalValue::string("custom")),
-            ("splits", CanonicalValue::array([split])),
+            (
+                "money",
+                CanonicalValue::object([
+                    ("amount", CanonicalValue::string("20")),
+                    ("split_mode", CanonicalValue::string("custom")),
+                    ("splits", CanonicalValue::array([split])),
+                ])
+                .unwrap(),
+            ),
             ("x_expense_deep", deep.clone()),
         ])
         .unwrap();
@@ -2142,16 +2148,16 @@ mod tests {
         assert!(projected.get("x_payload_deep").is_none());
         assert!(projected["expense"].get("x_expense_deep").is_none());
         assert!(
-            projected["expense"]["splits"][0]
+            projected["expense"]["money"]["splits"][0]
                 .get("x_split_deep")
                 .is_none()
         );
         assert_eq!(
-            projected["expense"]["splits"][0]["kind"],
+            projected["expense"]["money"]["splits"][0]["kind"],
             serde_json::json!("fixed")
         );
         assert_eq!(
-            projected["expense"]["splits"][0]["amount"],
+            projected["expense"]["money"]["splits"][0]["amount"],
             serde_json::json!("20")
         );
 
@@ -2170,8 +2176,12 @@ mod tests {
         // Fail closed: a container where a scalar is expected at an array
         // position, and unknown event types.
         let bad_array = CanonicalValue::object([(
-            "splits",
-            CanonicalValue::array([CanonicalValue::array([CanonicalValue::string("x")])]),
+            "money",
+            CanonicalValue::object([(
+                "splits",
+                CanonicalValue::array([CanonicalValue::array([CanonicalValue::string("x")])]),
+            )])
+            .unwrap(),
         )])
         .unwrap();
         let expense_payload = CanonicalValue::object([("expense", bad_array)]).unwrap();

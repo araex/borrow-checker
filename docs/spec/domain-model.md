@@ -48,14 +48,17 @@ One entry in a group.
 - `group_id`: UUID of the containing group
 - `description`: string (free text, may be emoji)
 - `paid_by`: Member ID — the member who paid; must be a member of the group
-- `amount`: decimal — must be positive
 - `currency`: currency
 - `datetime`: datetime — when the expense happened
-- `splits`: list of `Split` — how the amount is divided; must cover the whole amount
-- `split_mode`: `"equal"`, `"custom"` or `"remainder"` — how the splits were
-  entered. Equal fixed amounts entered by hand remain a custom split. Remainder
-  deducts entered fixed amounts from the total and splits the remainder
-  equally among the participants left blank.
+- `money`: nested object — the coupled money/split unit and the auto-merge
+  granularity for conflict resolution (top-level fields of an Expense are
+  merged independently on concurrent edits; a nested object is atomic):
+  - `amount`: decimal — must be positive
+  - `splits`: list of `Split` — how the amount is divided; must cover the whole amount
+  - `split_mode`: `"equal"`, `"custom"` or `"remainder"` — how the splits were
+    entered. Equal fixed amounts entered by hand remain a custom split.
+    Remainder deducts entered fixed amounts from the total and splits the
+    remainder equally among the participants left blank.
 
 ## Split
 

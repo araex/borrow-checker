@@ -6,8 +6,8 @@ use crux_core::Core;
 use uuid::Uuid;
 
 use crate::domain::{
-    Dispute, DomainEvent, EventEnvelope, Expense, Group, Member, NavTab, Ratio, Settlement, Split,
-    SplitKind, SplitMode,
+    Dispute, DomainEvent, EventEnvelope, Expense, Group, Member, MoneySplit, NavTab, Ratio,
+    Settlement, Split, SplitKind, SplitMode,
 };
 use crate::{
     BorrowChecker, DeferredNavigation, DraftImpactField, Effect, Event, GroupData,
@@ -164,17 +164,19 @@ fn expense(group_id: Uuid, payer: Uuid, split_ids: &[Uuid]) -> Expense {
         group_id,
         description: "reference".to_string(),
         paid_by: payer,
-        amount: BigDecimal::from(0),
         currency: "EUR".to_string(),
         datetime: Utc::now(),
-        splits: split_ids
-            .iter()
-            .map(|entity_id| Split {
-                member_id: *entity_id,
-                kind: SplitKind::Ratio(ratio.clone()),
-            })
-            .collect(),
-        split_mode: SplitMode::Equal,
+        money: MoneySplit {
+            amount: BigDecimal::from(0),
+            splits: split_ids
+                .iter()
+                .map(|entity_id| Split {
+                    member_id: *entity_id,
+                    kind: SplitKind::Ratio(ratio.clone()),
+                })
+                .collect(),
+            split_mode: SplitMode::Equal,
+        },
     }
 }
 
@@ -1046,10 +1048,10 @@ fn acknowledged_removal_projects_equal_and_blank_custom_impacts_until_explicit_r
     let saved = submitted.model.expenses.last().unwrap();
     assert_eq!(saved.paid_by, ana);
     assert_eq!(saved.description, "Keep me");
-    assert_eq!(saved.amount, BigDecimal::from(12));
-    assert_eq!(saved.splits.len(), 2);
-    assert!(saved.splits.iter().all(|split| split.member_id != bo));
-    assert!(saved.splits.iter().all(|split| {
+    assert_eq!(saved.money.amount, BigDecimal::from(12));
+    assert_eq!(saved.money.splits.len(), 2);
+    assert!(saved.money.splits.iter().all(|split| split.member_id != bo));
+    assert!(saved.money.splits.iter().all(|split| {
         matches!(&split.kind, SplitKind::Ratio(ratio) if ratio == &Ratio::equal_share(2).unwrap())
     }));
     harness.ack(&submitted);
@@ -1135,10 +1137,16 @@ fn custom_draft_impact_requires_explicit_row_and_share_review() {
     });
     let submitted = harness.operation(Event::SubmitExpense);
     let saved = submitted.model.expenses.last().unwrap();
-    assert_eq!(saved.splits.len(), 2);
-    assert!(saved.splits.iter().any(|split| split.member_id == ana));
-    assert!(saved.splits.iter().any(|split| split.member_id == cy));
-    assert!(saved.splits.iter().all(|split| split.member_id != bo));
+    assert_eq!(saved.money.splits.len(), 2);
+    assert!(
+        saved
+            .money
+            .splits
+            .iter()
+            .any(|split| split.member_id == ana)
+    );
+    assert!(saved.money.splits.iter().any(|split| split.member_id == cy));
+    assert!(saved.money.splits.iter().all(|split| split.member_id != bo));
     harness.ack(&submitted);
 }
 
@@ -1183,8 +1191,8 @@ fn meaningful_inactive_custom_rows_block_equal_submission() {
     assert!(harness.view().editor.draft_impacts.is_empty());
     let submitted = harness.operation(Event::SubmitExpense);
     let saved = submitted.model.expenses.last().unwrap();
-    assert_eq!(saved.split_mode, SplitMode::Equal);
-    assert!(saved.splits.iter().all(|split| split.member_id != bo));
+    assert_eq!(saved.money.split_mode, SplitMode::Equal);
+    assert!(saved.money.splits.iter().all(|split| split.member_id != bo));
     harness.ack(&submitted);
 }
 
@@ -1991,6 +1999,7 @@ fn remove_custom_row_exposes_guidance_and_allows_valid_submit() {
             .expenses
             .last()
             .unwrap()
+            .money
             .splits
             .iter()
             .all(|split| split.member_id != bo)

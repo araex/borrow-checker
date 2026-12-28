@@ -267,7 +267,7 @@ fn verify_seed(storage: &JsonFile) -> Result<(), String> {
         return Err(format!("expected 1 expense, got {}", model.expenses.len()));
     }
     let lunch = &model.expenses[0];
-    if lunch.description != "Lunch" || lunch.currency != "EUR" || lunch.splits.len() != 2 {
+    if lunch.description != "Lunch" || lunch.currency != "EUR" || lunch.money.splits.len() != 2 {
         return Err(format!("unexpected seeded expense: {lunch:?}"));
     }
     if model.session.current_group != Some(uuid(TRIP)) {
