@@ -7223,7 +7223,9 @@ mod tests {
         });
         assert_eq!(core.view().sync_error.as_deref(), Some("offline"));
         assert!(
-            !effects.iter().any(|effect| matches!(effect, Effect::Notify(_))),
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Notify(_))),
             "sync error surfaces as the banner only, never a duplicate toast"
         );
     }
@@ -7270,7 +7272,9 @@ mod tests {
         // banner, not a duplicate toast notification.
         assert_eq!(core.view().sync_error.as_deref(), Some("push rejected"));
         assert!(
-            !effects.iter().any(|effect| matches!(effect, Effect::Notify(_))),
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Notify(_))),
             "partial-sync failure must not also notify"
         );
     }

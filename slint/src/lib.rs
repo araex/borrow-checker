@@ -752,32 +752,35 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
     ui.set_ledgers(mrc(vm.groups.iter().map(ledger_item).collect()));
     // Proposed settlement transfers for the settle-up confirm sheet.
     ui.set_settlement_plan_requested(vm.settlement_plan_requested);
-    ui.set_settlement_transfers(mrc(
-        vm.settlement_plans
-            .iter()
-            .flat_map(|plan| {
-                plan.transfers.iter().map(|transfer| SettlementTransferItem {
+    ui.set_settlement_transfers(mrc(vm
+        .settlement_plans
+        .iter()
+        .flat_map(|plan| {
+            plan.transfers
+                .iter()
+                .map(|transfer| SettlementTransferItem {
                     from_name: ss(transfer.from_name.clone()),
                     to_name: ss(transfer.to_name.clone()),
                     amount_text: ss(transfer.amount_text.clone()),
                     currency: ss(transfer.currency.clone()),
                     accessible_label: ss(format!(
                         "{} pays {} {} {}",
-                        transfer.from_name, transfer.to_name, transfer.amount_text, transfer.currency
+                        transfer.from_name,
+                        transfer.to_name,
+                        transfer.amount_text,
+                        transfer.currency
                     )),
                 })
-            })
-            .collect(),
-    ));
-    ui.set_settlement_plan_errors(mrc(
-        vm.settlement_plan_errors
-            .iter()
-            .map(|error| SettlementPlanErrorItem {
-                currency: ss(error.currency.clone()),
-                message: ss(error.message.clone()),
-            })
-            .collect(),
-    ));
+        })
+        .collect()));
+    ui.set_settlement_plan_errors(mrc(vm
+        .settlement_plan_errors
+        .iter()
+        .map(|error| SettlementPlanErrorItem {
+            currency: ss(error.currency.clone()),
+            message: ss(error.message.clone()),
+        })
+        .collect()));
     ui.set_has_settlement_plan(!vm.settlement_plans.is_empty());
     ui.set_settlement_plan_proven(
         !vm.settlement_plans.is_empty() && vm.settlement_plans.iter().all(|plan| plan.proven),
@@ -1781,8 +1784,12 @@ fn wire_callbacks(
             }
         });
     }
-    wire!(on_record_settlement_plan, (), { Event::RecordSettlementPlan });
-    wire!(on_dismiss_settlement_plan, (), { Event::DismissSettlementPlan });
+    wire!(on_record_settlement_plan, (), {
+        Event::RecordSettlementPlan
+    });
+    wire!(on_dismiss_settlement_plan, (), {
+        Event::DismissSettlementPlan
+    });
     wire!(on_setup_backend_changed, (kind), {
         Event::SetSetupBackendKind(kind.to_string())
     });
