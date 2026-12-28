@@ -30,7 +30,9 @@ jobs:
       - name: smoke-run desktop app (xvfb)
         run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb
+          # libxkbcommon-x11.so is dlopen'd at startup (xkbcommon-dl via
+          # winit/slint X11 keyboard handling); the app panics without it.
+          sudo apt-get install -y xvfb libxkbcommon-x11-0
           # The app runs until killed; exit code 124 from timeout means it stayed alive.
           xvfb-run -a sh -c 'timeout 10 cargo run; test $? -eq 124'
 
