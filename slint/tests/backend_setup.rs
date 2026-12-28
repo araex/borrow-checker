@@ -123,9 +123,9 @@ fn core_emitted_credentials_deserialize_into_remote_credentials() {
         "git@example.com:group/repo.git".to_string(),
     ));
     core.borrow_mut()
-        .process_event(Event::SetSetupSecret("test-key-bytes".to_string()));
+        .process_event(Event::SetSetupSecret("test-key-bytes".into()));
     core.borrow_mut()
-        .process_event(Event::SetSetupPassphrase("test-passphrase".to_string()));
+        .process_event(Event::SetSetupPassphrase("test-passphrase".into()));
     let config_value = submitted_config(&core);
     assert_eq!(config_value["backend"], "git");
     // The emitted shape is storage-git's native SshKey serde shape exactly.
@@ -155,9 +155,9 @@ fn core_emitted_credentials_deserialize_into_remote_credentials() {
         "https://example.com/group/repo.git".to_string(),
     ));
     core.borrow_mut()
-        .process_event(Event::SetSetupSecret("test-token".to_string()));
+        .process_event(Event::SetSetupSecret("test-token".into()));
     core.borrow_mut()
-        .process_event(Event::SetSetupPassphrase(String::new()));
+        .process_event(Event::SetSetupPassphrase(String::new().into()));
     let config_value = submitted_config(&core);
     assert_eq!(
         config_value["backend_config"]["credentials"]["https_token"],
@@ -180,7 +180,7 @@ fn core_emitted_credentials_deserialize_into_remote_credentials() {
         "git@example.com:group/repo.git".to_string(),
     ));
     core.borrow_mut()
-        .process_event(Event::SetSetupSecret("test-key-bytes".to_string()));
+        .process_event(Event::SetSetupSecret("test-key-bytes".into()));
     let config_value = submitted_config(&core);
     assert_eq!(
         config_value["backend_config"]["credentials"]["ssh_key"],
@@ -217,7 +217,10 @@ fn ssh_key_file_roundtrips_through_the_setup_form_into_app_state() {
     setup
         .app
         .invoke_setup_secret_changed(key_path.to_string_lossy().to_string().into());
-    assert_eq!(setup.core.borrow().view().setup.secret, "test-key-bytes");
+    assert_eq!(
+        setup.core.borrow().view().setup.secret.expose(),
+        "test-key-bytes"
+    );
     setup
         .app
         .invoke_setup_passphrase_changed("test-passphrase".into());
@@ -277,9 +280,12 @@ fn https_secret_passes_through_the_form_unchanged() {
         .app
         .invoke_setup_secret_changed(token_file.to_string_lossy().to_string().into());
     assert_eq!(
-        setup.core.borrow().view().setup.secret,
+        setup.core.borrow().view().setup.secret.expose(),
         token_file.to_string_lossy().as_ref()
     );
     setup.app.invoke_setup_secret_changed("test-token".into());
-    assert_eq!(setup.core.borrow().view().setup.secret, "test-token");
+    assert_eq!(
+        setup.core.borrow().view().setup.secret.expose(),
+        "test-token"
+    );
 }

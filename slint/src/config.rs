@@ -50,6 +50,19 @@ pub enum BackendConfig {
     Json(JsonBackendConfig),
 }
 
+impl BackendConfig {
+    /// A log-safe description of the chosen backend: the kind plus a
+    /// non-secret identifier (the sha256-derived repo dir for git, the state
+    /// file path for json). Credentials and the remote URL are never
+    /// included — URLs can embed `user:token@` userinfo.
+    pub fn describe(&self) -> String {
+        match self {
+            BackendConfig::Git(git) => format!("git repo_dir={}", git.repo_dir.display()),
+            BackendConfig::Json(json) => format!("json path={}", json.path.display()),
+        }
+    }
+}
+
 pub fn app_state_path() -> PathBuf {
     if let Some(p) = std::env::var_os("BORROWCHECKER_CONFIG") {
         return PathBuf::from(p);
@@ -71,7 +84,7 @@ pub fn read_app_state_from(path: &std::path::Path) -> Option<BackendConfig> {
     match serde_json::from_slice(&bytes) {
         Ok(config) => Some(config),
         Err(e) => {
-            eprintln!("ignoring invalid app-state at {}: {e}", path.display());
+            tracing::warn!("ignoring invalid app-state at {}: {e}", path.display());
             None
         }
     }

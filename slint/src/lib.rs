@@ -7,6 +7,7 @@
 slint::include_modules!();
 
 pub mod config;
+mod logging;
 mod persist;
 
 use std::cell::RefCell;
@@ -566,8 +567,8 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
         vm.setup.backend.as_str()
     }));
     ui.set_setup_remote_url(ss(&vm.setup.remote_url));
-    ui.set_setup_secret(ss(&vm.setup.secret));
-    ui.set_setup_passphrase(ss(&vm.setup.passphrase));
+    ui.set_setup_secret(ss(vm.setup.secret.expose()));
+    ui.set_setup_passphrase(ss(vm.setup.passphrase.expose()));
     ui.set_setup_error(ss(vm.setup.error.clone().unwrap_or_default()));
     ui.set_setup_busy(vm.setup.busy);
     let recovery_visible = vm.recovery_action.is_some()
@@ -1044,9 +1045,13 @@ fn dispatch(
     event: Event,
     last_form_context: &RefCell<FormContext>,
 ) {
+    logging::log_event(&event);
     let current = storage.borrow().clone();
     let Some(backend) = current else {
         let effects = core.borrow_mut().process_event(event);
+        for effect in &effects {
+            logging::log_effect(effect);
+        }
         for effect in effects {
             if let Effect::OpenBackend(request) = effect {
                 handle_open_backend(
@@ -1122,10 +1127,11 @@ fn handle_open_backend(
         let backend =
             config::open_storage(&parsed, persist::reducer()).map_err(|e| e.to_string())?;
         let loaded = persist::load_strict(&*backend).map_err(|e| {
-            eprintln!("destination load failed: {e}");
+            tracing::error!("destination load failed: {e}");
             persist::load_error_message(&e).to_string()
         })?;
         config::write_app_state(&parsed).map_err(|e| e.to_string())?;
+        tracing::info!(backend = %parsed.describe(), "backend opened");
         Ok((Arc::from(backend), loaded))
     })();
     match result {
@@ -1140,7 +1146,7 @@ fn handle_open_backend(
         }
         Err(error) => {
             // The old handle and core are retained untouched.
-            eprintln!("failed to open backend: {error}");
+            tracing::error!("failed to open backend: {error}");
             dispatch(
                 ui,
                 core,
@@ -1167,14 +1173,22 @@ fn dispatch_backend(
         let event = match persist::load_strict(backend) {
             Ok(model) => Event::ModelLoaded(Box::new(model.unwrap_or_default())),
             Err(error) => {
-                eprintln!("failed to reload state: {error}");
+                tracing::error!("failed to reload state: {error}");
                 Event::LoadFailed(persist::load_error_message(&error).to_string())
             }
         };
         dispatch(ui, core, shared, event, last_form_context);
         return;
     }
+    let screen_before = core.borrow().view().screen;
     let effects = core.borrow().process_event(event);
+    for effect in &effects {
+        logging::log_effect(effect);
+    }
+    let screen_after = core.borrow().view().screen;
+    if screen_before != screen_after {
+        tracing::debug!(from = ?screen_before, to = ?screen_after, "screen changed");
+    }
     // Emit an in-flight group read before executing its effect. Storage is
     // synchronous in this MVP, but the UI still receives the loading state
     // rather than only the completed success/failure state.
@@ -1217,6 +1231,14 @@ fn dispatch_backend(
                         (0, false, pending, Some(error), 0)
                     }
                 };
+                tracing::debug!(
+                    attempt_id,
+                    integrated,
+                    pushed,
+                    pending = pending.len(),
+                    failed = failure.is_some(),
+                    "sync executed"
+                );
                 // Hydrate whenever the sync integrated remote events — even
                 // when a failure followed the retained integration (the
                 // contract requires hydration on failed publication too).
@@ -1224,7 +1246,7 @@ fn dispatch_backend(
                     match persist::load_reconciliation(backend) {
                         Ok(model) => model,
                         Err(error) => {
-                            eprintln!("failed to reload after sync: {error}");
+                            tracing::error!("failed to reload after sync: {error}");
                             None
                         }
                     }
@@ -1272,7 +1294,7 @@ fn dispatch_backend(
                 let op = match persist::prepare_operation(backend, &original) {
                     Ok(op) => op,
                     Err(error) => {
-                        eprintln!("failed to prepare state: {error}");
+                        tracing::error!("failed to prepare state: {error}");
                         let attempt_id = original.attempt_id;
                         let change_id = original.change_id;
                         dispatch(
@@ -1290,22 +1312,25 @@ fn dispatch_backend(
                     }
                 };
                 match persist::commit_prepared(backend, &op) {
-                    Ok(version) => dispatch(
-                        ui,
-                        core,
-                        shared,
-                        Event::SaveSucceeded {
-                            change_id: op.change_id,
-                            version,
-                            attempt_id: op.attempt_id,
-                        },
-                        last_form_context,
-                    ),
+                    Ok(version) => {
+                        tracing::debug!(change_id = %op.change_id, version, "persisted");
+                        dispatch(
+                            ui,
+                            core,
+                            shared,
+                            Event::SaveSucceeded {
+                                change_id: op.change_id,
+                                version,
+                                attempt_id: op.attempt_id,
+                            },
+                            last_form_context,
+                        )
+                    }
                     Err(error) if persist::outcome_unknown(&error) => {
                         // The commit may have reached durable storage before
                         // the error. Check its durable ID; never blindly
                         // retry the write.
-                        eprintln!("save outcome is unknown after error: {error}");
+                        tracing::warn!("save outcome is unknown after error: {error}");
                         let change_id = op.change_id;
                         let attempt_id = op.attempt_id;
                         dispatch(
@@ -1327,7 +1352,7 @@ fn dispatch_backend(
                         );
                     }
                     Err(error) => {
-                        eprintln!("failed to persist state: {error}");
+                        tracing::error!("failed to persist state: {error}");
                         let change_id = op.change_id;
                         dispatch(
                             ui,
@@ -1373,7 +1398,7 @@ fn dispatch_backend(
                         last_form_context,
                     ),
                     Ok((Some(LookupOutcome::CommittedDifferent), _)) => {
-                        eprintln!(
+                        tracing::error!(
                             "save integrity error: change {change_id} was committed with different content"
                         );
                         dispatch(
@@ -1389,7 +1414,7 @@ fn dispatch_backend(
                         );
                     }
                     Err(error) => {
-                        eprintln!("failed to check save outcome: {error}");
+                        tracing::error!("failed to check save outcome: {error}");
                         dispatch(
                             ui,
                             core,
@@ -1433,7 +1458,7 @@ fn dispatch_backend(
                         last_form_context,
                     ),
                     Err(error) => {
-                        eprintln!("failed to refresh saved data: {error}");
+                        tracing::error!("failed to refresh saved data: {error}");
                         dispatch(
                             ui,
                             core,
@@ -1462,7 +1487,7 @@ fn dispatch_backend(
                         last_form_context,
                     ),
                     None => {
-                        eprintln!("failed to load group {}", op.group_id);
+                        tracing::error!("failed to load group {}", op.group_id);
                         dispatch(
                             ui,
                             core,
@@ -1488,7 +1513,7 @@ fn dispatch_backend(
                     last_form_context,
                 ),
                 Err(error) => {
-                    eprintln!("failed to read history: {error}");
+                    tracing::error!("failed to read history: {error}");
                     dispatch(
                         ui,
                         core,
@@ -1511,6 +1536,11 @@ fn dispatch_backend(
                 if context.handled_management_outcome != Some(completion.change_id) =>
             {
                 context.handled_management_outcome = Some(completion.change_id);
+                logging::log_management_outcome(
+                    &completion.kind,
+                    &completion.outcome,
+                    &completion.target_id,
+                );
                 complete_management_ui(ui, completion)
             }
             _ => None,
@@ -1817,7 +1847,7 @@ fn wire_callbacks(
                     &ui,
                     &core,
                     &storage,
-                    Event::SetSetupSecret(secret),
+                    Event::SetSetupSecret(secret.into()),
                     last_form_context.as_ref(),
                 ),
                 Err(error) => {
@@ -1825,7 +1855,7 @@ fn wire_callbacks(
                         &ui,
                         &core,
                         &storage,
-                        Event::SetSetupSecret(text),
+                        Event::SetSetupSecret(text.into()),
                         last_form_context.as_ref(),
                     );
                     dispatch(
@@ -1843,7 +1873,7 @@ fn wire_callbacks(
         });
     }
     wire!(on_setup_passphrase_changed, (text), {
-        Event::SetSetupPassphrase(text.to_string())
+        Event::SetSetupPassphrase(text.to_string().into())
     });
     wire!(on_submit_backend_setup, (), { Event::SubmitBackendSetup });
     // Storage settings: reopen the setup screen, prefilled from the app-state
@@ -2725,40 +2755,67 @@ fn clear_loading_after_first_render(ui: &AppWindow) {
 
 /// Create the window, wire it to a fresh (or restored) core, and run Slint.
 pub fn run() {
+    // Logger first, so the startup line below is the earliest possible log
+    // and even early startup failures are captured.
+    logging::init();
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        build = option_env!("BORROWCHECKER_GIT_SHA").unwrap_or("unknown"),
+        os = std::env::consts::OS,
+        arch = std::env::consts::ARCH,
+        profile = if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        },
+        "borrowchecker starting"
+    );
     // Once at startup, before any worker or connection: the app-owned
     // credential home (known_hosts, temporary key files) that GitConfig
     // home_dir points at.
     if let Err(error) = config::initialize_credential_home() {
-        eprintln!("failed to initialize the credential home: {error}");
+        tracing::error!("failed to initialize the credential home: {error}");
     }
     let ui = AppWindow::new().expect("failed to create the Slint window");
     ui.set_initial_loading(true);
     // Backend selection from the local app-state; missing → setup screen.
     let shared: SharedStorage = Rc::new(RefCell::new(None));
-    let (model, startup_error, needs_setup) = match config::read_app_state() {
-        Some(backend_config) => match config::open_storage(&backend_config, persist::reducer()) {
-            Ok(backend) => {
-                let backend: Arc<dyn Storage> = Arc::from(backend);
-                let loaded = persist::load_strict(&*backend);
-                *shared.borrow_mut() = Some(backend);
-                match loaded {
-                    Ok(model) => (model.unwrap_or_default(), None, false),
+    let (model, startup_error, needs_setup) = {
+        let state_path = config::app_state_path();
+        match config::read_app_state() {
+            Some(backend_config) => {
+                tracing::info!(path = %state_path.display(), backend = %backend_config.describe(), "local config found");
+                match config::open_storage(&backend_config, persist::reducer()) {
+                    Ok(backend) => {
+                        let backend: Arc<dyn Storage> = Arc::from(backend);
+                        let loaded = persist::load_strict(&*backend);
+                        *shared.borrow_mut() = Some(backend);
+                        match loaded {
+                            Ok(model) => {
+                                tracing::info!(backend = %backend_config.describe(), "backend opened");
+                                (model.unwrap_or_default(), None, false)
+                            }
+                            Err(error) => {
+                                tracing::error!("failed to load state: {error}");
+                                (
+                                    Default::default(),
+                                    Some(persist::load_error_message(&error).to_string()),
+                                    false,
+                                )
+                            }
+                        }
+                    }
                     Err(error) => {
-                        eprintln!("failed to load state: {error}");
-                        (
-                            Default::default(),
-                            Some(persist::load_error_message(&error).to_string()),
-                            false,
-                        )
+                        tracing::error!("failed to open configured backend: {error}");
+                        (Default::default(), None, true)
                     }
                 }
             }
-            Err(error) => {
-                eprintln!("failed to open configured backend: {error}");
+            None => {
+                tracing::info!(path = %state_path.display(), "no local config — entering backend setup");
                 (Default::default(), None, true)
             }
-        },
-        None => (Default::default(), None, true),
+        }
     };
     let core: SharedCore = Rc::new(RefCell::new(Core::new_with(BorrowChecker, model)));
     let last_form_context = Rc::new(RefCell::new(FormContext::initial()));
@@ -2818,6 +2875,9 @@ pub fn run() {
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 fn android_main(app: slint::android::AndroidApp) {
+    // Logger before Slint init so the earliest startup is captured; run()'s
+    // own init is idempotent.
+    logging::init();
     slint::android::init(app).expect("failed to initialize the Slint Android backend");
     run();
 }

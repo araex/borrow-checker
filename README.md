@@ -44,6 +44,36 @@ State (records + event history) persists to `$XDG_DATA_HOME/borrowchecker/state.
 `$XDG_RUNTIME_DIR` — is used deliberately: the runtime dir is tmpfs and would lose
 all state on reboot (and inside a Flatpak sandbox).
 
+## Logging
+
+The app logs via `tracing` (subscriber installed at startup in the Slint shell).
+
+- **Default level is `info`** — important lifecycle events only: startup (with
+  `version`, git build SHA when built from a checkout, platform, profile),
+  local config found/missing, backend opened, identity selected, group selected,
+  group created, syncs that integrated remote changes; failures are logged at
+  `error!`/`warn!` and are always on.
+- **`debug`** logs every event and effect crossing the Crux core boundary
+  (in `Core::process_event` and at the shell's dispatch point) plus each
+  effect's execution against storage.
+- **Secrets never appear in logs**: setup secrets/passphrases are `SecretString`
+  (redacting `Debug`/`Display`), `OpenBackend` configs are logged with
+  `credentials` replaced, and URL `user:token@` userinfo is scrubbed.
+
+Overrides, highest precedence first (on Android there is no argv, so only the
+env var applies):
+
+```sh
+borrowchecker --log-level debug        # or: -v (debug), -vv (trace)
+BORROWCHECKER_LOG=debug borrowchecker # env var: off|error|warn|info|debug|trace
+BORROWCHECKER_LOG_FILE=/tmp/bc.log borrowchecker   # additionally tee to a file
+```
+
+Logs go to stderr (visible via the journal or `flatpak run` output on desktop).
+No log file is written unless `BORROWCHECKER_LOG_FILE` is set — e.g. on an Android
+emulator, where process stderr is invisible: `adb shell` + the env var, or pull
+the file from the app's private dir.
+
 ## Flatpak (prepared, not released)
 
 Best-practice packaging lives in [`flathub/`](flathub/) — manifest, AppStream

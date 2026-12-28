@@ -391,8 +391,10 @@ pub enum RecoveryAction {
 pub struct BackendSetupVm {
     pub backend: String,
     pub remote_url: String,
-    pub secret: String,
-    pub passphrase: String,
+    /// Secret-typed: `Debug` never leaks it; shells call `.expose()` only to
+    /// fill the text field.
+    pub secret: crate::SecretString,
+    pub passphrase: crate::SecretString,
     pub error: Option<String>,
     pub busy: bool,
 }
