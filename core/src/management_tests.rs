@@ -522,25 +522,72 @@ fn one_person_creation_succeeds_and_creator_is_always_included() {
 
 #[test]
 fn staged_names_are_trimmed_and_duplicates_are_allowed() {
-    let (model, ana, _bo, _cy, group_id, _other) = pure_model();
     use crate::validation::validate_person_name;
 
+    // The validator itself: blank is refused, surrounding whitespace is
+    // trimmed, and case-distinct names stay distinct.
     assert_eq!(
         validate_person_name("  ").unwrap_err(),
         "Enter a name.".to_string()
     );
     assert_eq!(validate_person_name(" Ana ").unwrap(), "Ana");
-    // Duplicate and case-distinct names are allowed: identity is the member
-    // UUID, never the display name.
-    assert_eq!(validate_person_name("Ana").unwrap(), "Ana");
     assert_eq!(validate_person_name("ana").unwrap(), "ana");
-    assert!(model.groups.iter().any(|group| group.id == group_id));
-    assert!(
-        model.groups[0]
-            .members
-            .iter()
-            .any(|member| member.id == ana)
-    );
+
+    // The real event flow trims too: the creator is registered under the
+    // trimmed name, both in the persisted event and in the acknowledged
+    // view.
+    let harness = Harness::new();
+    harness.ok(Event::SetNewGroupName("Lisbon".to_string()));
+    harness.ok(Event::SetCreatorName(" Ana ".to_string()));
+    let operation = harness.operation(Event::CreateGroup);
+    assert_eq!(operation.events.len(), 2);
+    let creator_id = match &operation.events[1].payload {
+        crate::domain::DomainEvent::MemberAdded {
+            member_id,
+            display_name,
+        } => {
+            assert_eq!(
+                display_name, "Ana",
+                "the created member's name is trimmed in the event"
+            );
+            *member_id
+        }
+        other => panic!("unexpected event: {other:?}"),
+    };
+    harness.ack(&operation);
+    let vm = harness.view();
+    assert_eq!(vm.members.len(), 1);
+    assert_eq!(vm.members[0].id, creator_id);
+    assert_eq!(vm.members[0].display_name, "Ana");
+
+    // A second member with the same trimmed name is allowed through the real
+    // add-member flow: duplicate names are allowed because identity is the
+    // member UUID, never the display name.
+    let group_id = vm.groups[0].id;
+    let add = harness.operation(Event::AddMember {
+        group_id,
+        name: " Ana ".to_string(),
+    });
+    let second_id = match &add.events[0].payload {
+        crate::domain::DomainEvent::MemberAdded {
+            member_id,
+            display_name,
+        } => {
+            assert_eq!(display_name, "Ana", "the added member's name is trimmed");
+            *member_id
+        }
+        other => panic!("unexpected event: {other:?}"),
+    };
+    assert_ne!(second_id, creator_id, "same name, distinct member identity");
+    harness.ack(&add);
+    let vm = harness.view();
+    assert_eq!(vm.members.len(), 2);
+    let names: Vec<&str> = vm
+        .members
+        .iter()
+        .map(|member| member.display_name.as_str())
+        .collect();
+    assert_eq!(names, vec!["Ana", "Ana"]);
 }
 
 #[test]

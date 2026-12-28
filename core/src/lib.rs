@@ -6412,7 +6412,7 @@ mod tests {
     }
 
     #[test]
-    fn stale_plan_rejected_after_expense_change() {
+    fn plans_cleared_after_expense_change() {
         let core = setup_two_members();
         add_expense(&core, "12");
         core.process_event(Event::ProposeSettlementPlan);
@@ -6426,7 +6426,7 @@ mod tests {
     }
 
     #[test]
-    fn stale_plan_rejected_after_manual_settlement() {
+    fn plans_cleared_after_manual_settlement() {
         let core = setup_two_members();
         add_expense(&core, "12");
         core.process_event(Event::ProposeSettlementPlan);
@@ -6442,6 +6442,76 @@ mod tests {
         persist_effects(&core, Event::RecordSettlement);
 
         // Plans should have been cleared by the settlement mutation.
+        assert!(core.view().settlement_plans.is_empty());
+    }
+
+    #[test]
+    fn stale_plan_rejected_after_sync_changed_balances() {
+        let core = setup_two_members();
+        let submitted = add_expense(&core, "12");
+        core.process_event(Event::ProposeSettlementPlan);
+        assert_eq!(core.view().settlement_plans.len(), 1);
+
+        // A remote change arrives through sync: the pulled model carries an
+        // extra expense. Unlike the local mutation handlers, the Synced
+        // handler hydrates domain fields without clearing proposed plans, so
+        // the plan survives with balances that no longer match its input
+        // snapshot.
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        let group_id = core.view().groups[0].id;
+        let mut pulled = submitted.model.clone();
+        let half = domain::Ratio::equal_share(2).unwrap();
+        pulled.expenses.push(Expense {
+            id: Uuid::new_v4(),
+            group_id,
+            description: "remote".into(),
+            paid_by: bo,
+            amount: bigdecimal::BigDecimal::from(6),
+            currency: "EUR".into(),
+            datetime: Utc::now(),
+            splits: vec![
+                domain::Split {
+                    member_id: ana,
+                    kind: SplitKind::Ratio(half.clone()),
+                },
+                domain::Split {
+                    member_id: bo,
+                    kind: SplitKind::Ratio(half),
+                },
+            ],
+            split_mode: SplitMode::Equal,
+        });
+
+        let effects = core.process_event(Event::Sync);
+        let attempt_id = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Sync(op) => Some(op.operation.attempt_id),
+                _ => None,
+            })
+            .expect("sync emits one Sync effect");
+        core.process_event(Event::Synced {
+            attempt_id,
+            integrated: 1,
+            pushed: false,
+            pending: Vec::new(),
+            version: submitted.model.version + 1,
+            model: Some(Box::new(pulled)),
+            error: None,
+        });
+
+        // The sync changed balances but left the proposed plan in place.
+        assert_eq!(core.view().settlement_plans.len(), 1);
+
+        // Recording now hits the stale-rejection path: the recomputed
+        // balances no longer match the plan's input snapshot.
+        let effects = core.process_event(Event::RecordSettlementPlan);
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Persist(_))));
+        assert_eq!(
+            core.view().error.as_deref(),
+            Some("Balances changed. Generate a new plan.")
+        );
         assert!(core.view().settlement_plans.is_empty());
     }
 
@@ -6562,11 +6632,63 @@ mod tests {
     #[test]
     fn per_currency_errors_do_not_block_successful_plans() {
         let core = setup_two_members();
-        add_expense(&core, "12");
+        let submitted = add_expense(&core, "12");
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        let group_id = core.view().groups[0].id;
+
+        // Hydrate a remote model whose expenses add a second currency. The
+        // editor only offers EUR (SUPPORTED_CURRENCIES), but the sync/replay
+        // path accepts converted multi-currency histories without validating
+        // currency codes, so a pulled model can carry any code. This USD
+        // expense is large enough that its balances overflow i64 cents, which
+        // the solver reports as a per-currency plan error.
+        let mut pulled = submitted.model.clone();
+        pulled.expenses.push(Expense {
+            id: Uuid::new_v4(),
+            group_id,
+            description: "remote USD".into(),
+            paid_by: ana,
+            amount: bigdecimal::BigDecimal::from(100_000_000_000_000_000u64),
+            currency: "USD".into(),
+            datetime: Utc::now(),
+            splits: vec![domain::Split {
+                member_id: bo,
+                kind: SplitKind::Ratio(domain::Ratio::one()),
+            }],
+            split_mode: SplitMode::Custom,
+        });
+
+        let effects = core.process_event(Event::Sync);
+        let attempt_id = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Sync(op) => Some(op.operation.attempt_id),
+                _ => None,
+            })
+            .expect("sync emits one Sync effect");
+        core.process_event(Event::Synced {
+            attempt_id,
+            integrated: 1,
+            pushed: false,
+            pending: Vec::new(),
+            version: submitted.model.version + 1,
+            model: Some(Box::new(pulled)),
+            error: None,
+        });
+
         core.process_event(Event::ProposeSettlementPlan);
         let vm = core.view();
-        assert!(vm.settlement_plan_errors.is_empty());
+        // The EUR balances still produce a successful plan...
         assert_eq!(vm.settlement_plans.len(), 1);
+        assert_eq!(vm.settlement_plans[0].currency, "EUR");
+        // ...while USD fails on its own, without blocking the EUR plan.
+        assert_eq!(vm.settlement_plan_errors.len(), 1);
+        assert_eq!(vm.settlement_plan_errors[0].currency, "USD");
+        assert_eq!(
+            vm.settlement_plan_errors[0].message,
+            "Amounts in USD are too large to compute a settlement plan."
+        );
     }
 
     #[test]

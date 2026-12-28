@@ -220,13 +220,19 @@ fn keyboard_geometry_focus_and_startup() {
         management.app.invoke_request_focus("group-name".into());
         management.app.invoke_request_focus("create-group".into());
         key(&management.app);
-        if management.app.get_new_group_name_error().is_empty() {
-            assert_eq!(
-                button(&management.app, "Create group").accessible_enabled(),
-                Some(false)
-            );
-            management.app.invoke_create_group_clicked();
-        }
+        // Return submits the focused group-name field; with an empty name the
+        // validation error must surface, not be swallowed.
+        assert_eq!(
+            management.app.get_new_group_name_error(),
+            "Enter a group name.",
+            "empty group name must surface the validation error"
+        );
+        // The Create group button is disabled while the name is empty.
+        assert_eq!(
+            button(&management.app, "Create group").accessible_enabled(),
+            Some(false),
+            "Create group must be disabled while the name is empty"
+        );
         assert_label(&management.app, "Enter a group name.");
 
         management.dispatch(Event::Navigate(Screen::GroupSettings));
@@ -238,15 +244,28 @@ fn keyboard_geometry_focus_and_startup() {
         key(&management.app);
         assert_eq!(management.app.get_sheet(), "");
         assert!(management.app.get_rename_editor_open());
-        if management.app.get_settings_rename_error().is_empty() {
-            assert_eq!(
-                button(&management.app, "Save").accessible_enabled(),
-                Some(false)
-            );
-            management
-                .app
-                .invoke_rename_submitted(management.second.to_string().into(), "".into());
-        }
+        // Return on the disabled Save button submits nothing: no validation
+        // error has surfaced yet.
+        assert_eq!(
+            management.app.get_settings_rename_error(),
+            "",
+            "Return on the disabled Save button must not submit the rename"
+        );
+        // The Save button itself is disabled while the value is empty.
+        assert_eq!(
+            button(&management.app, "Save").accessible_enabled(),
+            Some(false),
+            "Save must be disabled while the rename value is empty"
+        );
+        // Direct submission always surfaces the required error.
+        management
+            .app
+            .invoke_rename_submitted(management.second.to_string().into(), "".into());
+        assert_eq!(
+            management.app.get_settings_rename_error(),
+            "Enter a group name.",
+            "direct submission of an empty rename must surface the error"
+        );
         assert_label(&management.app, "Enter a group name.");
         slint::quit_event_loop().unwrap();
     })

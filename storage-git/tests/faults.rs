@@ -111,7 +111,15 @@ fn crash_after_integrate_journal_before_ref_move_is_recovered() {
     .unwrap()
     .unwrap();
     assert_eq!(accepted, fetched_tip, "accepted tip moved by recovery");
-    assert!(loaded.pending.is_empty() || !loaded.pending.is_empty()); // pending recomputed
+    // `pending` lists change IDs committed locally but not yet pushed.
+    // Recovery completed the integration and moved both tips (the log ref to
+    // the union commit, the accepted ref to the fetched tip), and A had no
+    // local commits of its own — so nothing remains unpushed.
+    assert!(
+        loaded.pending.is_empty(),
+        "recovery left no unpushed changes, got {:?}",
+        loaded.pending
+    );
     cleanup(&dir);
 }
 

@@ -1209,12 +1209,40 @@ fn wire_roundtrip_preserves_envelopes_and_reducer_rejects_bad_candidates() {
     assert_eq!(reduced_over_state, expected);
 
     // A malformed candidate is rejected; the reducer returns an error rather
-    // than a partially mutated state.
-    let mut bad_values = values.clone();
-    let mut bad = wire::envelope_to_value(&history[0]);
-    bad["payload"]["amount"] = serde_json::json!("1e2");
-    bad_values.push(bad);
-    assert!(reducer_json(serde_json::Value::Null, &bad_values).is_err());
+    // than a partially mutated state. The malformed amount is injected into
+    // the expense.created event — where `amount` is a real, validated wire
+    // field — under a fresh event id, change id and expense id, so the
+    // rejection cannot come from a duplicate id or any other structural
+    // rule: it must come from amount validation itself.
+    let expense_index = history
+        .iter()
+        .position(|event| event.event_type == "expense.created")
+        .expect("fixture contains an expense.created event");
+    for (label, amount) in [
+        // Exponent notation is not a canonical decimal string (wire rule).
+        ("non-canonical exponent", serde_json::json!("1e2")),
+        // Canonical on the wire, but the reducer's money validation refuses
+        // a non-positive expense amount.
+        ("non-positive", serde_json::json!("0")),
+    ] {
+        let mut bad_values = values.clone();
+        let mut bad = wire::envelope_to_value(&history[expense_index]);
+        bad["id"] = serde_json::json!(Uuid::new_v4());
+        bad["change_id"] = serde_json::json!(Uuid::new_v4());
+        bad["payload"]["expense"]["id"] = serde_json::json!(Uuid::new_v4());
+        bad["payload"]["expense"]["amount"] = amount;
+        bad_values.push(bad);
+        let error = reducer_json(serde_json::Value::Null, &bad_values)
+            .expect_err("malformed amount must be rejected");
+        assert!(
+            error.contains("amount"),
+            "{label}: the rejection is about the amount, got: {error}"
+        );
+        assert!(
+            !error.contains("duplicate"),
+            "{label}: the rejection is not a duplicate id, got: {error}"
+        );
+    }
 
     // Unknown fields pass through the flatten capture without breaking decode.
     let mut extended = wire::envelope_to_value(&history[0]);
