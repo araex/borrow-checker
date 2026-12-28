@@ -48,7 +48,9 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub const STORAGE_FORMAT_VERSION: u32 = 4;
+/// Bump on any incompatible change to the stored document schema, including
+/// the envelope wire payloads: 4 = flat expense payload, 5 = nested `money`.
+pub const STORAGE_FORMAT_VERSION: u32 = 5;
 
 /// Wire format identifier for the root dataset manifest.
 pub const DATASET_FORMAT: &str = "borrowchecker.dataset";

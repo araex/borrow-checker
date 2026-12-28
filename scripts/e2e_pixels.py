@@ -1501,7 +1501,7 @@ class Acceptance:
     def reset_management_seed(self) -> dict:
         # RETIRED (gated behind BC_E2E_LEGACY=1): this still writes a format-1
         # document with a materialized state snapshot, which the current
-        # adapter rejects (format_version must be 4, no state field). A rewrite
+        # adapter rejects (format_version must be 5, no state field). A rewrite
         # would generate an empty/manifest-only document via
         # slint/examples/e2e_seed.rs instead.
         adb("shell", "am", "force-stop", PACKAGE)
