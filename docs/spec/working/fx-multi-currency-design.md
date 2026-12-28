@@ -31,8 +31,7 @@ rate is agreed, confirmed and frozen exact into the event.
 ## 2. Domain model changes
 
 Terminology note: the code names the user-facing group `Group` (wire tags
-`group.*`, `member.*`); older spec docs say `Ledger`/`entity.*`. This doc uses the
-code's names. A naming sweep of the older spec docs is follow-up work.
+`group.*`, `member.*`); this doc and the spec docs use the code's names.
 
 ### Group (code: `core/src/domain.rs` `Group`)
 
