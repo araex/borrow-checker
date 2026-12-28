@@ -58,6 +58,7 @@ slint = { version = "=1.19.1", default-features = false, features = [
 # ElementHandle and the generated AppWindow ABI stay in lockstep.
 i-slint-backend-testing = "=1.19.1"
 borrowchecker-storage = { path = "../storage", features = ["testkit"] }
+image = { version = "0.25.10", default-features = false, features = ["png"] }
 
 [build-dependencies]
 slint-build.workspace = true

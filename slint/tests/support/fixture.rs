@@ -1,0 +1,694 @@
+//! Shared fixture-mapping support for the UI tests and the capture example.
+//!
+//! Included via `#[path]` so Cargo does not treat this file as its own
+//! integration test.
+
+use std::path::Path;
+
+use borrowchecker_slint::{
+    ActivityItem, AppWindow, BalanceItem, ChoiceItem, CustomShareItem, DisputeItem, EntityItem,
+    ExpenseItem, LedgerItem, NewGroupParticipantItem, ParticipantItem, SettingsMemberItem,
+    SplitSegment, StagedPersonItem,
+};
+use serde_json::Value;
+use slint::{ComponentHandle as _, Model as _, ModelRc, SharedString, VecModel};
+
+static NULL: Value = Value::Null;
+
+fn at<'a>(value: &'a Value, key: &str) -> &'a Value {
+    value.get(key).unwrap_or(&NULL)
+}
+
+fn text(value: &Value, key: &str) -> SharedString {
+    SharedString::from(at(value, key).as_str().unwrap_or(""))
+}
+
+fn text_or(value: &Value, key: &str, default: String) -> SharedString {
+    at(value, key)
+        .as_str()
+        .map(SharedString::from)
+        .unwrap_or_else(|| SharedString::from(default))
+}
+
+fn int(value: &Value, key: &str) -> i32 {
+    i32::try_from(at(value, key).as_i64().unwrap_or(0)).unwrap_or(0)
+}
+
+fn boolean(value: &Value, key: &str) -> bool {
+    at(value, key).as_bool().unwrap_or(false)
+}
+
+fn float(value: &Value, key: &str) -> f32 {
+    at(value, key).as_f64().unwrap_or(0.0) as f32
+}
+
+fn items(value: &Value, key: &str) -> Vec<Value> {
+    at(value, key).as_array().cloned().unwrap_or_default()
+}
+
+pub(super) fn model<T: Clone + 'static>(values: Vec<T>) -> ModelRc<T> {
+    ModelRc::new(VecModel::from(values))
+}
+
+fn color(value: &Value) -> slint::Color {
+    let (red, green, blue) = match int(value, "color_index") {
+        0 => (0xF2, 0xA6, 0x5A),
+        1 => (0x6C, 0xB4, 0xEE),
+        2 => (0xB4, 0x8B, 0xE0),
+        3 => (0x7B, 0xD8, 0x8F),
+        4 => (0xF2, 0x8B, 0x82),
+        5 => (0xFF, 0xD1, 0x66),
+        6 => (0x80, 0xCB, 0xC4),
+        _ => (0xF4, 0x8F, 0xB1),
+    };
+    slint::Color::from_rgb_u8(red, green, blue)
+}
+
+fn entity(value: &Value) -> EntityItem {
+    let name = text(value, "name");
+    let removed = boolean(value, "removed");
+    let display_label = text_or(
+        value,
+        "display_label",
+        if removed {
+            format!("{name} (removed)")
+        } else {
+            name.to_string()
+        },
+    );
+    EntityItem {
+        id: text(value, "id"),
+        name,
+        initial: text(value, "initial"),
+        avatar_color: color(value),
+        removed,
+        selected: boolean(value, "selected"),
+        action_label: text(value, "action_label"),
+        accessible_label: text_or(value, "accessible_label", display_label.to_string()),
+        display_label,
+    }
+}
+
+fn participant(value: &Value) -> ParticipantItem {
+    let name = text(value, "name");
+    ParticipantItem {
+        id: text(value, "id"),
+        accessible_label: text_or(value, "accessible_label", name.to_string()),
+        name,
+        initial: text(value, "initial"),
+        avatar_color: color(value),
+        checked: boolean(value, "checked"),
+        valid: if at(value, "valid").is_null() {
+            true
+        } else {
+            boolean(value, "valid")
+        },
+        impact: text(value, "impact"),
+    }
+}
+
+fn new_group_participant(value: &Value) -> NewGroupParticipantItem {
+    let name = text(value, "name");
+    NewGroupParticipantItem {
+        id: text(value, "id"),
+        label: at(value, "label")
+            .as_str()
+            .map(SharedString::from)
+            .unwrap_or_else(|| name.clone()),
+        name: name.clone(),
+        initial: text(value, "initial"),
+        avatar_color: color(value),
+        checked: boolean(value, "checked"),
+        locked: boolean(value, "locked"),
+        is_self: boolean(value, "is_self"),
+    }
+}
+
+fn staged_person(value: &Value) -> StagedPersonItem {
+    StagedPersonItem {
+        id: text(value, "id"),
+        name: text(value, "name"),
+        initial: text(value, "initial"),
+        avatar_color: color(value),
+        checked: boolean(value, "checked"),
+        edit_label: text(value, "edit_label"),
+    }
+}
+
+fn settings_member(value: &Value) -> SettingsMemberItem {
+    SettingsMemberItem {
+        id: text(value, "id"),
+        name: text(value, "name"),
+        group_name: text(value, "group_name"),
+        label: text(value, "label"),
+        initial: text(value, "initial"),
+        avatar_color: color(value),
+        is_self: boolean(value, "is_self"),
+        can_remove: boolean(value, "can_remove"),
+        removal_reason: text(value, "removal_reason"),
+        removal_scope: text(value, "removal_scope"),
+        manage_label: text(value, "manage_label"),
+        remove_label: text(value, "remove_label"),
+        draft_warning: text(value, "draft_warning"),
+    }
+}
+
+fn ledger(value: &Value) -> LedgerItem {
+    let name = text(value, "name");
+    let current = boolean(value, "current");
+    let accessible_label = at(value, "accessible_label")
+        .as_str()
+        .map(SharedString::from)
+        .unwrap_or_else(|| {
+            SharedString::from(if current {
+                format!("Current group: {name}")
+            } else {
+                format!("Choose group: {name}")
+            })
+        });
+    let detail_label = at(value, "detail_label")
+        .as_str()
+        .map(SharedString::from)
+        .unwrap_or_else(|| SharedString::from(format!("{name}.")));
+    LedgerItem {
+        id: text(value, "id"),
+        name,
+        current,
+        accessible_label,
+        detail_label,
+        secondary_detail: text(value, "secondary_detail"),
+    }
+}
+
+fn expense(value: &Value) -> ExpenseItem {
+    let description = text(value, "description");
+    let meta = text(value, "meta");
+    let total = text(value, "total");
+    ExpenseItem {
+        version: text(value, "version"),
+        date: text(value, "date"),
+        payer: text(value, "payer"),
+        accessible_label: text_or(
+            value,
+            "accessible_label",
+            format!("{description}, {meta}, {total}"),
+        ),
+        description,
+        total,
+        meta,
+        share_text: text(value, "share_text"),
+        share_lent: boolean(value, "share_lent"),
+        approximate: boolean(value, "approximate"),
+    }
+}
+
+fn balance(value: &Value) -> BalanceItem {
+    BalanceItem {
+        person: text(value, "person"),
+        amount: text(value, "amount"),
+        direction: int(value, "direction"),
+        avatar_color: color(value),
+        initial: text(value, "initial"),
+    }
+}
+
+fn activity(value: &Value) -> ActivityItem {
+    let pending = boolean(value, "pending");
+    ActivityItem {
+        actor: text(value, "actor"),
+        verb: text(value, "verb"),
+        summary: text(value, "summary"),
+        text: text(value, "text"),
+        pending,
+        pending_label: text_or(
+            value,
+            "pending_label",
+            if pending {
+                "Pending".to_string()
+            } else {
+                String::new()
+            },
+        ),
+        pending_count_text: text_or(
+            value,
+            "pending_count_text",
+            if pending {
+                "1".to_string()
+            } else {
+                "0".to_string()
+            },
+        ),
+    }
+}
+
+fn choice(value: &Value) -> ChoiceItem {
+    let author = text(value, "author");
+    let time = text(value, "time");
+    let summary = text(value, "summary");
+    let amount = text(value, "amount");
+    let is_deleted = boolean(value, "is_deleted");
+    let meta_label = text_or(value, "meta_label", format!("{author}, {time}"));
+    let default_label = if is_deleted {
+        format!("{meta_label}, {summary}")
+    } else {
+        format!("{meta_label}, {summary}, {amount}")
+    };
+    ChoiceItem {
+        version: text(value, "version"),
+        author,
+        time,
+        amount,
+        summary,
+        avatar_color: color(value),
+        initial: text(value, "initial"),
+        is_deleted,
+        accessible_label: text_or(value, "accessible_label", default_label),
+        meta_label,
+    }
+}
+
+fn dispute(value: &Value) -> DisputeItem {
+    DisputeItem {
+        expense_id: text(value, "expense_id"),
+        choices: model(items(value, "choices").iter().map(choice).collect()),
+        selected: text(value, "selected"),
+        selected_is_deleted: boolean(value, "selected_is_deleted"),
+    }
+}
+
+fn custom_share(value: &Value) -> CustomShareItem {
+    let name = text(value, "name");
+    CustomShareItem {
+        entity_id: text(value, "entity_id"),
+        name: name.clone(),
+        initial: text(value, "initial"),
+        avatar_color: color(value),
+        input: text(value, "input"),
+        valid: if at(value, "valid").is_null() {
+            true
+        } else {
+            boolean(value, "valid")
+        },
+        impact: text(value, "impact"),
+        remove_label: text(value, "remove_label"),
+        field_label: text_or(value, "field_label", format!("{name} share")),
+    }
+}
+
+fn segment(value: &Value) -> SplitSegment {
+    SplitSegment {
+        avatar_color: color(value),
+        fraction: float(value, "fraction"),
+    }
+}
+
+pub(super) fn fixture(name: &str) -> AppWindow {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name);
+    let value: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let initial_sheet = text(&value, "sheet");
+    let app = AppWindow::new().unwrap();
+
+    macro_rules! string_property {
+        ($key:literal, $setter:ident) => {
+            if value.get($key).is_some() {
+                app.$setter(text(&value, $key));
+            }
+        };
+    }
+    macro_rules! int_property {
+        ($key:literal, $setter:ident) => {
+            if value.get($key).is_some() {
+                app.$setter(int(&value, $key));
+            }
+        };
+    }
+    macro_rules! bool_property {
+        ($key:literal, $setter:ident) => {
+            if value.get($key).is_some() {
+                app.$setter(boolean(&value, $key));
+            }
+        };
+    }
+
+    string_property!("page", set_page);
+    string_property!("error-text", set_error_text);
+    bool_property!("error-retry-visible", set_error_retry_visible);
+    string_property!("load-error-text", set_load_error_text);
+    string_property!("sync-error-text", set_sync_error_text);
+    string_property!("ledger-error-text", set_ledger_error_text);
+    string_property!("ledger-error-id", set_ledger_error_id);
+    string_property!("dispute-text", set_dispute_text);
+    string_property!("group-title", set_group_title);
+    if value.get("group-chooser-label").is_none() {
+        app.set_group_chooser_label(SharedString::from(format!(
+            "Choose group: {}",
+            text(&value, "group-title")
+        )));
+    } else {
+        string_property!("group-chooser-label", set_group_chooser_label);
+    }
+    if value.get("group-settings-label").is_none() {
+        app.set_group_settings_label(SharedString::from(format!(
+            "Group settings for {}. {}.",
+            text(&value, "group-title"),
+            text(&value, "participant-names")
+        )));
+    } else {
+        string_property!("group-settings-label", set_group_settings_label);
+    }
+    string_property!("participant-names", set_participant_names);
+    string_property!("selected-entity-name", set_selected_entity_name);
+    string_property!("balance-caption", set_balance_caption);
+    string_property!("balance-amount", set_balance_amount);
+    string_property!("form-description", set_form_description);
+    string_property!("form-amount", set_form_amount);
+    string_property!("form-currency", set_form_currency);
+    string_property!("form-payer", set_form_payer);
+    string_property!("form-payer-id", set_form_payer_id);
+    string_property!("editing-version", set_editing_version);
+    string_property!("save-hint", set_save_hint);
+    string_property!("editor-error", set_editor_error);
+    string_property!("split-summary", set_split_summary);
+    string_property!("running-total", set_running_total);
+    string_property!("remainder-text", set_remainder_text);
+    string_property!("last-event", set_last_event);
+    string_property!("toast", set_toast);
+    string_property!("new-member-name", set_new_member_name);
+    int_property!("tab", set_tab);
+    int_property!("pending", set_pending);
+    int_property!("balance-direction", set_balance_direction);
+    bool_property!("loading-ledger", set_loading_ledger);
+    bool_property!("has-group", set_has_group);
+    bool_property!("disputed", set_disputed);
+    bool_property!("can-resume-draft", set_can_resume_draft);
+    bool_property!("editing", set_editing);
+    bool_property!("equal-split", set_equal_split);
+    bool_property!("empty-split", set_empty_split);
+    bool_property!("save-enabled", set_save_enabled);
+    bool_property!("running-ok", set_running_ok);
+    bool_property!("remainder-ok", set_remainder_ok);
+    bool_property!("preview-valid", set_preview_valid);
+    bool_property!("assigned-ok", set_assigned_ok);
+    bool_property!("debug", set_debug);
+    bool_property!("reduced-motion", set_reduced_motion);
+    string_property!("groups-sheet-title", set_groups_sheet_title);
+    string_property!("loading-group-label", set_loading_group_label);
+    string_property!("retry-group-load-label", set_retry_group_load_label);
+    string_property!("participant-overflow", set_participant_overflow);
+    string_property!("new-group-action-label", set_new_group_action_label);
+    string_property!("recovery-retry-label", set_recovery_retry_label);
+    string_property!("recovery-operation-kind", set_recovery_operation_kind);
+    string_property!("recovery-target-id", set_recovery_target_id);
+    string_property!("recovery-entity-id", set_recovery_entity_id);
+    string_property!("recovery-change-id", set_recovery_change_id);
+    string_property!("selection-save-error", set_selection_save_error);
+    bool_property!("initial-loading", set_initial_loading);
+    string_property!("participant-overflow-label", set_participant_overflow_label);
+    string_property!("empty-expenses-text", set_empty_expenses_text);
+    string_property!("pending-label", set_pending_label);
+    string_property!("pending-count-text", set_pending_count_text);
+    string_property!("focus-target", set_focus_target);
+    int_property!("focus-generation", set_focus_generation);
+    string_property!("sheet-opener", set_sheet_opener);
+    string_property!("amount-field-label", set_amount_field_label);
+    string_property!("payer-button-label", set_payer_button_label);
+    string_property!("split-mode-button-label", set_split_mode_button_label);
+    string_property!(
+        "editor-split-accessible-label",
+        set_editor_split_accessible_label
+    );
+    string_property!("split-mode-equal-label", set_split_mode_equal_label);
+    string_property!("split-mode-custom-label", set_split_mode_custom_label);
+    string_property!("editor-split-equal-label", set_editor_split_equal_label);
+    string_property!("editor-split-custom-label", set_editor_split_custom_label);
+    bool_property!("has-groups", set_has_groups);
+    bool_property!("save-pending", set_save_pending);
+    bool_property!("write-locked", set_write_locked);
+    bool_property!("expense-action-enabled", set_expense_action_enabled);
+    bool_property!("has-new-group-draft", set_has_new_group_draft);
+    bool_property!("cancel-save-visible", set_cancel_save_visible);
+    string_property!("new-group-name", set_new_group_name);
+    bool_property!("new-group-can-create", set_new_group_can_create);
+    string_property!("new-group-name-error", set_new_group_name_error);
+    string_property!("new-group-creator-name", set_new_group_creator_name);
+    string_property!("new-group-creator-error", set_new_group_creator_error);
+    string_property!("new-group-members-error", set_new_group_members_error);
+    string_property!("new-group-person-error", set_new_group_person_error);
+    string_property!(
+        "new-group-duplicate-message",
+        set_new_group_duplicate_message
+    );
+    string_property!(
+        "new-group-duplicate-open-id",
+        set_new_group_duplicate_open_id
+    );
+    bool_property!(
+        "new-group-has-multiple-duplicates",
+        set_new_group_has_multiple_duplicates
+    );
+    string_property!("new-group-members-hint", set_new_group_members_hint);
+    string_property!("new-group-selection-hint", set_new_group_selection_hint);
+    bool_property!(
+        "new-group-person-editor-open",
+        set_new_group_person_editor_open
+    );
+    bool_property!(
+        "new-group-person-draft-active",
+        set_new_group_person_draft_active
+    );
+    string_property!(
+        "new-group-person-editing-id",
+        set_new_group_person_editing_id
+    );
+    string_property!("new-group-person-name", set_new_group_person_name);
+    bool_property!(
+        "new-group-person-can-submit",
+        set_new_group_person_can_submit
+    );
+    string_property!("new-group-person-match-id", set_new_group_person_match_id);
+    string_property!(
+        "new-group-person-match-label",
+        set_new_group_person_match_label
+    );
+    string_property!("settings-group-id", set_settings_group_id);
+    string_property!("settings-group-name", set_settings_group_name);
+    string_property!("settings-rename-value", set_settings_rename_value);
+    string_property!("settings-rename-error", set_settings_rename_error);
+    bool_property!("settings-can-rename", set_settings_can_rename);
+    bool_property!("settings-can-save-rename", set_settings_can_save_rename);
+    string_property!("settings-duplicate-message", set_settings_duplicate_message);
+    string_property!("settings-duplicate-open-id", set_settings_duplicate_open_id);
+    bool_property!(
+        "settings-has-multiple-duplicates",
+        set_settings_has_multiple_duplicates
+    );
+    string_property!("settings-members-title", set_settings_members_title);
+    string_property!("settings-add-subtitle", set_settings_add_subtitle);
+    bool_property!("rename-editor-open", set_rename_editor_open);
+    bool_property!("rename-draft-active", set_rename_draft_active);
+    string_property!("rename-group-id", set_rename_group_id);
+    string_property!("rename-draft-value", set_rename_draft_value);
+    bool_property!("add-person-editor-open", set_add_person_editor_open);
+    string_property!("add-person-group-id", set_add_person_group_id);
+    string_property!("add-person-name", set_add_person_name);
+    bool_property!("add-person-can-submit", set_add_person_can_submit);
+    string_property!("add-person-match-id", set_add_person_match_id);
+    string_property!("add-person-match-label", set_add_person_match_label);
+    string_property!("add-person-error", set_add_person_error);
+    string_property!("add-person-consequence", set_add_person_consequence);
+    string_property!("add-person-search", set_add_person_search);
+    string_property!("add-person-no-match", set_add_person_no_match);
+    string_property!("add-person-empty", set_add_person_empty);
+    int_property!("addable-people-count", set_addable_people_count);
+    if value.get("home-scroll-offset").is_some() {
+        app.set_home_scroll_offset(float(&value, "home-scroll-offset") as _);
+    }
+    if value.get("new-group-scroll-offset").is_some() {
+        app.set_new_group_scroll_offset(float(&value, "new-group-scroll-offset") as _);
+    }
+    if value.get("settings-scroll-offset").is_some() {
+        app.set_settings_scroll_offset(float(&value, "settings-scroll-offset") as _);
+    }
+    if value.get("keyboard-height").is_some() {
+        app.set_keyboard_height(float(&value, "keyboard-height") as _);
+    }
+    if value.get("entities").is_some() {
+        app.set_entities(model(
+            items(&value, "entities").iter().map(entity).collect(),
+        ));
+    }
+    if value.get("ledgers").is_some() {
+        app.set_ledgers(model(items(&value, "ledgers").iter().map(ledger).collect()));
+    }
+    if value.get("participants").is_some() {
+        app.set_participants(model(
+            items(&value, "participants")
+                .iter()
+                .map(participant)
+                .collect(),
+        ));
+    }
+    if value.get("new-group-participants").is_some() {
+        app.set_new_group_participants(model(
+            items(&value, "new-group-participants")
+                .iter()
+                .map(new_group_participant)
+                .collect(),
+        ));
+    }
+    if value.get("staged-people").is_some() {
+        app.set_staged_people(model(
+            items(&value, "staged-people")
+                .iter()
+                .map(staged_person)
+                .collect(),
+        ));
+    }
+    if value.get("settings-members").is_some() {
+        app.set_settings_members(model(
+            items(&value, "settings-members")
+                .iter()
+                .map(settings_member)
+                .collect(),
+        ));
+    }
+    if value.get("past-members").is_some() {
+        app.set_past_members(model(
+            items(&value, "past-members").iter().map(entity).collect(),
+        ));
+    }
+    if value.get("addable-people").is_some() {
+        app.set_addable_people(model(
+            items(&value, "addable-people").iter().map(entity).collect(),
+        ));
+    }
+    if value.get("selected-member").is_some() {
+        app.set_selected_member(settings_member(at(&value, "selected-member")));
+    }
+    if value.get("expenses").is_some() {
+        app.set_expenses(model(
+            items(&value, "expenses").iter().map(expense).collect(),
+        ));
+    }
+    if value.get("balances").is_some() {
+        app.set_balances(model(
+            items(&value, "balances").iter().map(balance).collect(),
+        ));
+    }
+    if value.get("history").is_some() {
+        app.set_history(model(
+            items(&value, "history").iter().map(activity).collect(),
+        ));
+    }
+    if value.get("disputes").is_some() {
+        app.set_disputes(model(
+            items(&value, "disputes").iter().map(dispute).collect(),
+        ));
+    }
+    if value.get("review-disputes").is_some() {
+        app.set_review_disputes(model(
+            items(&value, "review-disputes")
+                .iter()
+                .map(dispute)
+                .collect(),
+        ));
+    }
+    if value.get("payer-options").is_some() {
+        let options = model(
+            items(&value, "payer-options")
+                .iter()
+                .map(participant)
+                .collect(),
+        );
+        for (index, raw) in items(&value, "payer-options").iter().enumerate() {
+            if at(raw, "accessible_label").is_null() {
+                let mut option = options.row_data(index).unwrap();
+                option.accessible_label = SharedString::from(format!("Payer {}", option.name));
+                options.set_row_data(index, option);
+            }
+        }
+        app.set_payer_options(options);
+    }
+    if value.get("equal-participants").is_some() {
+        app.set_equal_participants(model(
+            items(&value, "equal-participants")
+                .iter()
+                .map(participant)
+                .collect(),
+        ));
+    }
+    if value.get("custom-shares").is_some() {
+        app.set_custom_shares(model(
+            items(&value, "custom-shares")
+                .iter()
+                .map(custom_share)
+                .collect(),
+        ));
+    }
+    if value.get("split-segments").is_some() {
+        app.set_split_segments(model(
+            items(&value, "split-segments")
+                .iter()
+                .map(segment)
+                .collect(),
+        ));
+    }
+    if value.get("amount-field-label").is_none() {
+        app.set_amount_field_label(SharedString::from(format!(
+            "Amount in {}",
+            app.get_form_currency()
+        )));
+    }
+    if value.get("payer-button-label").is_none() {
+        app.set_payer_button_label(SharedString::from(format!(
+            "Paid by {}",
+            app.get_form_payer()
+        )));
+    }
+    let split_name = if app.get_equal_split() {
+        "equally"
+    } else {
+        "custom"
+    };
+    if value.get("split-mode-button-label").is_none() {
+        app.set_split_mode_button_label(SharedString::from(format!("and split {split_name}")));
+    }
+    if value.get("editor-split-accessible-label").is_none() {
+        app.set_editor_split_accessible_label(SharedString::from(format!(
+            "Paid by {} and split {}",
+            app.get_form_payer(),
+            split_name
+        )));
+    }
+    if value.get("split-mode-equal-label").is_none() {
+        app.set_split_mode_equal_label("and split equally".into());
+    }
+    if value.get("split-mode-custom-label").is_none() {
+        app.set_split_mode_custom_label("and split custom".into());
+    }
+    if value.get("editor-split-equal-label").is_none() {
+        app.set_editor_split_equal_label(SharedString::from(format!(
+            "Paid by {} and split equally",
+            app.get_form_payer()
+        )));
+    }
+    if value.get("editor-split-custom-label").is_none() {
+        app.set_editor_split_custom_label(SharedString::from(format!(
+            "Paid by {} and split custom",
+            app.get_form_payer()
+        )));
+    }
+    if value.get("pending-label").is_none() {
+        app.set_pending_label(SharedString::from(format!("{} pending", app.get_pending())));
+    }
+    if value.get("pending-count-text").is_none() {
+        app.set_pending_count_text(SharedString::from(app.get_pending().to_string()));
+    }
+    app.show().unwrap();
+    if !initial_sheet.is_empty() {
+        app.set_sheet(initial_sheet);
+    }
+    app
+}
