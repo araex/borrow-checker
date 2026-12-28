@@ -62,7 +62,7 @@
   <releases>
     <release version="0.1.0" date="2026-12-27">
       <description>
-        <p>Initial MVP: identity, ledgers, expenses with equal split, balances, manual settlements and group management. Single-device local JSON storage.</p>
+        <p>Initial MVP: identity, groups, expenses with equal and custom splits, balances, settlement plans, member management and activity history. Storage via a local JSON file or a git remote (SSH/HTTPS).</p>
       </description>
     </release>
   </releases>

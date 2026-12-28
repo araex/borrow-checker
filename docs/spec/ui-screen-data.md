@@ -20,23 +20,34 @@ model; the product uses separate queries and commands instead of one call.
   split).
 - Failed load ≠ empty. A failure is an error with Retry; the UI keeps the
   last good view. Empty is a real state with its own copy.
-- The product view model adds what the PoC hardcoded: which ledger is open,
-  who the viewer is, balances per currency ([accounting](accounting.md#exact-balances)),
-  stable history entries. Version and change IDs are opaque strings — the UI
+- The product view model adds what the PoC hardcoded: which group is open,
+  who the viewer is, balances in the group's currency ([accounting](accounting.md#exact-balances);
+  the core computes per-currency, the product VM projects one currency per
+  group — `GroupVm.currency`), stable history entries. Version and change IDs are opaque strings — the UI
   passes them back, never interprets them.
 
-## Fields (PoC-validated shape)
+## Fields
+
+The shipped view models are defined in **core/src/view.rs** — `GroupVm`,
+`EditorVm`, `DisputeVm`, `SettleVm`, `SettlementPlanVm` — and are the source
+of truth for what a screen renders. The PoC-validated shape
+(`{ "version": 2, "body": Screen }` per `send(Action)`, with `expenses[]`
+rows carrying `version`, `date`, `payer`, `participants[]`,
+`your_share { direction, amount, approximate }` and `form`) is historical.
+Shipped row shapes:
 
 | Field | Type | Meaning |
 |---|---|---|
 | `pending` | number | unsynced changes; badges the sync button |
-| `expenses[]` | row | `version` (opaque), `date`, `payer`, `description`, `total`, `participants[]`, `your_share { direction: lent\|owe, amount, approximate }`, `form` (fills the editor) |
-| `balances[]` | row | `person`, signed `amount` (`+6.00 CHF`), `direction: positive\|negative\|neutral`; absent while this ledger is disputed |
-| `history[]` | row | newest first: `actor`, `verb`, `summary`, `pending` |
-| `disputes[]` | card | `choices[]`: `version`, `author`, `time`, `amount` (null = deletion), `summary` |
+| `expenses[]` | `ExpenseRowVm` | `id`, `date_text`, `description`, `meta` ("{payer} paid, split {mode}"), `total_text`, `your_share: Option<YourShareVm { kind: lent\|owe, text, approximate }>`; no separate payer field (the shell sets `payer: ""` deliberately — slint/src/lib.rs `expense_item`), no `participants[]`, no `form` |
+| `balances[]` | `BalanceRowVm` | `member_id`, `name`, `color_index`, `amount_text` (`+6.00 EUR`), `direction: Positive\|Negative\|Neutral`; hidden while this group is disputed |
+| `history[]` | `ActivityVm` | newest first: `version` (opaque row key), `actor`, `verb`, `summary`, `text` (fully formatted row), `pending` |
+| `disputes[]` | `DisputeVm` | `expense_id`, `picked`, `choices[]` (`ChoiceVm`): `version_id`, `author_name`, `color_index`, `time_text`, `summary`, `amount_text` (null = deletion; summary is `Deleted`) |
+| editor | `EditorVm` | `amount_text`, `description`, `currency`, `payer_options`, `paid_by`, `split_mode`, `equal_participants`, `custom_shares`, `each_text`, `assigned_text`, `remainder_text`, `bar`, `can_save`, `save_hint`, `error` |
 | `error` | string \| null | dismissible banner; the form or dispute stays open |
 
-Example: `fixtures/screen.json` on `poc/ui-spec-v2` @ `11bab81`.
+PoC-era example (historical shape): `fixtures/screen.json` on
+`poc/ui-spec-v2` @ `11bab81`.
 
 ## Invariants (from the PoC tests — normative for the product)
 

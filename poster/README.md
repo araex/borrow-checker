@@ -20,11 +20,12 @@ https://events.ccc.de/congress/2026/infos/styleguide/):
 | `40c3-beamer-2048x1024.png` | 2048×1024 (2:1) PNG, type auto-fitted to fill the width |
 | `40c3-beamer.svg` / `40c3-beamer-2048x1024.svg` | vector sources (text flattened to paths, no font dependency at render time) |
 | `gen_poster.py` | generator script (edit copy/layout here) — takes `W H OUT.svg` |
-| `build/fonts/` | Jersey 10 + Hack TTFs (OFL) used to flatten the text |
+| `build/fonts/` | **not committed** (root `.gitignore` covers `build/`): the script reads the Jersey 10 + Hack TTFs (OFL) from a hardcoded absolute path (`FONTS` in `gen_poster.py`) that must be edited to point at local TTFs to regenerate |
 
 ## Regenerate
 
 ```sh
+mkdir -p build   # output dir; gitignored, not committed
 python3 gen_poster.py 1920 1080 40c3-beamer.svg
 python3 gen_poster.py 2048 1024 40c3-beamer-2048x1024.svg
 rsvg-convert -z 2 -o build/p1920-2x.png 40c3-beamer.svg        # 3840x2160 render
@@ -38,6 +39,7 @@ The layout is designed in a 1920×1080 space, uniformly scaled by
 `min(W/1920, H/1080)`, and the title additionally auto-fits the canvas width —
 so any beamer resolution works: `python3 gen_poster.py <W> <H> out.svg`.
 
-Fonts are fetched from the npm registry (`@expo-google-fonts/jersey-10`,
-`hack-font`); the 40C3 palette values are hardcoded in `gen_poster.py` from the
-official style guide.
+Fonts are **not fetched** by the script — `gen_poster.py` reads local TTFs
+(Jersey 10, Hack Regular/Bold) via fontTools from the hardcoded `FONTS` path
+and flattens the text to SVG paths; the 40C3 palette values are hardcoded in
+`gen_poster.py` from the official style guide.

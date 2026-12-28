@@ -1,5 +1,15 @@
 #!/usr/bin/env bash
 # Run the BorrowChecker Android pixel/OCR acceptance flow on emulator-5570.
+#
+# STALENESS NOTE (2026-12 docs pass): this harness predates storage format v4
+# and the group/member rename. The seed below is now generated through the real
+# Storage::commit path by slint/examples/e2e_seed.rs (format v4, fixed UUIDs,
+# verified via the app's cold-start load), and a backend app-state config.json
+# is seeded so the app opens the JSON backend directly instead of booting to
+# backend-setup. scripts/e2e_pixels.py reads state through that example's
+# `dump` subcommand. The pixel/OCR coordinates and the dispute/management
+# steps (h, j-p) are UNVERIFIED against the current UI and partly encode the
+# retired entity/ledger model — see the header of scripts/e2e_pixels.py.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -11,14 +21,16 @@ PACKAGE=dev.borrowchecker.poc
 ACTIVITY=android.app.NativeActivity
 APK="$PWD/android/app/build/outputs/apk/debug/app-debug.apk"
 SHOTS="$PWD/docs/e2e-shots"
-# This Android build resolves temp_dir to the app cache on the supplied AVD.
-# The legacy /data/local/tmp copy is also seeded to make the path divergence
-# explicit; all assertions read the observed, authoritative file.
+# The app-state config points explicitly at this state file, so the state
+# location does not depend on the app's env resolution. On the supplied AVD
+# the app's temp_dir resolves to the app cache (observed with the format-1
+# harness); the config itself is seeded at both candidate locations below.
 STATE_PATH="${BC_STATE_PATH:-/data/user/0/$PACKAGE/cache/borrowchecker/state.json}"
-LEGACY_STATE_PATH=/data/local/tmp/borrowchecker/state.json
 STATE_DIR=${STATE_PATH%/*}
 APP_CACHE_DIR=${STATE_DIR%/*}
-LEGACY_STATE_DIR=${LEGACY_STATE_PATH%/*}
+# Candidate app_state_path() locations on device: temp_dir fallback (app cache
+# on the supplied AVD) and the /data/local/tmp fallback.
+CONFIG_PATHS=("$APP_CACHE_DIR/borrowchecker/config.json" "/data/local/tmp/borrowchecker/config.json")
 export BC_TEMP_DIR="$SHOTS"
 mkdir -p "$SHOTS"
 rm -f "$SHOTS"/*.png "$SHOTS/e2e-log.txt"
@@ -45,100 +57,39 @@ test -f "$APK" || { echo "FAIL APK missing: $APK"; exit 1; }
 printf '==> clean\n'
 adb_cmd shell am force-stop "$PACKAGE" || true
 adb_cmd shell pm clear "$PACKAGE" || true
-root_shell "rm -rf $STATE_DIR $LEGACY_STATE_DIR"
+root_shell "rm -rf $STATE_DIR /data/local/tmp/borrowchecker"
 
-printf '==> seed %s and %s\n' "$STATE_PATH" "$LEGACY_STATE_PATH"
+printf '==> build seed generator\n'
+# Built once here so the pixel script's per-read `cargo run --example
+# e2e_seed -- dump` invocations are instant.
+cargo build --example e2e_seed
+
+printf '==> seed %s (format v4) and app-state config\n' "$STATE_PATH"
 APP_UID=$(adb_cmd shell pm list packages -U | tr -d '\r' | awk -v prefix="package:$PACKAGE uid:" 'index($0, prefix) == 1 {print substr($0, length(prefix) + 1)}')
 test -n "$APP_UID" || { echo "FAIL could not determine $PACKAGE UID"; exit 1; }
 APP_GID=$((APP_UID + 10000))
 # pm clear can remove the whole cache parent. mkdir -p as root would otherwise
 # create that parent as root:root, which installd rejects on the upgrade.
 root_shell "mkdir -p $APP_CACHE_DIR && chown $APP_UID:$APP_GID $APP_CACHE_DIR && chmod 2771 $APP_CACHE_DIR"
-python3 - "$SEED_FILE" <<'PY'
-import json
-import sys
+# Generate the seed through the real commit path (fixed UUIDs matching
+# e2e_pixels.py); the generator verifies it via the app's cold-start load and
+# fails loudly if the document does not materialize the expected model.
+cargo run --quiet --example e2e_seed -- gen "$SEED_FILE"
 
-ANA = "11111111-1111-4111-8111-111111111111"
-BO = "22222222-2222-4222-8222-222222222222"
-TRIP = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
-OTHER = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
-EXPENSE = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
-EVENT = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
-
-expense = {
-    "id": EXPENSE,
-    "ledger_id": TRIP,
-    "description": "Lunch",
-    "paid_by": ANA,
-    "amount": "12.00",
-    "currency": "EUR",
-    "datetime": "2026-12-25T12:53:00Z",
-    "splits": [
-        {"entity_id": ANA, "kind": {"Ratio": {"numerator": "1", "denominator": "2"}}},
-        {"entity_id": BO, "kind": {"Ratio": {"numerator": "1", "denominator": "2"}}},
-    ],
-    "split_mode": "Equal",
-}
-model = {
-    "version": 1,
-    "entities": [
-        {"id": ANA, "display_name": "Ana", "removed": False},
-        {"id": BO, "display_name": "Bo", "removed": False},
-    ],
-    "ledgers": [
-        {"id": TRIP, "display_name": "Trip", "participants": [ANA, BO]},
-        {"id": OTHER, "display_name": "Other", "participants": [ANA, BO]},
-    ],
-    "expenses": [expense],
-    "settlements": [],
-    "last_event": {},
-    "session": {
-        "screen": "GroupDetail",
-        "selected_entity": ANA,
-        "current_ledger": TRIP,
-        "editing_expense": None,
-        "draft": {
-            "description": "",
-            "amount_text": "",
-            "currency": "EUR",
-            "datetime_text": "",
-            "paid_by": None,
-            "split_mode": "Equal",
-            "split_among": [],
-            "custom": [],
-            "error": None,
-        },
-        "settle": {"from": None, "to": None, "amount_text": "", "error": None},
-        "new_ledger": {"name": "", "participants": []},
-    },
-}
-# HistoryEntry.event_type is the dotted domain name. DomainEvent's Serde
-# internally-tagged payload uses the Rust variant name (verified in domain.rs).
-document = {
-    "format_version": 1,
-    "version": 1,
-    "changes": [],
-    "history": [{
-        "id": EVENT,
-        "event_type": "expense.created",
-        "at": "2026-12-25T12:53:00Z",
-        "by": ANA,
-        "previous": [],
-        "payload": {"type": "ExpenseCreated", "payload": {"expense": expense}},
-    }],
-    "state": model,
-}
-with open(sys.argv[1], "w") as output:
-    json.dump(document, output)
-PY
-
-for path in "$STATE_PATH" "$LEGACY_STATE_PATH"; do
-    dir=${path%/*}
-    adb_cmd shell "su 0 sh -c 'mkdir -p $dir && cat > $path && chmod 777 $dir && chmod 666 $path'" < "$SEED_FILE"
+# Backend selection: missing/invalid app-state boots the app to backend-setup.
+# Seed a JSON-backend config pointing explicitly at the state file above, at
+# both candidate app_state_path() locations (identical content).
+CONFIG_JSON=$(printf '{"backend":"json","backend_config":{"path":"%s"}}' "$STATE_PATH")
+for config_path in "${CONFIG_PATHS[@]}"; do
+    adb_cmd shell "su 0 sh -c 'mkdir -p ${config_path%/*} && cat > $config_path && chmod 777 ${config_path%/*} && chmod 666 $config_path'" <<< "$CONFIG_JSON"
 done
+adb_cmd shell "su 0 sh -c 'mkdir -p $STATE_DIR && cat > $STATE_PATH && chmod 777 $STATE_DIR && chmod 666 $STATE_PATH'" < "$SEED_FILE"
 # installd validates ownership even for an upgrade. Root-created seed files
 # must belong to the app or install -r removes the seeded data directory.
-root_shell "chown -R $APP_UID:$APP_GID $STATE_DIR && chown -R $APP_UID:$APP_UID $LEGACY_STATE_DIR"
+root_shell "chown -R $APP_UID:$APP_GID $STATE_DIR"
+for config_path in "${CONFIG_PATHS[@]}"; do
+    root_shell "chown -R $APP_UID:$APP_UID ${config_path%/*}"
+done
 root_shell "stat -c %n:%u:%g:%a $APP_CACHE_DIR $STATE_DIR $STATE_PATH"
 
 printf '==> install %s\n' "$APK"

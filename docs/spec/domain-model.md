@@ -34,7 +34,8 @@ A person in one group. The same human appearing in two groups is two member
 records; there is no shared people directory across groups.
 
 - `id`: UUID
-- `display_name`: string — non-empty, unique within the group
+- `display_name`: string — non-empty; duplicate names are allowed within the
+  group, records are distinguished by member UUID
 - `removed`: boolean — a tombstone. A removed member stays in the group so past
   expenses and settlements keep resolving to its recorded name; it cannot be used
   in new writes.

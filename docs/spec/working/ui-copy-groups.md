@@ -10,7 +10,7 @@ Working companion to `group-management-design.md` §8–§10. The host formats n
 - `Only selected new people are saved when you create the group.`
 - `Save or cancel the open name editor before creating the group.`
 - `A group named {name} already exists.` · `Open existing group`
-- `Enter a group name.` · `Select at least one member.`
+- `Enter a group name.` · `Select at least one participant.`
 
 ## People and membership
 
@@ -18,15 +18,12 @@ Working companion to `group-management-design.md` §8–§10. The host formats n
 - `1 member` / `{n} members` · `+{n}` · `1 more member` / `{n} more members`
 - `{name} (you)` · `Add member` · `New member` · `Edit name` · `Search people` · `Name`
 - `Add someone to {group}.`
-- `This adds a new person to {group}. You can add them to other groups later.`
-- `This adds {name} to {group}. You can add them to other groups later.`
-- `Select {name}` · `Add {name} to {group}` · `Manage {name}`
+- `Manage {name}`
 - `Remove from group` · `Remove {name} from {group}` · `Edit name for {name}`
 - `This removes {name} from {group} only.`
 - `You'll need to update an unfinished expense.`
-- `Enter a name.` · `{name} already exists. Choose them from the list.`
-- `{name} is already in this group.` · `{name} is already selected.`
-- `{name} belonged to a removed person. Choose another name.`
+- `Enter a name.`
+- Duplicate member names are allowed (members are distinguished by UUID, never by name), so there is no member-name-uniqueness copy. Group names remain unique: `A group named {name} already exists.`
 - `You can't remove yourself from this group.` · `A group needs at least one active member.`
 - `{name} is included in an expense in this group.` · `{name} is included in a settlement in this group.`
 - `Resolve the open conflict before removing members.`
@@ -38,17 +35,17 @@ Working companion to `group-management-design.md` §8–§10. The host formats n
 ## States and recovery
 
 - `No groups yet.` · `Create a group to start sharing expenses.`
-- `Choose a group to see its expenses.` · `No expenses yet.` · `No expenses yet — tap + to add one`
+- `Choose a group to see its expenses.` · `No expenses yet.` · `No expenses yet. Tap + to add one.`
 - `No activity yet.` · `Loading…` · `Loading group…` · `Saving…`
 - `Something went wrong. Try again.` · `Couldn't open {group}. Try again.`
 - `Opened {group}, but couldn't save your selection. Try again.`
-- `Couldn't save locally — the change wasn't saved. Try again.`
+- `Couldn't save locally. The change wasn't saved. Try again.`
 - `Checking whether your change was saved…`
 - `Couldn't check whether your change was saved.`
 - `Saved data changed. Review your changes and try again.`
 - `Couldn't refresh saved data. Try again.`
 - `Balances are hidden while a conflict is open`
-- `Back` · `Cancel` · `Close` · `Retry` · `Dismiss error` · `Review split`
+- `Back` · `Cancel` · `Close` · `Retry` · `Dismiss error`
 
 ## Accessibility and acknowledged status
 

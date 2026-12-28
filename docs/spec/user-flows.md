@@ -7,13 +7,16 @@ apply throughout.
 
 ## Flow 1 — Onboarding / open a storage
 
-Enter a storage URL or scan a QR code. Open and validate the storage, list the
-dataset's groups, then pick a group or create a new one and show identity
-selection within it. Git uses the device's SSH key to clone the repository.
+Enter a storage URL on the backend-setup page (scanning a QR code is a
+target, not implemented — see Flow 9). Open and validate the storage, list
+the dataset's groups, then pick a group or create a new one and show identity
+selection within it. Git remotes authenticate with the SSH key entered at
+backend setup (key contents plus passphrase) or an HTTPS token — not the
+device's own SSH setup.
 
-If access fails or storage is invalid, stay on onboarding. Only a
-successful open emits `storage.opened` locally. An empty but valid dataset
-offers group creation.
+If access fails or storage is invalid, stay on backend-setup. Only a
+successful open emits `BackendOpened`. An empty but valid dataset offers
+group creation.
 
 <details>
 <summary>Sequence diagram</summary>
@@ -24,18 +27,18 @@ sequenceDiagram
     participant UI as App UI
     participant C as Core
     participant B as Backend (git)
-    U->>UI: enter/scan storage URL
-    UI->>C: OpenStorage { remote_url }
-    C->>B: clone + load dataset groups
+    U->>UI: enter storage URL
+    UI->>C: SubmitBackendSetup
+    C->>B: Effect::OpenBackend — clone + load dataset groups
     alt clone/validation fails
         B-->>C: error
-        C-->>UI: notify error
+        C-->>UI: BackendOpened { ok: false, error }
     else ok
         B-->>C: loaded dataset
-        C->>C: storage.opened (local)
+        C-->>UI: BackendOpened { ok: true }
         C-->>UI: render group list
         U->>UI: pick group / new group
-        UI->>C: select or create group
+        UI->>C: SwitchGroup / CreateGroup
         C-->>UI: render member selection
     end
 ```
@@ -47,8 +50,11 @@ sequenceDiagram
 ## Flow 2 — Pick or create your identity
 
 In the chosen group, pick a member to sign in as on this device
-(`member.selected`), or enter a new name. Reject empty and duplicate names
-inline. After saving `member.added`, select the new member automatically.
+(`SelectIdentity`), or enter a new name (`AddMember`). Only empty names are
+rejected inline ("Enter a name."); duplicate member names are allowed —
+identity is the member UUID, never the name. Saving an `AddMember` does not
+select the new member: the acknowledgement only announces "{name} was added
+to {group}." (only `CreateGroup` selects the creator automatically).
 Identity is selected per group: the same device can act as a different member
 in each group.
 
@@ -63,18 +69,17 @@ sequenceDiagram
     participant B as Backend
     U->>UI: tap member / type new name
     alt existing member
-        UI->>C: member.selected { group_id, member_id }
+        UI->>C: SelectIdentity { group_id, member_id }
         C-->>UI: render main view
     else new name
-        UI->>C: AddMember { group_id, display_name }
-        C->>C: check name non-empty and unique in group
+        UI->>C: AddMember { group_id, name }
+        C->>C: check name non-empty (duplicates allowed)
         alt invalid
             C-->>UI: notify error
         else ok
             C->>B: persist change and history
             B-->>C: saved locally
-            C->>C: member.selected (local)
-            C-->>UI: render main view
+            C-->>UI: announce "{name} was added to {group}."
         end
     end
 ```
@@ -86,8 +91,11 @@ sequenceDiagram
 ## Flow 3 — Manage group and members
 
 In group settings, rename the group (`group.renamed`), rename a member
-(`member.renamed`) or remove one (`member.removed`). Reject duplicate group and
-member names and removal of your own identity. Removed members stay as
+(`member.renamed`) or remove one (`member.removed`). Duplicate group names
+are rejected ("A group named {name} already exists."); duplicate member names
+are allowed. Removal of your own identity is rejected
+(`RemoveBlockReason::SelfMember`), along with other block reasons
+(core/src/validation.rs `remove_block_reason`). Removed members stay as
 tombstones, identifiable in past expenses and settlements.
 
 <details>
@@ -117,8 +125,11 @@ sequenceDiagram
 
 ## Flow 4 — Create / edit / delete an expense
 
-Tap **+** or open an expense. Enter the description, amount, currency, time,
-payer and [splits](accounting.md#allocating-shares). An edit replaces the full
+Tap **+** or open an expense. Enter the description, amount, payer and
+[splits](accounting.md#allocating-shares). Currency and time inputs are a
+target — the shipped editor has none (`SetDraftCurrency`/`SetDraftDatetime`
+events exist in the core without UI; EUR is the only supported currency).
+An edit replaces the full
 expense. Deleting removes it from balances and keeps its history.
 
 Save locally and refresh the group. Show validation errors inline and keep the
@@ -136,7 +147,7 @@ sequenceDiagram
     participant C as Core
     participant B as Backend
     U->>UI: fill expense form, tap +
-    UI->>C: CreateExpense { change_id, expense }
+    UI->>C: SubmitExpense (delete: DeleteExpense(expense_id))
     C->>C: validate payload
     alt invalid
         C-->>UI: notify error (no event)
@@ -154,10 +165,10 @@ sequenceDiagram
 ## Flow 5 — Browse groups and switch between them
 
 Open the groups sheet to see every group in the opened storage. Select a group
-to load its expenses (`group.switched`, local). For a new group, choose a name
-and the initial members. Save `group.created` before switching — one atomic
-change holding `group.created` plus the `member.added` events for the creator
-and initial members.
+to load its expenses (`SwitchGroup`). For a new group, choose a name
+and the initial members. `CreateGroup` saves one atomic change holding
+`group.created` plus the `member.added` events for the creator
+and initial members, then switches to it.
 
 Group settings also support `group.renamed`, `member.added`, `member.renamed`
 and `member.removed`.
@@ -173,13 +184,12 @@ sequenceDiagram
     participant B as Backend
     U->>UI: tap group / "new group"
     alt switch
-        UI->>C: group.switched { group_id }
+        UI->>C: SwitchGroup(group_id)
         C-->>UI: render group
     else new group
-        UI->>C: CreateGroup { change_id, group }
+        UI->>C: CreateGroup
         C->>B: persist change and history
         B-->>C: saved locally
-        C->>C: group.switched (local)
         C-->>UI: render new group
     end
 ```
@@ -202,7 +212,7 @@ data unchanged.
 sequenceDiagram
     participant UI as App UI
     participant C as Core
-    UI->>C: group.switched { group_id }
+    UI->>C: SwitchGroup(group_id)
     alt disputed expense
         C-->>UI: show expenses and conflict review link
     else no disputes
@@ -217,13 +227,27 @@ sequenceDiagram
 
 ## Flow 7 — Settle up
 
-1. Open **Settle** in a group to find the [fewest payments](features.md#settlement-optimization)
-   per currency. Resolve any disputed expenses first.
-2. Choose all or part of a debt. For [conversion](accounting.md#converted-payments),
-   confirm the debt cleared, payment and rate. A fallback rate needs explicit approval.
+1. Open **Settle** in a group (the settle sheet) to find the
+   [fewest payments](features.md#settlement-optimization)
+   per currency (`ProposeSettlementPlan`). Resolve any disputed expenses first.
+2. Choose all or part of a debt. **Target, not implemented:** paying in
+   another currency — [conversion](accounting.md#converted-payments),
+   confirming the debt cleared, payment and rate, and fallback-rate approval.
+   No FX effect exists; `SUPPORTED_CURRENCIES` is `["EUR"]` and
+   `Settlement::same_currency` (core/src/domain.rs) is the only shape the UI
+   emits. Choosing part of a debt manually (`SetSettleFrom`/`SetSettleTo`/
+   `SetSettleAmount` + `RecordSettlement`) exists in the core but has no
+   shipped UI; the settle sheet is plan-based.
 3. Confirm payment. Recheck for disputes and refresh if one appeared. Otherwise
    validate the [settlement](domain-model.md#settlement), save `settlement.recorded`
    and update balances. Invalid payments leave the group unchanged.
+
+In the shipped UI, "Record payments" (`RecordSettlementPlan`) persists every
+transfer in the proposed plan as Settlement records in one atomic batch. If a
+currency has more than 32 nonzero payable balances, the plan fails with a
+per-currency error shown in the settle sheet (core/src/settlement.rs
+`MAX_MEMBERS` = 32, `PlanError::TooManyMembers`); there is no "warn about
+search time" prompt.
 
 <details>
 <summary>Sequence diagram</summary>
@@ -234,37 +258,18 @@ sequenceDiagram
     participant UI as App UI
     participant C as Core
     participant B as Backend
-    participant FX as FX API
     U->>UI: open Settle
     break known expense conflict
         UI-->>U: direct to conflict review
     end
-    UI->>C: request suggestions for a currency
-    opt more than 16 nonzero payable balances
-        C-->>UI: warn about search time
-        U->>UI: continue or skip
-        UI->>C: report choice
-    end
-    break skipped
-        C-->>UI: keep balances available
+    UI->>C: ProposeSettlementPlan
+    break more than 32 nonzero balances in a currency, stale or cancelled
+        C-->>UI: per-currency error in the settle sheet; balances retained
     end
     C->>C: find fewest transfers
-    break cancelled, stale or insufficient resources
-        C-->>UI: explain and retain current balances
-    end
-    C-->>UI: render optimal payments
-    U->>UI: select amount to clear
-    opt pay in another currency
-        UI->>C: request conversion
-        opt no user-supplied rate
-            C->>FX: fetch_fx_rates
-            FX-->>C: rate or lookup failure
-        end
-        C-->>UI: show both amounts and rate, flag any estimate
-        U->>UI: confirm agreed rate or revise quote
-    end
-    U->>UI: confirm actual payment
-    UI->>C: RecordSettlement { settlement }
+    C-->>UI: render proposed payments
+    U->>UI: confirm payments
+    UI->>C: RecordSettlementPlan (all transfers, one atomic batch)
     break conflict appeared
         C-->>UI: refresh and request conflict review
     end
@@ -272,6 +277,9 @@ sequenceDiagram
     B-->>C: saved locally
     C-->>UI: render updated balances
 ```
+
+Target (not implemented): pay in another currency — `fetch_fx_rates`, show
+both amounts and the rate, flag any estimate, confirm the agreed rate.
 
 </details>
 
@@ -287,7 +295,7 @@ Refresh manually, at startup or when switching groups.
    review, per group.
 3. Push pending changes once every conflict is resolved locally
    (resolve-before-push); a conflict that appears between resolving and pushing
-   aborts the push. Report the outcome locally through `data.synced`.
+   aborts the push. Report the outcome locally through `Synced`.
 
 If offline or authentication fails, notify the user and keep pending changes. A
 remote bound to a different dataset is rejected.
@@ -302,14 +310,13 @@ sequenceDiagram
     participant C as Core
     participant B as Backend
     U->>UI: pull to refresh
-    UI->>C: sync
+    UI->>C: Sync
     C->>B: pull
     B-->>C: remote changes?
     C->>C: combine histories and identify conflicts
     C->>B: push queued events
     B-->>C: push result
-    C->>C: data.synced (local)
-    C-->>UI: render / notify
+    C-->>UI: Synced (report)
 ```
 
 </details>
@@ -318,14 +325,18 @@ sequenceDiagram
 
 ## Flow 9 — Settings, export / import config
 
-Settings show identity (per group), storage URL, groups, members and the public
-SSH key.
+The shipped settings UI is the group-settings page (identity per group,
+groups, members) plus the backend-setup page, reached via "Storage settings".
+Displaying the storage URL and the public SSH key, and the QR export/import
+below, are **target, not implemented** — no such UI or events exist (the
+shell has only debug `testing::` export/import/backup/restore hooks, not
+product flows).
 
-- **Export** the storage URL and keys as a QR code (`config.exported`).
+- **Export** the storage URL and keys as a QR code (`config.exported`) — target.
 - **Import** a valid code (`config.imported`) and open the storage via Flow 1.
-  Reject malformed codes. Opening requires a connection.
+  Reject malformed codes. Opening requires a connection. — target.
 - **Reset** clears the local identity in the current group and returns to member
-  selection (`identity.reset`).
+  selection (`ResetIdentity`) — implemented.
 
 These events stay on the device.
 
@@ -338,15 +349,15 @@ sequenceDiagram
     participant UI as App UI
     participant C as Core
     U->>UI: export QR / scan QR / reset
-    alt export
+    alt export (target)
         C->>C: read config + ssh keys
         C->>C: config.exported (local)
         C-->>UI: show_qr
-    else import
+    else import (target)
         UI->>C: scan_qr → config.imported (local)
         C->>C: open storage (Flow 1)
     else reset
-        C->>C: identity.reset (local)
+        UI->>C: ResetIdentity { group_id }
         C-->>UI: render member selection
     end
 ```
@@ -357,8 +368,12 @@ sequenceDiagram
 
 ## Flow 10 — Inspect history
 
-Open dataset, group or record history. Select a change to see who made it,
-when and what changed. Follow corrections without affecting the group.
+Open the dataset history (`LoadHistory`; the `ReadHistoryOperation` it
+triggers is dataset-wide — there is no per-group or per-record scope).
+**Target, not implemented:** selecting a change to see who made it, when and
+what changed — no detail UI exists; the Activity tab renders rows only
+(slint/ui/app.slint, core/src/view.rs `activity_entries`). Follow corrections
+without affecting the group.
 
 Show local entries while offline and flag pending sync. Distinguish an empty
 history from one that failed to load.
@@ -371,11 +386,11 @@ sequenceDiagram
     participant UI as App UI
     participant C as Core
     participant B as Backend
-    UI->>C: ReadHistory(scope)
-    C->>B: read_history(scope)
+    UI->>C: LoadHistory
+    C->>B: ReadHistoryOperation (dataset-wide)
     alt available
         B-->>C: entries
-        C-->>UI: render history
+        C-->>UI: HistoryLoaded — render history rows
     else unavailable
         B-->>C: error
         C-->>UI: notify and offer retry
@@ -406,7 +421,8 @@ sequenceDiagram
     participant C as Core
     participant B as Backend
     U->>UI: review versions and confirm outcome
-    UI->>C: ResolveExpense(change_id, expense_id, reviewed_ids, outcome)
+    UI->>C: PickDisputeVersion { expense_id, version_id }
+    Note over UI,C: confirm with ResolveKeepVersion { expense_id, version_id }, ResolveDeleteExpense { expense_id }, or ReviseDisputedVersion { expense_id, version_id }
     C->>C: validate outcome
     C->>B: persist change and history if versions still match
     alt versions changed

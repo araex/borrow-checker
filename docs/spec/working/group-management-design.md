@@ -3,14 +3,25 @@
 **Design proposal · Android-first · Slint · Local-only MVP**
 
 > Status: DRAFT v3.1 — SOLID (confirmed by Sol + Astra final passes, 2026-12-26). Nits folded in.
-> v1/v2 superseded; see git history. Proposed behavior, not implemented functionality.
+> v1/v2 superseded; see git history. **As-built status: most of this design is now
+> implemented** — `Screen::GroupNew`/`Screen::GroupSettings` (`core/src/domain.rs:387-388`,
+> wired in `slint/src/lib.rs:83-84`), `NewGroupDraft`/`StagedPerson`
+> (`core/src/domain.rs:500-515`), atomic staged creation (`SaveStaging::Staged`,
+> `core/src/lib.rs:240-247`), `SaveState::{Idle, Saving, RetryRequired,
+> CheckingOutcome, Reconciling, IntegrityError}` (`core/src/lib.rs:174-193`),
+> `remove_block_reason` with the seven §6.2 reasons (`core/src/validation.rs:25-33`),
+> `RetrySave`/`DismissError` (`core/src/lib.rs:633, 672`), and the fixtures
+> `slint/tests/fixtures/{new_group,group_settings,groups_sheet,member_sheet_blocked}.json`
+> (plus `add_member_sheet.json`, `member_sheet_self.json`). Where the as-built
+> behavior differs from the proposal, the sections below say so; genuinely
+> remaining gaps are listed in §13.
 
 **Recommendation:** Home-first navigation, contextual member creation and membership changes that preserve financial history. A first-time user should be able to enter their name → create a group → add friends by name → start recording expenses. No directory visit, invitation flow or configuration wizard.
 
 ## 1. Design goals and changes from v2
 
 - **Start quickly.** A group needs a name and at least one member. A one-person group is valid.
-- **Manage people in context.** Offer existing people before creating new identities.
+- **Manage people in context.** Offer existing people before creating new identities. *(As built: no global people directory exists, so there is no existing-people picker — §5/§7 note the divergence.)*
 - **Protect history and drafts.** Never rewrite financial records or silently redistribute an unfinished expense.
 - **Make saving trustworthy.** Publish acknowledged changes only. Preserve inputs and provide reachable recovery.
 - **Keep Home focused.** Expenses and balances remain the everyday actions.
@@ -32,9 +43,9 @@
 
 | User-facing term | Domain concept | Meaning |
 |---|---|---|
-| **Group** | Ledger | A named collection of members, expenses, settlements and balances. |
-| **People** | Entity directory | People known to this local installation, reusable across groups. |
-| **Member** | Ledger participant | A person included in a particular group. |
+| **Group** | Group | A named collection of members, expenses, settlements and balances. |
+| **People** | Group-local member records | There is no global entity directory: members are scoped to a Group UUID and the same human in two groups is two member records (`core/src/domain.rs:5-7, 33-34`). |
+| **Member** | Member | A person included in a particular group. |
 
 **Recommend Group rather than Trip; obtain user approval before freezing copy.** The underlying group container is not a separately creatable product concept. Never expose "ledger", "entity" or "trip" in product copy, including accessibility labels and errors.
 
@@ -57,7 +68,7 @@ Onboarding — pick or create your identity
 
 Use one reusable management layout with `Screen::GroupNew` and `Screen::GroupSettings`, both in the Groups navigation area. No standalone People screen, general settings hub or new bottom navigation.
 
-**Deliberate departures:** `user-flows.md` Flow 3 global person rename/removal is deferred; Flow 5 retains ledger operations but adds contextual, atomic person creation; Flow 9 configuration, keys, transfer and reset are deferred. Unlike `ui.md`'s Groups/Friends/Activity/Me navigation, this milestone keeps Home and its existing tabs. No remote-sync controls.
+**Deliberate departures:** `user-flows.md` Flow 3 global person rename/removal is out of scope (there is no global directory, §2; group-local renaming via `RenameMember` is implemented); Flow 5 retains ledger operations but adds contextual, atomic person creation; Flow 9 configuration, keys, transfer and reset are deferred. Unlike `ui.md`'s Groups/Friends/Activity/Me navigation, this milestone keeps Home and its existing tabs. **As built, remote sync exists** (see `git-storage-adapter-design.md`), though this design adds no sync controls to these screens.
 
 ## 3. Shared visual language
 
@@ -99,7 +110,7 @@ Wireframe symbols represent existing icons and component states, not literal emo
   [ Group settings                   ]
 ```
 
-- Extend the existing selector `BottomSheet`. Whole-row targets, stable order, member summaries, explicit current-group check. Distinguish same-named groups by their members; never identify a group internally by name.
+- Extend the existing selector `BottomSheet`. Whole-row targets, stable order, member summaries, explicit current-group check. Never identify a group internally by name (as built, group names are unique, so same-named groups cannot occur).
 - `New group` is filled; `Group settings` is outlined and omitted without a current group.
 - Selecting the current group closes the sheet. Selecting another starts a generation-checked read. Keep the old title and records together until it succeeds.
 - On success display the destination with its records, open Expenses at the top and save the session selection. Distinguish read failure from selection-save failure (§9).
@@ -129,13 +140,18 @@ A full screen for naming, multiple selections and keyboard space.
 - Give staged people temporary IDs. Deselect to exclude, reselect to restore. `Edit name` reopens a staged name for correction without changing its ID or selection. Existing identities are not renamed.
 - Require `Add member` / `Save` or `Cancel` for an open name editor before creating. Never silently drop partial input.
 - Keep the entire management draft transient, outside the serialized session snapshot. Unrelated saves must not persist staged names, temporary IDs or unfinished selections.
+- **As built:** there is no existing-people picker on this screen — `NewGroupDraft` is `{ name, creator_name, staged_people, … }` (`core/src/domain.rs:512-519`); the creator and every staged person become new group-local member records in the one atomic creation change, and self is locked by construction (removal is blocked with `SelfMember`).
 - Back preserves meaningful drafts for this session. Replace `New group` with `Resume new group` on **both** empty Home and the switcher. `Discard draft` clears the staged people too.
-- Duplicate group names are advisory on creation and rename. For exactly one other match, offer `Open existing group` without losing the draft; for multiple matches use the switcher and member summaries. On name collisions, disambiguate rows with a secondary detail (creation date; fallback for same-day duplicates), never by internal ID.
+- As built, duplicate group names are **not** advisory: creation and rename
+  both refuse a name already used by another group (`core/src/lib.rs:1734-1739`
+  creation backstop; `core/src/lib.rs:3197-3207` rename backstop, which sets
+  `A group named {name} already exists.`). The view disables Submit/Save and
+  shows the duplicate warning up front.
 
 ### Creation semantics
 
 1. Validate the trimmed group name, selected active people, locked self-membership and selected staged names.
-2. Allocate permanent IDs once. Build `EntityAdded` envelopes in stable draft order, followed by `LedgerCreated` with final participant IDs.
+2. Allocate permanent IDs once. Build `GroupCreated` followed by `MemberAdded` envelopes in stable draft order (creator first) (`create_group`, `core/src/lib.rs:1758-1773`; there are no `EntityAdded`/`LedgerCreated` events — members are group-local).
 3. Persist the candidate snapshot and ordered event batch atomically under one change ID and expected version (§11). The new selected group starts with **empty in-memory expenses and settlements**; retain other groups' records on disk.
 4. Only on matching acknowledgment or verified commit publish the people and group, select it, clear the matching draft and open Home on Expenses. No second switch or independent person saves.
 5. On failure retain the complete draft and previous committed state. Recover according to §9, not by rerunning creation.
@@ -163,7 +179,13 @@ Each action saves independently; there is no screen-wide Save.
 - No balances here or in member sheets. Preserve historical names and amounts on financial surfaces.
 - During a dispute retain `DisputeBanner` and `Review conflict`. Rename and add remain available. Hide balances and block removal throughout the unresolved dispute.
 - Review opened from settings returns there on Back or acknowledged resolution, restoring group and scroll context. Home-originated review returns to Home. Failed resolution retains the dispute and recovery action; Back does not resolve it. Recompute eligibility after acknowledged resolution against the resulting records and any remaining disputes.
-- At `9a2e989`, disputes are transient test fixtures, not a durable sync/conflict implementation.
+- As built, disputes are durable, not transient fixtures: `Model.disputes` is
+  derived from the envelope DAG during replay (`core/src/lib.rs:80-84`) and
+  resolved via the persisted `DomainEvent::ExpenseResolved`
+  (`core/src/domain.rs:266-272`); only `session.fixture_disputes` are transient
+  e2e fixtures (`core/src/lib.rs:470-473`). Storage gates push on open
+  conflicts (resolve-before-push: `Fold.open_conflicts`,
+  `storage/src/lib.rs:74-78`; `storage-git/src/sync.rs:1239-1243`).
 
 ### 6.1 Member sheet and removal
 
@@ -175,13 +197,15 @@ Each action saves independently; there is no screen-wide Save.
   [ Close                             ]
 ```
 
-The scope text and explicit negative action are the confirmation; no second modal. The person remains reusable in other groups. Omit removal for self. For other blocked members disable it and show the core-provided reason as readable text, not just a disabled-control label. Never suggest settling a balance to bypass a historical reference.
+The scope text and explicit negative action are the confirmation; no second modal. Other groups are unaffected — members are group-local records (§2), so removal here touches only this group's member record. Omit removal for self. For other blocked members disable it and show the core-provided reason as readable text, not just a disabled-control label. Never suggest settling a balance to bypass a historical reference.
 
 On acknowledgment close the sheet if still open, refresh membership and announce the result. Focus the sheet heading or `Close` after the action — never the destructive `Remove from group`. If an open expense draft is affected, warn before tapping: `You'll need to update an unfinished expense.` On failure retain the saved membership and recovery context. Preserve existing no-confirm expense deletion.
 
 ### 6.2 Required core removal rule
 
-Implement one `remove_block_reason(ledger_id, entity_id)` predicate for the VM and `RemoveLedgerParticipant`. Re-evaluate at command time, in this order:
+As built: one `remove_block_reason(model, group_id, member_id)` predicate
+(`core/src/validation.rs:208-212`), shared by the VM (`Model::remove_block_reason`,
+`core/src/lib.rs:100-106`) and the `RemoveMember` command. Re-evaluated at command time, in this order:
 
 | Typed reason | Block when |
 |---|---|
@@ -210,17 +234,25 @@ Require explicit payer replacement and/or split review and correction before Sav
   [ + New member                      ]
 ```
 
-- List active people not already included, using stable IDs and whole-row targets. Tap an existing person once to add them.
-- `New member` expands the same inline `Name` editor inside the sheet. Never stack sheets. Explain that the person joins this group and can be added to other groups later.
-- For a new person persist `EntityAdded` followed by `LedgerParticipantAdded` **in one atomic change**. No separate person save, intermediate success or membership-only recovery.
+- **As built:** there is no list of existing people to pick from (no global directory, §2) — `Event::AddMember { group_id, name }` creates a new group-local member record by display name (`core/src/lib.rs:3233-3271`). Tap-to-add of an existing person is not implemented.
+- `New member` expands the same inline `Name` editor inside the sheet. Never stack sheets. Explain that the person joins this group; members are group-local (the same person in another group is a separate member record).
+- For a new person persist a `MemberAdded` envelope **in one atomic change** (as built: `Event::AddMember { group_id, name }` emits `DomainEvent::MemberAdded`, `core/src/lib.rs:3233-3271`). No separate person save, intermediate success or membership-only recovery.
 - Core owns the continuation, keyed to the original group ID, operation and draft revision. Consume the matching outcome once even if the sheet closed. Never infer identity from name or list position, change the selected identity or add to a newly selected group.
 - After acknowledgment announce the addition. Close and focus the added row if still in the originating settings flow; otherwise refresh the relevant projection without reopening the sheet or stealing focus.
 
 ### Search and name validation
 
-Show `Search people` above eight available choices. Search locally and case-insensitively; preserve selections while filtering. No match offers `New member` with the query prefilled, never automatically submitted.
+Show `Search people` above eight available choices. Search locally and case-insensitively; preserve selections while filtering. No match offers `New member` with the query prefilled, never automatically submitted. **As built:** with no global people directory there is no existing-people search; the add-member flow is name input + `AddMember` only.
 
-Trim person names and enforce exact, case-sensitive uniqueness against active people, tombstones and other staged names, excluding the staged item being edited. Offer an eligible existing person instead. Already-included and removed names have distinct explanations. Use labeled single-line fields; disable autocorrection where supported.
+Trim person names; they must be non-empty (`Enter a name.`). As built,
+duplicate person names are **allowed** — records are distinguished by member
+UUID, never by name (`core/src/validation.rs:57-65`; test
+`add_member_allows_duplicate_names_and_selects_the_creator`,
+`core/src/lib.rs:4953`), so there is no uniqueness check against active people,
+tombstones or staged names. Group names, by contrast, **are** unique: creation
+and rename both refuse a name already used by another group
+(`core/src/lib.rs:1734-1739, 3197-3207`). Use labeled single-line fields;
+disable autocorrection where supported.
 
 ## 8. Shared copy contract
 
@@ -231,24 +263,24 @@ Add these strings and §9 states to `ui-copy.md`. Use sentence case, complete tr
 | Navigation | `Groups` · `Choose group` · `New group` · `Resume new group` · `Group settings` · `Review conflict` |
 | Group form | `Group name` · `Create group` · `Rename` · `Save` · `Discard draft` |
 | Membership | `Members` · `Members ({n})` · `Past members` · `Removed` · `{name} (you)` · `Add member` · `New member` · `Edit name` · `Search people` · `Name` · `Remove from group` |
-| Common actions | `Back` · `Cancel` · `Close` · `Retry` · `Dismiss error` · `Review split` |
+| Common actions | `Back` · `Cancel` · `Close` · `Retry` · `Dismiss error` |
 | Count / overflow | `1 member` / `{n} members` · `+{n}` · `1 more member` / `{n} more members` |
 | Creation / picker | `Choose who shares expenses in this group.` · `Only selected new people are saved when you create the group.` · `Add someone to {group}.` |
-| New person consequence | `This adds a new person to {group}. You can add them to other groups later.` / `This adds {name} to {group}. You can add them to other groups later.` |
+| New person consequence | Retired as built — the old "…You can add them to other groups later." copy is dead (members are group-local, no cross-group reuse). Live add-member copy: `Add someone now or later.` · `Everyone is already in this group.` |
 | Removal scope | `This removes {name} from {group} only.` |
-| Required fields | `Enter a group name.` · `Select at least one member.` · `Enter a name.` |
+| Required fields | `Enter a group name.` · `Select at least one participant.` · `Enter a name.` |
 | Duplicate group | `A group named {name} already exists.` + `Open existing group` |
-| Existing / included / staged | `{name} already exists. Choose them from the list.` · `{name} is already in this group.` · `{name} is already selected.` |
-| Reserved name | `{name} belonged to a removed person. Choose another name.` |
+| Existing / included / staged | Retired as built — duplicate member names are allowed (UUID-distinguished), so no name-uniqueness copy exists; group names remain unique (see Duplicate group row). Live: `Everyone is already in this group.` |
+| Reserved name | Retired as built — `{name} belonged to a removed person. Choose another name.` is dead copy (duplicates allowed; removed members are group-local tombstones). |
 | Self / last member | `You can't remove yourself from this group.` / `A group needs at least one active member.` |
 | Financial references | `{name} is included in an expense in this group.` / `{name} is included in a settlement in this group.` |
 | Dispute / inactive | `Resolve the open conflict before removing members.` / `{name} is no longer an active member of this group.` |
 | Draft impact | `{name} is no longer in this group. Choose another payer.` / `{name} is no longer in this group. Review the split before saving.` |
 | Accessibility: navigation | `Choose group: {group}` · `Current group: {group}` · `{group}. {memberList}.` · `Group settings for {group}. {memberList}.` · `Retry group load` |
-| Accessibility: actions | `Manage {name}` · `Add {name} to {group}` · `Remove {name} from {group}` · `Edit name for {name}` |
+| Accessibility: actions | `Manage {name}` · `Remove {name} from {group}` · `Edit name for {name}` |
 | Acknowledged status | `{group} was created.` · `Group renamed to {group}.` · `{name} was added to {group}.` · `{name} was removed from {group}.` |
 
-Use field-level `error`, advisory `warning`, operational `ErrorBanner` and visual `StatusLine`. Provide a separate accessibility announcement path (§10). No success dialogs or raw core errors. Audit inherited window titles, fallback titles, sheets, errors and accessibility strings, including `Trip expenses`, `Trip`, `Choose ledger` and `Retry ledger load`.
+Use field-level `error`, advisory `warning`, operational `ErrorBanner` and visual `StatusLine`. Provide a separate accessibility announcement path (§10). No success dialogs or raw core errors. Audit inherited window titles, fallback titles, sheets, errors and accessibility strings, including the ledger-era `Choose ledger` / `Retry ledger load` (shipped copy is `Choose group` / `Retry group load`).
 
 ## 9. Empty, loading and error states
 
@@ -261,7 +293,7 @@ Use field-level `error`, advisory `warning`, operational `ErrorBanner` and visua
 | Everyone included / no match | `Everyone is already in this group.` / `No people match "{query}".` + `New member`. |
 | No expenses / activity | `No expenses yet — tap + to add one` / `No activity yet.` |
 | Initial load / failure | `Loading…` / `Something went wrong. Try again.` + `Retry` → `RetryLoad`. Preserve existing corruption/version-specific messages. Never flash empty Home. |
-| Switching / read failed | `Loading group…` / `Couldn't open {group}. Try again.` + `Retry` → `RetryLedgerLoad`. Keep old title and records. |
+| Switching / read failed | `Loading group…` / `Couldn't open {group}. Try again.` + `Retry` → `RetryGroupLoad`. Keep old title and records. |
 | Destination loaded; selection-save failure confirmed | `Opened {group}, but couldn't save your selection. Try again.` + `Retry`. Keep destination; retry only the session save unless reconciliation is required. |
 | Identity or management save pending | `Saving…` Lock submitted inputs, conflicting writes and duplicate attempts. A synchronous save may finish before a frame paints; correctness must not depend on visible progress. |
 | Confirmed noncommit | `Couldn't save locally — the change wasn't saved. Try again.` + `Retry` → `RetrySave` for the frozen operation. Preserve last saved state and inputs. |
@@ -289,10 +321,16 @@ On confirmed noncommit allow explicit `Cancel` to retire the frozen operation an
 
 ### Required core and storage changes
 
+As built, these are implemented in `core/src/lib.rs` / `storage/src/lib.rs`
+(e.g. acknowledgment-gated mutations via `SaveState`/`ManagementContinuation`,
+the atomic batch builder, typed outcomes, and the committed-change lookup
+`Storage::lookup_change`, `storage/src/lib.rs:404`); the list is kept as
+the design rationale.
+
 1. **Acknowledgment-gated mutations.** Stage identity pick/create, group creation, rename, add and removal separately from committed state. Onboarding retains the chosen identity or entered name until acknowledgment; creation selects the resulting person in the same change. Do not navigate or clear inputs on dispatch.
 2. **Atomic batch builder.** One immutable change ID, expected version, snapshot and ordered envelopes; one version increment per successful change. Allocate distinct envelope IDs once. Use empty `previous` on record creation; otherwise link the record's prior `last_event`. Update the candidate index per envelope and record. Membership links the group chain, not the new person's chain.
 3. **Publication.** Accept only matching outcomes. Publish acknowledged durable fields and operation-specific navigation/cleanup, guarded by target and draft revision. Preserve live transient history, disputes, review context and unrelated drafts; never replace the live model wholesale with a frozen candidate. Refresh history after acknowledgment. Preserve the current-group-only record invariant and disk merge.
-4. **Typed outcomes.** Expose `idle`, `saving`, `retry_required`, `checking_outcome`, `reconciling` and recoverable read-error states. Return operation kind, durable change ID, separate attempt ID, target ID, created IDs and authoritative storage version. Consume core-owned continuations once; ignore stale attempts, duplicate callbacks and repeated submissions.
+4. **Typed outcomes.** Expose `idle`, `saving`, `retry_required`, `checking_outcome`, `reconciling` and recoverable read-error states (as built, `SaveState` also includes `IntegrityError`, `core/src/lib.rs:186-190`). Return operation kind, durable change ID, separate attempt ID, target ID, created IDs and authoritative storage version. Consume core-owned continuations once; ignore stale attempts, duplicate callbacks and repeated submissions.
 5. **Unknown outcomes and versions.** Forward typed storage errors and returned versions instead of dropping them. Extend storage with a committed-change lookup over `changes` or equivalent indexed history, including session-only changes; envelope IDs alone are insufficient. Verify matching content. If committed, acknowledge once; if storage advanced, hydrate latest state/version before publication. If absent and version unchanged, permit identical retry. If absent and advanced or `VersionMismatch`, reload, reconcile and retire the stale candidate. Never overwrite newer data or infer success from list changes.
 6. **Recovery invariants.** Freeze the exact persisted change, including merged snapshot and envelopes, for retry; assign a fresh attempt ID per dispatch. Reconcile from authoritative storage metadata, not just serialized `Model.version`. Preserve editable intent across re-read; revalidate before a fresh submission with a new change ID. A content mismatch is an integrity error, not success.
 7. **Structured validation.** Expose typed field, reason, relevant IDs and interpolation arguments. Share §6.2's removal predicate between VM and command and project draft impacts by group, payer and split field. Core enforces repair before expense submission.
@@ -301,17 +339,19 @@ No new persisted `DomainEvent` types. New UI events, screen variants, transient 
 
 | UI action | Core event / VM contract |
 |---|---|
-| Pick / create identity | `SelectEntity(id)` / `AddEntity { display_name }`, acknowledgment-gated onboarding intent. |
+| Pick / create identity | `SelectIdentity { group_id, member_id }` / `ResetIdentity { group_id }` (there is no `AddEntity`; the identity is a group-local member record), acknowledgment-gated onboarding intent. |
 | Open management | `Navigate(Screen::GroupNew)` / `Navigate(Screen::GroupSettings)`; return to `Screen::GroupDetail`. |
-| Edit creation draft | `SetNewLedgerName` / `ToggleNewLedgerParticipant`; new transient stage, edit, select and discard events. Lock self in core. |
-| Create / rename group | Extended `CreateLedger` / `RenameLedger { ledger_id, new_display_name }`. |
-| Add new / existing person | New atomic add-person-to-group command / `AddLedgerParticipant { ledger_id, entity_id }`. |
-| Remove member | `RemoveLedgerParticipant { ledger_id, entity_id }`; typed eligibility and draft-impact projection. |
-| Review conflict | `OpenDisputeReview` with return context; preserve existing resolution guards and acknowledgment semantics. |
-| Switch group | `SwitchLedger(id)`; generation-checked `loading_ledger`, `ledger_load_error` and `RetryLedgerLoad`. |
+| Edit creation draft | `SetNewGroupName` / `SetCreatorName` / `StageNewPerson` / `EditStagedPerson` / `ToggleStagedPerson` / `CancelInlineEditor` / `DiscardGroupDraft` / `ResumeGroupDraft`; transient `session.new_group` (`NewGroupDraft`). Lock self in core. |
+| Create / rename group | `CreateGroup` / `RenameGroup { group_id, new_display_name }`. |
+| Add new / existing person | `AddMember { group_id, name }` — atomically adds a new group-local member record by display name (duplicate names allowed; identity is the fresh member UUID). |
+| Remove member | `RemoveMember { group_id, member_id }`; typed eligibility (`RemoveBlockReason`) and draft-impact projection. |
+| Review conflict | `OpenDisputeReview(expense_id)` with return context; preserve existing resolution guards and acknowledgment semantics. |
+| Switch group | `SwitchGroup(id)`; generation-checked `GroupLoaded` / `GroupLoadFailed` and `RetryGroupLoad`. |
 | Recover / dismiss | `RetrySave`, outcome-check and reconciliation events; `DismissError` never removes unresolved recovery. |
 
-Reuse `entities`, `selected_entity`, `ledgers`, `new_ledger`, `group.participants` and `group.disputed`. Exclude tombstones from active choices, not historical records. Slint owns sheet kind, filter text, focus and scroll offsets. Crux owns full-screen navigation, drafts, operation state, continuations and committed membership.
+Reuse `Model.groups`, `session.identities` (group ID → member ID),
+`session.current_group`, `session.new_group`, `group.members` and
+`Model.disputes`. Exclude tombstones from active choices, not historical records. Slint owns sheet kind, filter text, focus and scroll offsets. Crux owns full-screen navigation, drafts, operation state, continuations and committed membership.
 
 ## 12. Acceptance scenarios
 
@@ -319,8 +359,8 @@ Reuse `entities`, `selected_entity`, `ledgers`, `new_ledger`, `group.participant
 
 - First launch → identity → empty Home → create a group with yourself and two new people. Delayed or failed identity pick/create retains onboarding input and does not navigate early.
 - Back shows `Resume new group` on both entry points. Resume restores staged names, edits and selections. Unrelated saves and restart never persist staged people. Discard leaves no identities behind.
-- One-person creation succeeds; direct events cannot deselect self. Existing people are reusable; trimmed exact duplicates and tombstones are rejected, case-distinct names allowed.
-- Same-named groups remain selectable by member summary. Rename updates Home and switcher only on acknowledgment, preserving tab, scroll and expense drafts.
+- One-person creation succeeds; direct events cannot deselect self. As built, duplicate person names are allowed (identity is the member UUID, `core/src/validation.rs:57-65`); group names are unique (creation/rename backstops, `core/src/lib.rs:1734-1739, 3197-3207`).
+- Same-named groups cannot occur as built (names are unique, §5); rows are never identified internally by name. Rename updates Home and switcher only on acknowledgment, preserving tab, scroll and expense drafts.
 
 ### Persistence and recovery
 
@@ -346,9 +386,25 @@ Reuse `entities`, `selected_entity`, `ledgers`, `new_ledger`, `group.participant
 
 ## 13. Out of scope and decisions for the team
 
-**Deferred:** standalone People directory, person renaming, global `RemoveEntity` tombstoning, group deletion/archive, identity switch/reset UI and settlement UI. Global removal requires cross-group reference, outstanding-balance, settlement and conflict-resolution safety. Identity correction needs a separate follow-up.
+**Deferred / not implemented as built:** group deletion/archive (no
+`DeleteGroup`/`ArchiveGroup` event exists). A standalone People directory and
+global person removal remain out of scope by design — there is no global entity
+directory (`core/src/domain.rs:5-7`); removal is group-local tombstoning
+(`Member.removed`, `core/src/domain.rs:26-33`; `DomainEvent::MemberRemoved`,
+`core/src/domain.rs:253-255`). **Implemented since this draft** (no longer
+deferred): person renaming (`Event::RenameMember`, `core/src/lib.rs:732-736`;
+`DomainEvent::MemberRenamed`, `core/src/domain.rs:249-252`), identity
+switch/reset UI (`Event::SelectIdentity`/`ResetIdentity`, wired in
+`slint/src/lib.rs:2080, 2156`), settlement UI (settle-up sheet,
+`slint/src/lib.rs:1851-1873`) and remote sync (see
+`git-storage-adapter-design.md`). Identity correction beyond group-local rename
+needs a separate follow-up.
 
-Also deferred: remote sync, invitations, QR/URL joining, contact integration, permissions, identity merging/restoration, multiple repositories, export/import, FX, currency configuration, photos, categories and new bottom navigation.
+Also deferred: invitations, QR/URL joining, contact integration, permissions,
+identity merging/restoration, multiple repositories, export/import product UI
+(the storage-level `export_group`/`import_group`/`backup_dataset`/
+`restore_dataset` exist, `storage/src/lib.rs:423-437`), FX, currency
+configuration, photos, categories and new bottom navigation.
 
 | Decision | Recommendation |
 |---|---|
@@ -356,7 +412,7 @@ Also deferred: remote sync, invitations, QR/URL joining, contact integration, pe
 | Lock self-membership? | **Yes.** Preselect and lock self on creation; prohibit self-removal in core. |
 | Removal safety? | **Required before exposure.** Shared predicate plus explicit expense-draft repair. |
 | Global removal? | **Defer.** Local membership removal is not identity deletion. |
-| Duplicate group names? | **Advisory only.** Use member summaries and stable IDs. |
+| Duplicate group names? | **Enforced unique as built.** Creation and rename refuse duplicates (`core/src/lib.rs:1734-1739, 3197-3207`). |
 | Creation and new-person addition? | **Atomic batches.** Stage creation inputs transiently; publish only verified commits. |
 | Navigation ownership? | **Explicit Crux screens**, shared Slint layout and shell-local transient sheets. |
 

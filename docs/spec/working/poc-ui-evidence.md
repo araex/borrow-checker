@@ -4,6 +4,12 @@ Background for the [UI spec](../ui.md). The PoC branch `poc/ui-spec-v2` at
 commit `11bab81` is the reference build; its `docs/ui-shots/` and
 `docs/ui-comparison.html` are the screenshots.
 
+> **Historical note:** this is historical PoC evidence. The artifacts it
+> references — `docs/ui-shots/` and `docs/ui-comparison.html` — and the
+> Compose/iced test runs belong to retired PoC branches and are **not
+> present in this workspace**; kept for reference only. (The
+> [UI spec](../ui.md) link above is still valid.)
+
 ## What was tested
 
 - Slint, Compose and iced showing the same screen data on Android 13 emulators,

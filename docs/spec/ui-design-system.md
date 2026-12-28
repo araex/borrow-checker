@@ -45,7 +45,9 @@ One font family (Roboto on Android, system font elsewhere).
 | Body | 14 | 400 |
 | Caption / meta | 12 | 400 |
 
-On Android use sp so text follows the system font size.
+On Android, text roles are logical px rather than sp (slint/ui/theme.slint:
+Android converts logical px to physical pixels using density/160, so 48px is
+48dp); following the system font_scale remains a documented exception.
 
 ## Spacing, corners, touch targets
 
@@ -59,7 +61,13 @@ On Android use sp so text follows the system font size.
 AppBar · BalanceHeader · SegmentedControl · ExpenseRow · BalanceRow ·
 ActivityRow · Avatar · Fab · TextField · BottomSheet · SplitBar ·
 DisputeBanner · ErrorBanner · EmptyState · PendingBadge · ChoiceRow ·
-StatusLine
+StatusLine · Card · Target · Btn · Icon · LoadingSpinner · InlineNameEditor ·
+SettingsMemberRow · EnsureVisible
+
+(All defined in slint/ui/app.slint; `Target` is the touch-target base, `Btn`
+the button, `Card` the bordered surface, `EnsureVisible` scrolls a focused
+control into view, `InlineNameEditor` the inline rename field, and
+`SettingsMemberRow` a member row in group settings.)
 
 Button styles: filled (positive), negative (delete), chip. Chip selected =
 filled, unselected = outlined. Review rows use radios. Status line shows ✓ in
@@ -75,5 +83,7 @@ keyboard. Placeholders are examples, never labels.
 
 One sheet at a time. Tap the scrim, press Back, or navigate away to close.
 Content scrolls and respects safe areas including the keyboard. Closing
-returns focus to the control that opened the sheet. Sheets: "Choose payer"
-and "Choose split mode" (options: Equally, Custom).
+returns focus to the control that opened the sheet. Sheet kinds
+(slint/ui/app.slint `BottomSheet`): "Choose payer", "Choose split mode"
+(options: Equally, Custom), "Groups" (the group chooser, kind `ledger`),
+member details, "Add member", and "Settle up" (with "Record payments").

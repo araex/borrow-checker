@@ -18,74 +18,88 @@ Dark theme only in v1.
 
 ## Navigation
 
-Only the three screens marked ✓ were built and tested in the PoC:
+The shipped Slint UI has no bottom nav. Its pages (`page_for_screen` in
+slint/src/lib.rs) are: onboarding, backend-setup, home (group detail),
+group-new, group-settings, editor, and review (conflict review). The core
+states Groups/Me/Settle/Friends/Activity remain headless — they have no
+product UI. Settle-up is implemented as a sheet on home, not a page.
 
 ```mermaid
 flowchart LR
-    Nav["Bottom nav: Groups · Friends · Activity · Me"] --> Group["Group detail ✓"]
-    Nav --> Onboard["Onboarding / QR join — user-flows Flow 1"]
-    Group --> Editor["Add / edit expense ✓"]
-    Group --> Dispute["Conflict review ✓"]
-    Group --> Settle["Settle up — features"]
+    Onboard["Onboarding"] --> Setup["Backend setup"]
+    Setup --> Home["Home — group detail"]
+    Home --> GroupNew["New group"]
+    Home --> GroupSettings["Group settings"]
+    Home --> Editor["Add / edit expense"]
+    Home --> Review["Conflict review"]
+    Home --> Settle["Settle up (sheet)"]
 ```
 
-Group detail is the PoC "trip home". The header picks the ledger
-(user-flows Flow 5) — the PoC had just one. The editor also takes currency
-and time (Flow 4) — the PoC pinned one currency.
+The home header picks the group (user-flows Flow 5): a "Choose group" button
+opens the Groups sheet. Bottom sheets (slint/ui/app.slint `BottomSheet`
+kinds): payer, mode, ledger (the group chooser, titled "Groups"), member,
+add-member, and settle ("Settle up", with a "Record payments" button). The
+editor has no currency or time inputs (Flow 4): the core has
+`SetDraftCurrency`/`SetDraftDatetime` events without UI, and EUR is the only
+supported currency (core/src/validation.rs `SUPPORTED_CURRENCIES`).
 
 ## Screens
 
-### Group detail ✓
+### Group detail
 
-App bar: ledger selector, title, sync button with pending count. Then
-participant avatars, the balance for this ledger (colored by sign), and tabs
-Expenses / Balances / Activity.
+App bar: group chooser ("Choose group"), title, sync button with pending
+count. Then participant avatars, the balance for this group (colored by
+sign), and tabs Expenses / Balances / Activity.
 
 | Situation | What shows |
 |---|---|
 | Loading | Spinner. On failure: keep the last good view and show Retry. Empty is not the same as failed. |
 | Unsynced changes | Count badge on sync; "Pending" on history rows |
 | Error | Banner with the message; dismissible; screen still works |
-| Dispute open | Header shows "balances hidden" note instead of the amount; banner above the list; Balances tab shows a warning card with Review conflict. Other ledgers still work; settle-up is blocked for this ledger |
+| Dispute open | Header shows "balances hidden" note instead of the amount; banner above the list; Balances tab shows a warning card with Review conflict. Other groups still work; settle-up is blocked for this group |
 | All settled | "All settled" |
 
-- **Expenses:** rows with date, icon, description, "Ana paid · split equally",
-  total, and your share ("you lent 6.00 CHF" / "you owe 6.00 CHF"). Tap a row
-  to edit it. Empty: "No expenses yet — tap + to add one".
+- **Expenses:** rows with date, icon, description, "Ana paid, split equally",
+  total, and your share ("you lent 6.00 EUR" / "you owe 6.00 EUR"). Tap a row
+  to edit it. Empty: "No expenses yet. Tap + to add one." (or just
+  "No expenses yet." when the group has no participants yet).
 - **Balances:** one row per person, signed amount.
-- **Activity:** "Ana · added · Lunch · CHF 12 · …", newest first.
+- **Activity:** "Ana added Lunch, 12.00 EUR", newest first.
 - One + button bottom-right opens the editor.
 
-### Add / edit expense ✓
+### Add / edit expense
 
 App bar: back, title (Add/Edit expense), Save, and Delete expense in edit
-mode only. Fields: amount first — big, focused, labeled "Amount in CHF" with
-the currency prefix — then description, currency, time. Then the split
+mode only. Fields: amount first — big, focused, labeled "Amount in EUR" with
+the currency prefix — then Description. Then the split
 sentence in two phrases that wrap between phrases, never inside one:
 "Paid by [Ana ▾]" and "and split [equally ▾]". Each opens a bottom sheet.
+There are no currency or time inputs in the shipped editor.
 
-- Equal split: participant chips, split bar, "6.00 CHF each", and
-  "12.00 CHF of 12.00 CHF ✓".
+- Equal split: participant chips, split bar, "6.00 EUR each", and
+  "12.00 EUR of 12.00 EUR ✓".
 - Custom split: one share field per person, the helper line, and the live
   remainder.
-- Save is disabled only when no participant is picked. Invalid input shows an
+- Save is disabled when no participant is picked or a picked member is no
+  longer in the group (core/src/view.rs `can_save`). Invalid input shows an
   inline error and the form stays open (Flow 4).
 
-### Conflict review ✓
+### Conflict review
 
 One card per disputed expense; one row per version: radio, avatar,
-"Ana · Dec 25 12:53", summary, amount (or "Deleted"). Buttons: **Keep this
-version** (enabled once you pick) and **Delete expense**. You can also revise
-the expense instead of picking a version (Flow 11). Closing without confirming
+"Ana, Dec 25 12:53", summary, amount (or "Deleted"). Buttons: **Keep this
+version** and **Revise instead** (both enabled only once you pick a version,
+and disabled when the pick is a deletion) and **Delete expense** (always
+enabled). Closing without confirming
 leaves the dispute open. If the versions changed meanwhile, show the new ones
 and clear the old pick. Balances come back when the last dispute closes.
 
 ## Rules that apply everywhere
 
 - The amount field always has a visible label and gets focus first.
-- While a ledger is disputed, the header stays in place and shows the
+- While a group is disputed, the header stays in place and shows the
   hidden-balances note — no layout jump.
-- Back keeps your draft. Saving returns to the ledger at the same scroll
+- Back keeps your draft. Saving returns to the group at the same scroll
   spot. Long names cut off in rows; the full text is in the accessibility
   name.
 - Split-bar and total previews are draft-only estimates. Never copy formatted
@@ -104,7 +118,9 @@ and clear the old pick. Balances come back when the last dispute closes.
   device class. Fixture-based render tests are the rule; dated screenshots are
   evidence (see [working notes](working/poc-ui-evidence.md)).
 - Android: Material 3, edge-to-edge including the keyboard, system Back
-  works, touch targets ≥ 48 dp with ≥ 8 dp gaps, text in sp. These are
+  works, touch targets ≥ 48 dp with ≥ 8 dp gaps, text in logical px (following
+  the system font size is a documented exception — see
+  [design system](ui-design-system.md)). These are
   acceptance criteria for each frontend.
 - Linux follows GNOME HIG and macOS the Apple HIG where they conflict with
   this spec.
