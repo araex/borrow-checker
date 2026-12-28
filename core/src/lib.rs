@@ -15,16 +15,19 @@
 
 pub mod accounting;
 pub mod domain;
+pub mod logfmt;
 #[cfg(test)]
 mod management_tests;
 pub mod replay;
 #[cfg(test)]
 mod replay_tests;
+pub mod secret;
 pub mod settlement;
 pub mod validation;
 pub mod view;
 pub mod wire;
 
+pub use secret::SecretString;
 pub use validation::{RemoveBlockReason, remove_block_reason, remove_block_reason_copy};
 pub use view::*;
 
@@ -501,10 +504,11 @@ pub struct Session {
     #[serde(skip)]
     pub setup_remote_url: String,
     /// PAT for https remotes, or SSH private-key contents for ssh remotes.
+    /// Secret-typed so `Debug`/`Display` (and thus logs) never leak it.
     #[serde(skip)]
-    pub setup_secret: String,
+    pub setup_secret: SecretString,
     #[serde(skip)]
-    pub setup_passphrase: String,
+    pub setup_passphrase: SecretString,
     #[serde(skip)]
     pub setup_error: Option<String>,
     #[serde(skip)]
@@ -674,8 +678,8 @@ pub enum Event {
     EnterBackendSetup,
     SetSetupBackendKind(String),
     SetSetupRemoteUrl(String),
-    SetSetupSecret(String),
-    SetSetupPassphrase(String),
+    SetSetupSecret(SecretString),
+    SetSetupPassphrase(SecretString),
     SubmitBackendSetup,
     BackendOpened {
         ok: bool,
@@ -2433,6 +2437,9 @@ impl App for BorrowChecker {
         event: Self::Event,
         model: &mut Self::Model,
     ) -> Command<Self::Effect, Self::Event> {
+        // Every event the shell sends into the Crux loop, logged (redacted)
+        // before processing. The resolved effects are logged by the shell.
+        tracing::debug!(event = %logfmt::redacted_event(&event), "core: processing event");
         // A switch is atomic: only its matching GroupLoaded/GroupLoadFailed
         // may finish it. Other commits would merge partial records using the
         // wrong current group. A newer SwitchGroup may replace the pending
@@ -2864,8 +2871,8 @@ impl App for BorrowChecker {
                     // Secrets keep their exact bytes — a PEM key's trailing
                     // newline or a passphrase's spaces are significant; only
                     // the emptiness checks look at trimmed copies.
-                    let secret = model.session.setup_secret.clone();
-                    let passphrase = model.session.setup_passphrase.clone();
+                    let secret = model.session.setup_secret.expose();
+                    let passphrase = model.session.setup_passphrase.expose();
                     let credentials = if remote_url.starts_with("https://") {
                         if secret.trim().is_empty() {
                             serde_json::Value::Null
@@ -7223,7 +7230,9 @@ mod tests {
         });
         assert_eq!(core.view().sync_error.as_deref(), Some("offline"));
         assert!(
-            !effects.iter().any(|effect| matches!(effect, Effect::Notify(_))),
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Notify(_))),
             "sync error surfaces as the banner only, never a duplicate toast"
         );
     }
@@ -7270,7 +7279,9 @@ mod tests {
         // banner, not a duplicate toast notification.
         assert_eq!(core.view().sync_error.as_deref(), Some("push rejected"));
         assert!(
-            !effects.iter().any(|effect| matches!(effect, Effect::Notify(_))),
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Notify(_))),
             "partial-sync failure must not also notify"
         );
     }
@@ -7296,8 +7307,8 @@ mod tests {
         core.process_event(Event::SetSetupRemoteUrl(
             "git@example.com:group/repo.git".to_string(),
         ));
-        core.process_event(Event::SetSetupSecret("test-key-bytes".to_string()));
-        core.process_event(Event::SetSetupPassphrase("test-passphrase".to_string()));
+        core.process_event(Event::SetSetupSecret("test-key-bytes".into()));
+        core.process_event(Event::SetSetupPassphrase("test-passphrase".into()));
         let effects = core.process_event(Event::SubmitBackendSetup);
         let config = effects
             .iter()
@@ -7325,8 +7336,8 @@ mod tests {
         core.process_event(Event::SetSetupRemoteUrl(
             "https://example.com/group/repo.git".to_string(),
         ));
-        core.process_event(Event::SetSetupSecret("test-token".to_string()));
-        core.process_event(Event::SetSetupPassphrase("".to_string()));
+        core.process_event(Event::SetSetupSecret("test-token".into()));
+        core.process_event(Event::SetSetupPassphrase("".into()));
         let effects = core.process_event(Event::SubmitBackendSetup);
         let config = effects
             .iter()
@@ -7345,7 +7356,7 @@ mod tests {
         core.process_event(Event::SetSetupRemoteUrl(
             "git@example.com:group/repo.git".to_string(),
         ));
-        core.process_event(Event::SetSetupSecret("test-key-bytes".to_string()));
+        core.process_event(Event::SetSetupSecret("test-key-bytes".into()));
         let effects = core.process_event(Event::SubmitBackendSetup);
         let config = effects
             .iter()

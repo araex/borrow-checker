@@ -13,6 +13,12 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: install system dependencies
+        run: |
+          sudo apt-get update
+          # fontconfig.pc is required at build time by yeslogic-fontconfig-sys
+          # (pulled in via fontique -> i-slint-common on linux targets only).
+          sudo apt-get install -y libfontconfig1-dev
       - name: fmt
         run: cargo fmt --check
       - name: clippy
@@ -54,6 +60,12 @@ jobs:
           distribution: temurin
           java-version: "17"
       - uses: android-actions/setup-android@v3
+        with:
+          # The action's default `packages` is "tools platform-tools", but the
+          # legacy `tools` package no longer exists in Google's SDK repository,
+          # so the default install fails with "Failed to find package 'tools'".
+          # Install platform-tools only; the next step installs the rest.
+          packages: platform-tools
       - name: install SDK components (platform, build-tools, NDK)
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses
@@ -85,6 +97,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Full history: the "manifest source pin exists" step runs
+          # `git cat-file -e <pinned sha>` against an older commit; the default
+          # fetch-depth of 1 only clones the tip commit, so the check failed.
+          fetch-depth: 0
       - name: install tools
         run: |
           sudo apt-get update

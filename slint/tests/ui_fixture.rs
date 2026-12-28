@@ -14,7 +14,7 @@ use borrowchecker_slint::testing;
 use borrowchecker_slint::{
     ActivityItem, AppWindow, BalanceItem, ChoiceItem, CustomShareItem, DisputeItem, EntityItem,
     ExpenseItem, FormContext, LedgerItem, NewGroupParticipantItem, ParticipantItem,
-    SettlementTransferItem, SettingsMemberItem, SharedCore, SplitSegment, StagedPersonItem,
+    SettingsMemberItem, SettlementTransferItem, SharedCore, SplitSegment, StagedPersonItem,
 };
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
 use serde_json::Value;
@@ -1017,14 +1017,21 @@ fn onboarding_global_retries_and_identity_callbacks() {
     // Only the highest-priority error banner is shown at a time: with
     // error-text set, the load/ledger banners and their retry buttons are
     // suppressed, so a single banner never pushes the app bar away.
-    assert_label(&app, "Couldn't save locally — the change wasn't saved. Try again.");
+    assert_label(
+        &app,
+        "Couldn't save locally — the change wasn't saved. Try again.",
+    );
     assert!(
         ElementHandle::find_by_accessible_label(&app, "Something went wrong. Try again.")
             .next()
             .is_none()
     );
     assert_eq!(button(&app, "Retry save").accessible_enabled(), Some(true));
-    assert!(ElementHandle::find_by_accessible_label(&app, "Retry load").next().is_none());
+    assert!(
+        ElementHandle::find_by_accessible_label(&app, "Retry load")
+            .next()
+            .is_none()
+    );
     assert!(
         ElementHandle::find_by_accessible_label(&app, "Retry group load")
             .next()
@@ -1040,7 +1047,11 @@ fn onboarding_global_retries_and_identity_callbacks() {
     app.set_error_text("".into());
     assert_label(&app, "Something went wrong. Try again.");
     assert_eq!(button(&app, "Retry load").accessible_enabled(), Some(true));
-    assert!(ElementHandle::find_by_accessible_label(&app, "Retry save").next().is_none());
+    assert!(
+        ElementHandle::find_by_accessible_label(&app, "Retry save")
+            .next()
+            .is_none()
+    );
     assert!(
         ElementHandle::find_by_accessible_label(&app, "Retry group load")
             .next()
