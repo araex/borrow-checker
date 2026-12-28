@@ -631,6 +631,7 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
         }
     }
     ui.set_load_error_text(ss(vm.load_error.clone().unwrap_or_default()));
+    ui.set_sync_error_text(ss(vm.sync_error.clone().unwrap_or_default()));
     ui.set_ledger_error_text(ss(vm
         .group_load_error
         .as_ref()

@@ -344,6 +344,7 @@ fn fixture(name: &str) -> AppWindow {
     string_property!("error-text", set_error_text);
     bool_property!("error-retry-visible", set_error_retry_visible);
     string_property!("load-error-text", set_load_error_text);
+    string_property!("sync-error-text", set_sync_error_text);
     string_property!("ledger-error-text", set_ledger_error_text);
     string_property!("ledger-error-id", set_ledger_error_id);
     string_property!("dispute-text", set_dispute_text);
@@ -1550,6 +1551,68 @@ fn shell_startup_retry_and_back_paths() {
         &fixture.storage,
         fixture.context.as_ref()
     ));
+}
+
+#[test]
+fn shell_failed_sync_shows_persistent_banner_until_next_attempt() {
+    use borrowchecker_storage::Storage as _;
+    const SYNC_ERROR: &str = "Sign-in failed. Check your credentials and try again.";
+    i_slint_backend_testing::init_no_event_loop();
+    let fixture = ShellFixture::new("sync-error");
+    assert_eq!(fixture.app.get_sync_error_text(), "");
+
+    // Start a sync attempt without letting the fixture shell auto-run it:
+    // the local JSON backend's sync always succeeds, and the shell answers
+    // Effect::Sync immediately, which would clear the in-flight flag before
+    // the failed report below arrives. With no backend in the shared slot,
+    // dispatch only runs the core reducer (which records the attempt and
+    // clears any previous sync_error) and drops the Sync effect.
+    let backend = fixture.storage.borrow().clone();
+    *fixture.storage.borrow_mut() = None;
+    fixture.dispatch(Event::Sync);
+    *fixture.storage.borrow_mut() = backend;
+
+    // The failed sync report arrives through the real dispatch path. The
+    // fixture never synced before, so the attempt started above is id 1.
+    let version = fixture
+        .storage
+        .borrow()
+        .clone()
+        .unwrap()
+        .current_version()
+        .unwrap_or(0);
+    fixture.dispatch(Event::Synced {
+        attempt_id: 1,
+        integrated: 0,
+        pushed: false,
+        pending: vec![],
+        version,
+        model: None,
+        error: Some(SYNC_ERROR.to_string()),
+    });
+    // The failure leaves a persistent banner, not just the transient toast.
+    assert_eq!(fixture.app.get_sync_error_text(), SYNC_ERROR);
+    // Clear the transient toast (it carries the same accessible label) so the
+    // only remaining element with this label is the persistent banner.
+    fixture.app.set_toast("".into());
+    assert!(
+        ElementHandle::find_by_accessible_label(&fixture.app, SYNC_ERROR)
+            .next()
+            .is_some(),
+        "the failed sync renders a persistent error banner"
+    );
+
+    // A new sync attempt clears session.sync_error, so the banner goes away.
+    // The shell runs the local JSON sync here; it succeeds and reports back
+    // with no error, so the cleared state is what gets rendered.
+    fixture.dispatch(Event::Sync);
+    assert_eq!(fixture.app.get_sync_error_text(), "");
+    assert!(
+        ElementHandle::find_by_accessible_label(&fixture.app, SYNC_ERROR)
+            .next()
+            .is_none(),
+        "the banner is gone once the next sync attempt starts"
+    );
 }
 
 #[test]
