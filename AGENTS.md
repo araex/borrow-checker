@@ -41,3 +41,8 @@ Before: <old behavior> -> After: <new behavior>
 - No generic introductions, file-by-file recaps, repeated diffs, or boilerplate sections.
 - If behavior is unchanged, write `No behavior change.`
 - Verify the wording against the final diff; do not invent details.
+
+### Visual changes
+
+For UI changes that alter appearance, load the `pr-ui-screenshots` skill and
+follow `.agents/skills/pr-ui-screenshots/SKILL.md`.
