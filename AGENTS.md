@@ -28,3 +28,16 @@ rejected for everyone, admins included. Everything reaches `main` via a PR.
 6. **If any check is red, do not merge.** Fix and push (CI re-runs), or report
    the failure and stop. If `main` itself is red, say so explicitly —
    pre-existing breakage on `main` is not a green light.
+
+## Pull request descriptions
+
+When opening or updating a PR, describe the change in at most three short lines:
+
+```text
+Before: <old behavior> -> After: <new behavior>
+```
+
+- Focus on observable behavior or output, not files or implementation details.
+- No generic introductions, file-by-file recaps, repeated diffs, or boilerplate sections.
+- If behavior is unchanged, write `No behavior change.`
+- Verify the wording against the final diff; do not invent details.
