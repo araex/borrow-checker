@@ -8,10 +8,10 @@ work or a switch to another backend.
 - Save each change and its [history entry](domain-model.md#event-envelope)
   together. A retry with the same ID and content does nothing. Reject changed
   content under an existing ID.
-- Show before and after values, ledger, recording time and historical names.
+- Show before and after values, group, recording time and historical names.
   Creation has no previous value. Deletion has no new value.
-- The actor is the selected identity. They may differ from the payer. Selection
-  alone does not verify identity.
+- The actor is the selected member identity in that group. They may differ from
+  the payer. Selection alone does not verify identity.
 - Follow links between changes for order, even when device clocks disagree.
   Corrections link to the original entry and leave it intact.
 - Preserve IDs, values, authors, times and links on sync and migration. Label
@@ -31,9 +31,9 @@ re-checks the conflict count after every fetch, right before the push, so
 conflicts that appear between resolving and pushing abort the push instead of
 being synced.
 
-While disputed, pause edits to that expense, hide the ledger's balances and
+While disputed, pause edits to that expense, hide the group's balances and
 block settlement suggestions and new payments. Keep existing payments,
-unrelated edits and other ledgers available.
+unrelated edits and other groups available.
 
 A member [reviews the versions](user-flows.md#flow-11--resolve-an-expense-conflict)
 and confirms an outcome. At save time check that the reviewed IDs still match
@@ -52,7 +52,7 @@ Use the same cases with each frontend and backend.
 | Save offline, restart, sync twice after a lost reply. | Both devices show the same single entry. |
 | Follow a correction link. | The original is readable. Balances stay unchanged. |
 | Switch backends and frontends after deletion. | All three changes remain visible. The expense stays deleted. |
-| Join, switch identity and browse. | Shared history stays unchanged. |
+| Open a storage, switch identity and browse. | Shared history stays unchanged. |
 
 ### Conflicts
 
