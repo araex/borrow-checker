@@ -18,6 +18,8 @@ serde_json = "1"
 sha2 = "0.10"
 uuid = { version = "1", features = ["v4", "serde"] }
 slint-build = "1.19"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Vendored puregit 0.0.2 with a one-function fix: the v2 capability
 # advertisement parser now skips a leading v1 `# service=` banner + flush
