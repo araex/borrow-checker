@@ -38,11 +38,22 @@ pub struct Group {
     pub display_name: String,
     #[serde(default)]
     pub members: Vec<Member>,
+    /// The group's home currency setting (synced, editable in group
+    /// settings). Absent means EUR, so existing groups validate unchanged.
+    /// Target of the approximate overview total and the default settle-all
+    /// currency (docs/spec/working/fx-multi-currency-design.md).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_currency: Option<String>,
 }
 
 impl Group {
     pub fn member(&self, member_id: Uuid) -> Option<&Member> {
         self.members.iter().find(|m| m.id == member_id)
+    }
+
+    /// The home currency, defaulting to EUR when never set.
+    pub fn home_currency(&self) -> &str {
+        self.home_currency.as_deref().unwrap_or("EUR")
     }
 
     /// Active (non-removed) member IDs in stable order.
@@ -92,6 +103,44 @@ pub struct MoneySplit {
     #[serde(default)]
     pub split_mode: SplitMode,
     pub splits: Vec<Split>,
+    /// Optional manual FX conversion, frozen at entry: all three fields are
+    /// present together or all absent. When present, the original amount,
+    /// currency and rate are preserved as data, but the debt is tracked in
+    /// `converted_currency` at `converted_amount`
+    /// (`converted = round_half_even(amount × exchange_rate)`, once, ties to
+    /// even). The rate is quoted payment-first ("1 CHF = 0.952 EUR"):
+    /// converted currency per unit of original currency. The trio lives in
+    /// the money merge unit because splits must cover the converted amount.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exchange_rate: Option<Ratio>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub converted_amount: Option<BigDecimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub converted_currency: Option<String>,
+}
+
+impl Expense {
+    /// The currency this expense's debt is tracked in: the converted currency
+    /// when rated, otherwise the expense currency.
+    pub fn tracking_currency(&self) -> &str {
+        self.money
+            .converted_currency
+            .as_deref()
+            .unwrap_or(&self.currency)
+    }
+
+    /// The amount this expense's debt is tracked as.
+    pub fn tracking_amount(&self) -> &BigDecimal {
+        self.money
+            .converted_amount
+            .as_ref()
+            .unwrap_or(&self.money.amount)
+    }
+
+    /// Whether this expense carries a manual conversion rate.
+    pub fn is_rated(&self) -> bool {
+        self.money.exchange_rate.is_some()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -102,7 +151,8 @@ pub struct Split {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SplitKind {
-    /// Fixed amount in the expense currency.
+    /// Fixed amount in the expense's tracking currency (the converted
+    /// currency when the expense is rated, otherwise the expense currency).
     Fixed(BigDecimal),
     /// Share of the amount remaining after all fixed allocations.
     Ratio(Ratio),
@@ -240,6 +290,10 @@ impl<'de> Deserialize<'de> for Ratio {
 /// explicit deletion. No null or string-only sentinel represents deletion.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
+// The FX conversion trio (fx milestone) grew Expense past clippy's
+// large-enum threshold; this enum is a cold dispute-resolution path, so the
+// size heuristic does not justify boxing here.
+#[allow(clippy::large_enum_variant)]
 pub enum ResolutionOutcome {
     Replacement { expense: Expense },
     Deletion,
@@ -257,6 +311,10 @@ pub enum DomainEvent {
     },
     GroupRenamed {
         display_name: String,
+    },
+    /// Set the group's home currency (fx-multi-currency design D6).
+    GroupHomeCurrencySet {
+        home_currency: String,
     },
     MemberAdded {
         member_id: Uuid,
@@ -296,6 +354,7 @@ impl DomainEvent {
         match self {
             DomainEvent::GroupCreated { .. } => "group.created",
             DomainEvent::GroupRenamed { .. } => "group.renamed",
+            DomainEvent::GroupHomeCurrencySet { .. } => "group.home_currency_set",
             DomainEvent::MemberAdded { .. } => "member.added",
             DomainEvent::MemberRenamed { .. } => "member.renamed",
             DomainEvent::MemberRemoved { .. } => "member.removed",
@@ -313,7 +372,7 @@ impl DomainEvent {
     pub fn record_id(&self) -> Option<Uuid> {
         match self {
             DomainEvent::GroupCreated { group_id, .. } => Some(*group_id),
-            DomainEvent::GroupRenamed { .. } => None,
+            DomainEvent::GroupRenamed { .. } | DomainEvent::GroupHomeCurrencySet { .. } => None,
             DomainEvent::MemberAdded { member_id, .. }
             | DomainEvent::MemberRenamed { member_id, .. }
             | DomainEvent::MemberRemoved { member_id } => Some(*member_id),
@@ -456,6 +515,10 @@ pub struct ExpenseDraft {
     pub description: String,
     pub amount_text: String,
     pub currency: String,
+    /// Optional conversion target currency (empty = unrated expense) and the
+    /// manual rate as raw text, quoted payment-first ("1 CHF = 0.952 EUR").
+    pub convert_currency: String,
+    pub rate_text: String,
     /// RFC 3339; empty means "now" when saving.
     pub datetime_text: String,
     pub paid_by: Option<Uuid>,
@@ -473,6 +536,8 @@ impl Default for ExpenseDraft {
             description: String::new(),
             amount_text: String::new(),
             currency: "EUR".to_string(),
+            convert_currency: String::new(),
+            rate_text: String::new(),
             datetime_text: String::new(),
             paid_by: None,
             split_mode: SplitMode::Equal,

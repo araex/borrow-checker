@@ -603,13 +603,26 @@ component BalanceRow inherits Rectangle {
             horizontal-stretch: 1;
             overflow: elide;
             accessible-label: root.item.person;
+            vertical-alignment: center;
         }
-        Body {
-            text: root.item.amount;
-            color: root.item.direction > 0 ? Colors.positive : root.item.direction < 0 ? Colors.negative : Colors.muted;
-            horizontal-alignment: right;
+        VerticalLayout {
+            spacing: Metrics.s1;
             horizontal-stretch: 0;
-            accessible-label: root.item.amount;
+            alignment: center;
+            for amount in root.item.amounts: Body {
+                text: amount.amount;
+                color: amount.direction > 0 ? Colors.positive : amount.direction < 0 ? Colors.negative : Colors.muted;
+                horizontal-alignment: right;
+                horizontal-stretch: 0;
+                accessible-label: amount.amount;
+            }
+            if root.item.estimated-total != "": Small {
+                text: root.item.estimated-total;
+                color: Colors.muted;
+                horizontal-alignment: right;
+                horizontal-stretch: 0;
+                accessible-label: root.item.estimated-total;
+            }
         }
     }
 }
@@ -700,6 +713,7 @@ component TextField inherits Rectangle {
     }
     callback edited(text: string);
     callback accepted();
+    callback prefix-clicked();
     height: root.big ? 80px : 64px;
     horizontal-stretch: 1;
     forward-focus: editor;
@@ -724,16 +738,19 @@ component TextField inherits Rectangle {
                 vertical-stretch: 0;
                 horizontal-stretch: 0;
             }
-            Text {
-                text: root.prefix;
+            TouchArea {
                 visible: root.prefix != "";
-                accessible-role: AccessibleRole.text;
-                accessible-label: root.prefix;
-                color: root.big ? Colors.positive : Colors.muted;
-                font-size: root.big ? 30px : 14px;
-                font-weight: 600;
-                vertical-alignment: center;
-                horizontal-stretch: 0;
+                clicked => { root.prefix-clicked(); }
+                Text {
+                    text: root.prefix;
+                    accessible-role: AccessibleRole.button;
+                    accessible-label: "Currency: " + root.prefix;
+                    color: root.big ? Colors.positive : Colors.muted;
+                    font-size: root.big ? 30px : 14px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    horizontal-stretch: 0;
+                }
             }
             // Viewport for the editor. Slint's TextInput does not scroll on its own —
             // its docs delegate that to the enclosing widget via
@@ -1598,6 +1615,10 @@ export component AppWindow inherits Window {
     in-out property <[ParticipantItem]> participants: [];
     in-out property <[ExpenseItem]> expenses: [];
     in-out property <[BalanceItem]> balances: [];
+    // Rate date behind any per-person estimated totals (empty when none).
+    in-out property <string> fx-rates-date: "";
+    in-out property <string> fx-rates-note: "";
+    in-out property <bool> fx-rates-note-error: false;
     in-out property <[ActivityItem]> history: [];
     in-out property <[DisputeItem]> disputes: [];
     in-out property <[DisputeItem]> review-disputes: [];
@@ -1677,6 +1698,10 @@ export component AppWindow inherits Window {
 
     in-out property <string> settings-group-id: "";
     in-out property <string> settings-group-name: "";
+    // Home currency setting (fx-multi-currency design D6): the group's
+    // home currency and the allowed list to pick from.
+    in-out property <string> settings-home-currency: "";
+    in-out property <[string]> settings-currencies: []; 
     in-out property <string> settings-rename-value: "";
     in-out property <string> settings-rename-error: "";
     in-out property <bool> settings-can-rename: false;
@@ -1710,7 +1735,14 @@ export component AppWindow inherits Window {
     in-out property <string> form-description: "";
     in-out property <string> form-amount: "";
     in-out property <string> form-currency: "EUR";
-    in-out property <string> amount-field-label: "Amount in EUR";
+    // Expense currency picker + optional manual conversion (fx-multi-currency
+    // design D2/D7): the allowed list, the conversion target (empty = unrated),
+    // the rate text and the core-computed frozen-amount preview.
+    in-out property <[string]> form-currencies: [];
+    in-out property <string> form-home-currency: "EUR";
+    in-out property <string> form-rate: "";
+    in-out property <string> form-converted-preview: "";
+    in-out property <string> amount-field-label: "Amount";
     in-out property <string> form-payer: "Choose payer";
     in-out property <string> payer-button-label: "Paid by Ana";
     in-out property <string> split-mode-button-label: "and split equally";
@@ -1786,6 +1818,8 @@ export component AppWindow inherits Window {
     callback participant-toggled(id: string, checked: bool);
     callback description-changed(text: string);
     callback amount-changed(text: string);
+    callback currency-picked(currency: string);
+    callback rate-changed(text: string);
     callback custom-share-changed(id: string, text: string);
     callback remove-custom-row(id: string);
     callback choice-selected(expense-id: string, version: string);
@@ -1811,6 +1845,7 @@ export component AppWindow inherits Window {
     callback discard-group-draft();
     callback rename-value-changed(text: string);
     callback rename-submitted(id: string, name: string);
+    callback home-currency-picked(id: string, currency: string);
     callback member-remove-clicked(id: string);
     callback add-existing-person(id: string);
     callback add-person-name-changed(text: string);
@@ -2529,6 +2564,16 @@ export component AppWindow inherits Window {
                                     Btn { text: "Review conflict"; filled: true; clicked => { root.record-event("review_dispute"); root.review-clicked(); } }
                                 }
                                 if !root.disputed && root.balances.length == 0: EmptyState { text: "All settled"; }
+                                if !root.disputed && root.fx-rates-date != "": Small {
+                                    text: "Estimated totals use daily rates as of " + root.fx-rates-date;
+                                    color: Colors.muted;
+                                    accessible-label: "Estimated totals use daily rates as of " + root.fx-rates-date;
+                                }
+                                if !root.disputed && root.fx-rates-note != "": Small {
+                                    text: root.fx-rates-note;
+                                    color: root.fx-rates-note-error ? Colors.warning-ink : Colors.muted;
+                                    accessible-label: root.fx-rates-note;
+                                }
                                 for balance in root.balances: BalanceRow {
                                     item: balance;
                                     visible: !root.disputed;
@@ -2824,6 +2869,27 @@ export component AppWindow inherits Window {
                                 }
                             }
                         }
+                        if root.settings-group-id != "": Card {
+                            Small { text: "Home currency"; accessible-label: "Home currency"; }
+                            Small {
+                                text: "Used for the approximate total and as the default settle-all currency.";
+                                color: Colors.muted;
+                            }
+                            HorizontalLayout {
+                                spacing: Metrics.s2;
+                                for currency in root.settings-currencies: Btn {
+                                    text: currency;
+                                    filled: currency == root.settings-home-currency;
+                                    enabled: !root.write-locked;
+                                    clicked => {
+                                        if currency != root.settings-home-currency {
+                                            root.record-event("set_home_currency");
+                                            root.home-currency-picked(root.settings-group-id, currency);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         rename-inline := VerticalLayout {
                             if root.rename-editor-open: InlineNameEditor {
                             label: "Group name";
@@ -2988,14 +3054,77 @@ export component AppWindow inherits Window {
                             live-region: root.sheet == "" ? AccessibleLiveness.assertive : AccessibleLiveness.off;
                             dismissible: false;
                         }
-                        TextField {
-                            label: root.amount-field-label;
-                            prefix: root.form-currency;
-                            input-type: InputType.decimal;
-                            big: true;
-                            autofocus: true;
-                            value <=> root.form-amount;
-                            edited(text) => { root.record-event("set_draft_amount"); root.amount-changed(text); }
+                        HorizontalLayout {
+                            spacing: Metrics.s2;
+                            TextField {
+                                label: root.amount-field-label;
+                                // The currency stays the teal prefix string in
+                                // the amount field, as before; tapping it opens
+                                // an inline dropdown (not a sheet/screen).
+                                prefix: root.form-currency;
+                                prefix-clicked => { currency-popup.show(); }
+                                input-type: InputType.decimal;
+                                big: true;
+                                autofocus: true;
+                                value <=> root.form-amount;
+                                horizontal-stretch: 1;
+                                edited(text) => { root.record-event("set_draft_amount"); root.amount-changed(text); }
+                            }
+                        }
+                        // Inline dropdown popup for the currency prefix.
+                        currency-popup := PopupWindow {
+                            x: Metrics.s4;
+                            y: 88px;
+                            width: 220px;
+                            Rectangle {
+                                background: Colors.card;
+                                border-color: Colors.outline;
+                                border-width: 1px;
+                                border-radius: Metrics.radius-card;
+                                VerticalLayout {
+                                    padding: Metrics.s2;
+                                    spacing: Metrics.s1;
+                                    for currency in root.form-currencies: Target {
+                                        background: Colors.card;
+                                        accessible-label: "Currency " + currency;
+                                        clicked => {
+                                            root.record-event("set_draft_currency");
+                                            root.currency-picked(currency);
+                                            currency-popup.close();
+                                        }
+                                        HorizontalLayout {
+                                            padding: Metrics.s3;
+                                            spacing: Metrics.s3;
+                                            Body { text: currency; horizontal-stretch: 1; accessible-label: currency; }
+                                            Icon {
+                                                kind: "check";
+                                                color: Colors.positive;
+                                                visible: root.form-currency == currency;
+                                                width: 14px;
+                                                height: 14px;
+                                                horizontal-stretch: 0;
+                                                vertical-stretch: 0;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        // Optional fixed conversion rate to the HOME currency
+                        // (fx design: no target chooser). Only meaningful when
+                        // the expense currency differs from home.
+                        if root.form-currency != root.form-home-currency: VerticalLayout {
+                            spacing: Metrics.s2;
+                            TextField {
+                                label: "Fixed rate to home (optional): 1 " + root.form-currency + " = … " + root.form-home-currency;
+                                input-type: InputType.decimal;
+                                value <=> root.form-rate;
+                                edited(text) => { root.record-event("set_draft_rate"); root.rate-changed(text); }
+                            }
+                            if root.form-converted-preview != "": Small {
+                                text: root.form-converted-preview;
+                                accessible-label: root.form-converted-preview;
+                            }
                         }
                         TextField {
                             label: "Description";

@@ -20,7 +20,9 @@ order. Editing the total keeps the split choices and recalculates the shares.
 
 ## Exact balances
 
-Calculate separately for each group and original currency.
+Calculate separately for each group and **tracking currency** — the currency each
+expense's debt is denominated in: the converted currency for rated expenses
+(see [converted expenses](#converted-expenses)), the expense currency otherwise.
 
 **Balance = expenses paid − own shares + debt paid off − repayments received.**
 
@@ -57,21 +59,51 @@ A, B and C have IDs in ascending order. A pays CHF 100 for all three equally.
 Reordering people or syncing gives the same result. Exact residuals are
 −1/300, −1/300 and +2/300 CHF. They require no extra transfer.
 
-## Converted payments
+## Converted expenses
 
-Choose how much debt to clear in the original currency. Multiply by the agreed
-rate and round once to the nearest payment unit, ties to even. Confirm both
-amounts and the rate together. Refresh the quote if the rate changes.
+An expense may carry an optional **manual exact rate**, frozen at entry. The
+original amount, currency and rate are preserved as data, but the debt is tracked
+in the converted currency — the expense is handled exactly like one entered in
+that currency. The rate is quoted payment-first ("1 CHF = 0.952 EUR"), converted
+currency per unit of original currency:
 
-Only the original debt changes. Save the payment and rate for offline replay.
-Later rates never change past payments.
+`converted_amount = round_half_even(amount × exchange_rate)` — rounded **once**,
+ties to even, to the converted currency's payment unit.
+
+- Original and converted currencies must differ; same-currency "conversion" is
+  rejected.
+- Splits cover the converted amount exactly; fixed splits are in the converted
+  currency, ratio splits are unaffected.
+- Editing a rated expense re-freezes the converted amount through the normal edit
+  flow; history preserves both versions. Later rates never change past expenses.
+- Validate the conversion exactly on the command path and on replay.
 
 | Example | Result |
 |---|---|
-| Clear CHF 100 at 1.05 EUR per CHF | Pay EUR 105. Any separate EUR 10 debt stays unchanged. |
-| Clear CHF 40 at 1.05, then CHF 60 at 1.10 | Pay EUR 42, then EUR 66. Keep both rates. |
-| Clear CHF 1.50 at 1.05 | EUR 1.575 rounds to EUR 1.58. |
-| Pay EUR 100 for CHF 100 at 1.05 | Reject mismatched or zero payments. |
+| CHF 100 at "1 CHF = 0.952 EUR" | tracked as EUR 95.20; original CHF 100 + rate preserved |
+| CHF 1.50 at "1 CHF = 0.952 EUR" | EUR 1.428 rounds to EUR 1.43 |
+| CHF 100 at "1 CHF = 1 EUR" | rejected (same currency) |
+
+## Settle-all payments
+
+Besides per-currency settlement plans, the user may **settle all in one wanted
+currency** (default: the group's home currency). Each involved currency converts
+at a rate from the FX provider or a manually typed rate (manual wins), confirmed
+by the user together with both amounts, then **frozen exact into the event** — no
+estimate label: the confirmed rate is the agreed rate, not an approximation.
+Offline, manual entry only; never a silent 1:1.
+
+The settlement rate is obligation currency per unit of payment currency, quoted
+payment-first ("1 EUR = 20/21 CHF"): `obligation_amount == amount × exchange_rate`.
+Settling across several debt currencies records **one settlement event per
+currency cleared**, each freezing its own rate; the UI presents one action. Only
+the cleared obligations change; later rates never change past payments.
+
+| Example | Result |
+|---|---|
+| Owe CHF 100, settle all in EUR at "1 EUR = 20/21 CHF" | pay EUR 105.00; event stores obligation CHF 100, payment EUR 105.00, rate 20/21 |
+| Owe CHF 100 and EUR 50, settle all in EUR | two events: CHF 100 cleared at the frozen rate, EUR 50 same-currency at rate 1 |
+| Pay EUR 100 for CHF 100 at "1 EUR = 20/21 CHF" | reject mismatched or zero payments |
 
 ## Acceptance scenarios
 

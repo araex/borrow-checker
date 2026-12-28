@@ -68,6 +68,9 @@ fn written_dataset_loads_through_the_app_reducer() {
                 kind: SplitKind::Ratio(Ratio::equal_share(1).unwrap()),
             }],
             split_mode: SplitMode::Equal,
+            exchange_rate: None,
+            converted_amount: None,
+            converted_currency: None,
         },
     };
     let mut entry = testing::entry(Uuid::new_v4(), Uuid::new_v4(), group, "expense.created");

@@ -58,7 +58,7 @@ pub fn share_of(expense: &Expense, member_id: Uuid) -> Exact {
             SplitKind::Fixed(amount) => sum + exact_decimal(amount),
             SplitKind::Ratio(_) => sum,
         });
-    let remainder = exact_decimal(&expense.money.amount) - all_fixed;
+    let remainder = exact_decimal(expense.tracking_amount()) - all_fixed;
 
     let Some(split) = expense
         .money
@@ -79,7 +79,9 @@ pub fn share_of(expense: &Expense, member_id: Uuid) -> Exact {
 /// Exact balances for one group: map of (member, currency) → balance.
 /// Positive means money is owed to that member; valid balances sum to zero.
 /// Settlements move the converted OBLIGATION (what the payment settles in the
-/// ledger), not the actual amount paid.
+/// ledger), not the actual amount paid. Each expense contributes in its
+/// **tracking currency** — the converted currency when the expense carries a
+/// manual rate, else its own currency (fx-multi-currency design).
 pub fn exact_balances(
     group_id: Uuid,
     expenses: &[Expense],
@@ -91,6 +93,7 @@ pub fn exact_balances(
 
     let mut balances: HashMap<(Uuid, String), Exact> = HashMap::new();
     for expense in expenses.iter().filter(|e| e.group_id == group_id) {
+        let currency = expense.tracking_currency().to_string();
         let mut seen = BTreeSet::new();
         for split in expense
             .money
@@ -99,10 +102,10 @@ pub fn exact_balances(
             .filter(|split| seen.insert(split.member_id))
         {
             let share = share_of(expense, split.member_id);
-            *entry(&mut balances, (split.member_id, expense.currency.clone())) -= share;
+            *entry(&mut balances, (split.member_id, currency.clone())) -= share;
         }
-        *entry(&mut balances, (expense.paid_by, expense.currency.clone())) +=
-            exact_decimal(&expense.money.amount);
+        *entry(&mut balances, (expense.paid_by, currency)) +=
+            exact_decimal(expense.tracking_amount());
     }
 
     for settlement in settlements.iter().filter(|s| s.group_id == group_id) {
@@ -219,6 +222,14 @@ fn round_half_even_scaled(value: &BigDecimal, scale: u32) -> (BigInt, bool) {
     round_half_even_rational(&exact_decimal(value), scale)
 }
 
+/// Round an exact rational to the payment unit (0.01), ties to even, returning
+/// a BigDecimal. Used for converted amounts, which are frozen at entry and
+/// validated exactly on replay (fx-multi-currency design D3).
+pub fn round_to_payment_unit(value: &Exact) -> BigDecimal {
+    let (cents, _) = round_half_even_rational(value, 2);
+    BigDecimal::new(cents, 2)
+}
+
 /// Format a decimal for display: nearest payment unit (0.01), ties to even.
 pub fn format_display(amount: &BigDecimal, currency: &str) -> (String, bool) {
     let (cents, approximate) = round_half_even_scaled(amount, 2);
@@ -257,6 +268,9 @@ mod tests {
                 amount: BigDecimal::from_str(amount).unwrap(),
                 split_mode: SplitMode::Equal,
                 splits,
+                exchange_rate: None,
+                converted_amount: None,
+                converted_currency: None,
             },
         }
     }
@@ -533,5 +547,73 @@ mod tests {
         );
         let sum = balances.values().fold(zero(), |sum, value| sum + value);
         assert_eq!(sum, zero());
+    }
+}
+
+#[cfg(test)]
+mod fx_tests {
+    use super::*;
+    use crate::domain::{MoneySplit, Ratio, Split, SplitMode};
+    use chrono::Utc;
+    use std::str::FromStr;
+
+    /// CHF 100 paid by A for A and B equally, rated "1 CHF = 0.952 EUR"
+    /// (119/125) → tracked as EUR 95.20.
+    fn rated_expense(group: Uuid, paid_by: Uuid, members: &[Uuid]) -> Expense {
+        let n = members.len();
+        Expense {
+            id: Uuid::new_v4(),
+            group_id: group,
+            description: String::new(),
+            paid_by,
+            currency: "CHF".to_string(),
+            datetime: Utc::now(),
+            money: MoneySplit {
+                amount: BigDecimal::from_str("100").unwrap(),
+                splits: members
+                    .iter()
+                    .map(|id| Split {
+                        member_id: *id,
+                        kind: SplitKind::Ratio(Ratio::equal_share(n).unwrap()),
+                    })
+                    .collect(),
+                split_mode: SplitMode::Equal,
+                exchange_rate: Some(Ratio::new(BigInt::from(119), BigInt::from(125)).unwrap()),
+                converted_amount: Some(BigDecimal::from_str("95.2").unwrap()),
+                converted_currency: Some("EUR".to_string()),
+            },
+        }
+    }
+
+    #[test]
+    fn rated_expenses_land_in_the_converted_currency_bucket() {
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let group = Uuid::new_v4();
+        let e = rated_expense(group, a, &[a, b]);
+        let balances = exact_balances(group, &[e], &[]);
+        // No CHF bucket at all: the debt is tracked in EUR.
+        assert!(balances.keys().all(|(_, currency)| currency == "EUR"));
+        let a_balance = balances[&(a, "EUR".to_string())].clone();
+        let b_balance = balances[&(b, "EUR".to_string())].clone();
+        // A paid 95.20 and owes half: +47.60; B owes half: −47.60.
+        assert_eq!(a_balance, Exact::new(BigInt::from(4760), BigInt::from(100)));
+        assert_eq!(
+            b_balance,
+            Exact::new(BigInt::from(-4760), BigInt::from(100))
+        );
+        assert_eq!(a_balance + b_balance, Exact::from_integer(BigInt::from(0)));
+    }
+
+    #[test]
+    fn round_to_payment_unit_rounds_half_even_once() {
+        // 1.575 → 1.58 (tie to even), 1.585 → 1.58 (tie to even), 1.574 → 1.57.
+        for (input, expected) in [("1.575", "1.58"), ("1.585", "1.58"), ("1.574", "1.57")] {
+            let value = exact_decimal(&BigDecimal::from_str(input).unwrap());
+            assert_eq!(
+                round_to_payment_unit(&value).to_string(),
+                expected,
+                "{input}"
+            );
+        }
     }
 }

@@ -2,18 +2,38 @@
 
 ## Multi-currency
 
-Keep separate balances per currency. [Convert at payment time](accounting.md#converted-payments)
-using a user-supplied rate first, then an external rate. If lookup fails,
-label 1:1 as an estimate. Ask the user to accept it explicitly or enter a rate.
+Full design: [working/fx-multi-currency-design.md](working/fx-multi-currency-design.md)
+(confirmed 2026-12-28). Summary of the confirmed decisions:
 
-> **Implementation status:** Per-currency balances are implemented. FX
-> conversion is not: the core currently accepts only `EUR`
-> (`SUPPORTED_CURRENCIES` in `core/src/validation.rs`) and there is no
-> `fetch_fx_rates` effect. The conversion flow above is target behavior.
+- **Allowed currencies** are hardcoded per software version — EUR, USD, GBP, CHF,
+  JPY (EUR default) — and only ever grow across versions. The same list feeds every
+  currency picker.
+- **Expenses** keep their original currency, or carry an optional **manual exact
+  rate** and are then [tracked in the converted currency](accounting.md#converted-expenses),
+  with the original data preserved.
+- **Balances** stay exact per currency. The balance view shows one entry per person
+  listing all their non-zero currency balances, plus a per-person estimated total
+  in the group's **home currency**, prefixed `~` — an estimate, because it uses
+  only the daily rate, not historic rates. Offline or on fetch failure, only the
+  exact per-currency lines show (with an explicit status caption).
+- **Home currency** is an explicit group setting saved in the backend (default EUR),
+  not derived from expenses.
+- **Rates** come from exchangerate-api.com (v4 free tier, no key — the pre-rewrite
+  PoC's provider), fetched lazily on first need and cached in memory for the
+  session only — at most one fetch per base currency per session, refetched on
+  next launch.
+- **Settlement** offers per-currency plans and a [settle-all mode](accounting.md#settle-all-payments)
+  whose rate is confirmed and frozen exact into the event (manual entry wins over
+  the provider rate; offline, manual entry only; never a silent 1:1).
+
+> **Implementation status (2026-12):** Expense currencies, the home-currency
+> setting, rated expenses, per-person balance entries with estimated totals and
+> the lazy rate fetch are implemented. Settle-all is design only (not yet
+> implemented).
 
 ## Settlement optimization
 
-Find the fewest transfers that settle a group, separately for each original
+Find the fewest transfers that settle a group, separately for each tracking
 currency. Count only [nonzero payable balances](accounting.md#payable-balances).
 Group member count is unrestricted; the solver caps nonzero payable balances
 at 32 per currency (see below).
@@ -82,7 +102,9 @@ Check every shared change before saving.
 - Member names are non-empty; duplicate names are allowed — records are
   distinguished by member UUID, never by name.
 - Payer and split participants are members of the group.
-- Expenses have a positive amount, an ISO 4217 currency and complete splits.
+- Expenses have a positive amount, a currency from the allowed list and complete
+  splits; rated expenses additionally validate their [conversion](accounting.md#converted-expenses)
+  exactly.
 - Settlements have positive amounts and group members as parties.
 - Every shared event carries its group's `group_id`; records reference only
   members of their own group.

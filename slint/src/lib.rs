@@ -25,6 +25,65 @@ use borrowchecker_core::{
     RecoveryAction, SaveFailure, SaveOutcome, SaveState, StagedPersonVm, ViewModel, YourShareKind,
 };
 use borrowchecker_storage::{LookupOutcome, Storage, StorageError};
+
+/// Fetch the daily FX rate table for one base currency from
+/// exchangerate-api.com — the provider the pre-rewrite PoC used (user
+/// decision 2026-12-28, after frankfurter rates never appeared on device).
+/// One call returns the full table for the base. Blocking on the dispatch
+/// path like the existing git sync, with a global timeout so the UI cannot
+/// hang indefinitely; async fetch is follow-up work. Failures are reported
+/// to the core, never cached (fx-multi-currency design D8/D9).
+///
+/// Endpoint: api.exchangerate-api.com/v4/latest/{base}. The response carries
+/// the same `date` + `rates` shape as the previous provider, so the parser
+/// below is unchanged. Returns (rate date, rates as decimal strings
+/// per 1 unit of base, error).
+fn fetch_fx_rates(base: &str) -> (String, Vec<(String, String)>, Option<String>) {
+    let url = format!("https://api.exchangerate-api.com/v4/latest/{base}");
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(15)))
+        .build();
+    let agent = ureq::Agent::new_with_config(config);
+    let fail = |error: String| (String::new(), Vec::new(), Some(error));
+    let mut response = match agent.get(&url).call() {
+        Ok(response) => response,
+        Err(error) => {
+            return fail(format!("Exchange rates unavailable: {error}"));
+        }
+    };
+    if response.status() != 200 {
+        return fail(format!(
+            "Exchange rates unavailable: provider returned HTTP {}",
+            response.status()
+        ));
+    }
+    let json: serde_json::Value = match response.body_mut().read_json() {
+        Ok(json) => json,
+        Err(error) => {
+            return fail(format!("Couldn't read exchange rates: {error}"));
+        }
+    };
+    let date = json["date"].as_str().unwrap_or_default().to_string();
+    let rates: Vec<(String, String)> = json["rates"]
+        .as_object()
+        .map(|object| {
+            object
+                .iter()
+                .filter_map(|(currency, rate)| {
+                    // The shortest round-trip decimal of the provider's
+                    // number; the core re-parses it as an exact decimal and
+                    // freezes whatever the user confirms.
+                    rate.as_f64()
+                        .map(|rate| (currency.clone(), rate.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if rates.is_empty() {
+        return fail("Exchange rates unavailable: empty rate table".to_string());
+    }
+    (date, rates, None)
+}
 // Only used by the debug-only `testing` module below.
 #[cfg(debug_assertions)]
 use borrowchecker_storage_json::JsonFile;
@@ -100,6 +159,7 @@ fn management_kind_name(kind: ManagementOperationKind) -> &'static str {
         ManagementOperationKind::SelectIdentity => "SelectIdentity",
         ManagementOperationKind::CreateGroup => "CreateGroup",
         ManagementOperationKind::RenameGroup => "RenameGroup",
+        ManagementOperationKind::SetHomeCurrency => "SetHomeCurrency",
         ManagementOperationKind::AddMember => "AddMember",
         ManagementOperationKind::RemoveMember => "RemoveMember",
     }
@@ -265,12 +325,19 @@ fn expense_item(expense: &borrowchecker_core::ExpenseRowVm) -> ExpenseItem {
 fn balance_item(balance: &borrowchecker_core::BalanceRowVm) -> BalanceItem {
     BalanceItem {
         person: ss(balance.name.clone()),
-        amount: ss(balance.amount_text.clone()),
-        direction: match balance.direction {
-            BalanceDirection::Positive => 1,
-            BalanceDirection::Negative => -1,
-            BalanceDirection::Neutral => 0,
-        },
+        amounts: mrc(balance
+            .amounts
+            .iter()
+            .map(|amount| BalanceAmountItem {
+                amount: ss(amount.amount_text.clone()),
+                direction: match amount.direction {
+                    BalanceDirection::Positive => 1,
+                    BalanceDirection::Negative => -1,
+                    BalanceDirection::Neutral => 0,
+                },
+            })
+            .collect::<Vec<_>>()),
+        estimated_total: ss(balance.estimated_total.clone().unwrap_or_default()),
         avatar_color: avatar_color(balance.color_index),
         initial: initial(&balance.name),
     }
@@ -346,15 +413,6 @@ fn set_raw_editor(ui: &AppWindow, vm: &ViewModel) {
     let editor = &vm.editor;
     ui.set_form_description(ss(editor.description.clone()));
     ui.set_form_amount(ss(editor.amount_text.clone()));
-    let currency = if editor.currency.is_empty() {
-        vm.group
-            .as_ref()
-            .map(|group| group.currency.clone())
-            .unwrap_or_else(|| "EUR".to_string())
-    } else {
-        editor.currency.clone()
-    };
-    ui.set_form_currency(ss(currency));
     ui.set_custom_shares(mrc(editor
         .custom_shares
         .iter()
@@ -392,7 +450,22 @@ fn set_editor_view(ui: &AppWindow, vm: &ViewModel) {
         SplitMode::Custom => "custom",
         SplitMode::Remainder => "remainder",
     };
-    ui.set_amount_field_label(ss(format!("Amount in {currency}")));
+    ui.set_amount_field_label(ss("Amount"));
+    // FX fields always refresh from the core VM (unlike raw typing fields,
+    // which are preserved across re-renders): the currency prefix, the rate
+    // and the preview are discrete picks / derived values that must reflect
+    // core-side changes (currency picks, rate clearing on currency or home
+    // change) even when the form context did not change. During typing the
+    // core echoes the raw text back unchanged, so this is a no-op then.
+    ui.set_form_currency(ss(currency));
+    ui.set_form_currencies(mrc(editor
+        .currencies
+        .iter()
+        .map(|currency| ss(currency.as_str()))
+        .collect::<Vec<_>>()));
+    ui.set_form_home_currency(ss(editor.home_currency.clone()));
+    ui.set_form_rate(ss(editor.rate_text.clone()));
+    ui.set_form_converted_preview(ss(editor.converted_preview.clone()));
     ui.set_payer_button_label(ss(format!("Paid by {payer_name}")));
     ui.set_split_mode_button_label(ss(format!("and split {split_name}")));
     ui.set_split_mode_equal_label(ss("and split equally"));
@@ -764,6 +837,17 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
     ui.set_balances(mrc(group
         .map(|group| group.balances.iter().map(balance_item).collect::<Vec<_>>())
         .unwrap_or_default()));
+    ui.set_fx_rates_date(ss(group
+        .and_then(|group| group.fx_rates_date.clone())
+        .unwrap_or_default()));
+    ui.set_fx_rates_note(ss(group
+        .and_then(|group| group.fx_rates_note.clone())
+        .unwrap_or_default()));
+    ui.set_fx_rates_note_error(
+        group
+            .map(|group| group.fx_rates_note_error)
+            .unwrap_or(false),
+    );
     ui.set_history(mrc(group
         .map(|group| group.activity.iter().map(activity_item).collect::<Vec<_>>())
         .unwrap_or_default()));
@@ -866,6 +950,12 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
         .unwrap_or_default();
     ui.set_settings_group_id(ss(settings_group_id.clone()));
     ui.set_settings_group_name(ss(settings_group_name.clone()));
+    // Home currency setting (fx-multi-currency design D6/D7).
+    ui.set_settings_home_currency(ss(settings.home_currency.clone()));
+    ui.set_settings_currencies(mrc(borrowchecker_core::SUPPORTED_CURRENCIES
+        .iter()
+        .map(|currency| ss(*currency))
+        .collect::<Vec<_>>()));
     ui.set_settings_rename_value(ss(settings.rename_value.clone()));
     ui.set_settings_can_rename(settings.can_rename);
     ui.set_settings_members_title(ss(format!("Members ({})", settings.members.len())));
@@ -1068,6 +1158,7 @@ fn complete_management_ui(ui: &AppWindow, completion: &ManagementOutcomeVm) -> O
         }
         ManagementOperationKind::SelectIdentity
         | ManagementOperationKind::RenameGroup
+        | ManagementOperationKind::SetHomeCurrency
         | ManagementOperationKind::AddMember
         | ManagementOperationKind::RemoveMember => None,
     }
@@ -1731,6 +1822,22 @@ fn dispatch_backend(
                         );
                     }
                 }
+            }
+            Effect::FetchFxRates(request) => {
+                let base = request.operation.base.clone();
+                let (date, rates, error) = fetch_fx_rates(&base);
+                dispatch(
+                    ui,
+                    core,
+                    shared,
+                    Event::FxRatesLoaded {
+                        base,
+                        date,
+                        rates,
+                        error,
+                    },
+                    last_form_context,
+                );
             }
             Effect::ReadGroup(request) => {
                 let op = request.operation;
@@ -2739,6 +2846,32 @@ fn wire_callbacks(
         let core = core.clone();
         let storage = storage.clone();
         let last_form_context = last_form_context.clone();
+        ui.on_home_currency_picked(move |id, currency| {
+            if let Some(ui) = ui_handle.upgrade() {
+                if ui.get_write_locked() {
+                    return;
+                }
+                let Some(group_id) = parse_id(&id) else {
+                    return;
+                };
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::SetHomeCurrency {
+                        group_id,
+                        home_currency: currency.to_string(),
+                    },
+                    last_form_context.as_ref(),
+                );
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
         ui.on_member_remove_clicked(move |id| {
             if let Some(ui) = ui_handle.upgrade() {
                 if ui.get_write_locked() {
@@ -3122,6 +3255,44 @@ fn wire_callbacks(
                     &core,
                     &storage,
                     Event::SetDraftAmount(text.to_string()),
+                    last_form_context.as_ref(),
+                );
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_currency_picked(move |currency| {
+            if let Some(ui) = ui_handle.upgrade() {
+                if ui.get_write_locked() {
+                    return;
+                }
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::SetDraftCurrency(currency.to_string()),
+                    last_form_context.as_ref(),
+                );
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_rate_changed(move |text| {
+            if let Some(ui) = ui_handle.upgrade() {
+                ui.set_form_rate(text.clone());
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::SetDraftRate(text.to_string()),
                     last_form_context.as_ref(),
                 );
             }

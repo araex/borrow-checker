@@ -20,14 +20,15 @@ Sync preserves event IDs, change IDs and authors. Never run the original command
 |---|---|
 | `group.created` | `group_id`: UUID, `display_name`: string. Initial members are `member.added` events in the same change. |
 | `group.renamed` | `display_name`: string |
+| `group.home_currency_set` | `home_currency`: currency — the group's home currency setting (default EUR when never set). Added by the FX/multi-currency milestone. |
 | `member.added` | `member_id`: UUID, `display_name`: string |
 | `member.renamed` | `member_id`: UUID, `display_name`: string |
 | `member.removed` | `member_id`: UUID |
-| `expense.created` | `expense`: Expense |
+| `expense.created` | `expense`: Expense (optionally rated, see domain-model.md) |
 | `expense.updated` | `expense_id`: UUID, `expense`: Expense (full new state) |
 | `expense.deleted` | `expense_id`: UUID |
 | `expense.resolved` | `expense_id`: UUID, `outcome`: either a full replacement Expense with the same ID and group or an explicit deletion. The envelope links all reviewed versions. |
-| `settlement.recorded` | `settlement`: Settlement |
+| `settlement.recorded` | `settlement`: Settlement (converted settlements freeze their rate; settle-all records one event per currency cleared) |
 
 Every group in a dataset has exactly one `group.created`. Group creation is one
 atomic change: `group.created` plus the `member.added` events for the creator and
@@ -76,5 +77,10 @@ Status annotations refer to the `Effect` enum in `core/src/lib.rs`:
 - **read_ssh_keys** / **write_config** — access the device-local key material
   and app configuration — not implemented (target)
 - **fetch_fx_rates** — query an external API for currency conversion rates —
-  not implemented (target)
+  implemented. Provider: exchangerate-api.com v4 (free tier, no key; the
+  pre-rewrite PoC's provider); one call returns the full daily table for one
+  base currency. Fetched lazily on first need, cached in memory for the session
+  only (at most one fetch per base currency per session, refetched on next
+  launch; failed fetches are remembered for the session and surfaced in the UI).
+  Never persisted to the synced event log.
 - **notify** — surface a message or error to the user — implemented as `Notify`

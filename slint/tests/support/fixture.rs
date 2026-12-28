@@ -6,9 +6,9 @@
 use std::path::Path;
 
 use borrowchecker_slint::{
-    ActivityItem, AppWindow, BalanceItem, ChoiceItem, CustomShareItem, DisputeItem, EntityItem,
-    ExpenseItem, LedgerItem, NewGroupParticipantItem, ParticipantItem, SettingsMemberItem,
-    SplitSegment, StagedPersonItem,
+    ActivityItem, AppWindow, BalanceAmountItem, BalanceItem, ChoiceItem, CustomShareItem,
+    DisputeItem, EntityItem, ExpenseItem, LedgerItem, NewGroupParticipantItem, ParticipantItem,
+    SettingsMemberItem, SplitSegment, StagedPersonItem,
 };
 use serde_json::Value;
 use slint::{ComponentHandle as _, Model as _, ModelRc, SharedString, VecModel};
@@ -203,10 +203,27 @@ fn expense(value: &Value) -> ExpenseItem {
 }
 
 fn balance(value: &Value) -> BalanceItem {
+    // Fixture format: either the new per-person shape ("amounts": [{amount,
+    // direction}], "estimated_total") or the legacy single "amount"/
+    // "direction" pair, which maps to one amount line.
+    let amounts = if value.get("amounts").is_some() {
+        items(value, "amounts")
+            .iter()
+            .map(|item| BalanceAmountItem {
+                amount: text(item, "amount"),
+                direction: int(item, "direction"),
+            })
+            .collect::<Vec<_>>()
+    } else {
+        vec![BalanceAmountItem {
+            amount: text(value, "amount"),
+            direction: int(value, "direction"),
+        }]
+    };
     BalanceItem {
         person: text(value, "person"),
-        amount: text(value, "amount"),
-        direction: int(value, "direction"),
+        amounts: model(amounts),
+        estimated_total: text(value, "estimated_total"),
         avatar_color: color(value),
         initial: text(value, "initial"),
     }
@@ -362,9 +379,19 @@ pub(super) fn fixture(name: &str) -> AppWindow {
     string_property!("selected-entity-name", set_selected_entity_name);
     string_property!("balance-caption", set_balance_caption);
     string_property!("balance-amount", set_balance_amount);
+    string_property!("fx-rates-date", set_fx_rates_date);
+    string_property!("fx-rates-note", set_fx_rates_note);
     string_property!("form-description", set_form_description);
     string_property!("form-amount", set_form_amount);
     string_property!("form-currency", set_form_currency);
+    if value.get("form-currencies").is_some() {
+        app.set_form_currencies(model(
+            items(&value, "form-currencies")
+                .iter()
+                .map(|item| SharedString::from(item.as_str().unwrap_or_default()))
+                .collect::<Vec<_>>(),
+        ));
+    }
     string_property!("form-payer", set_form_payer);
     string_property!("form-payer-id", set_form_payer_id);
     string_property!("editing-version", set_editing_version);
@@ -480,6 +507,15 @@ pub(super) fn fixture(name: &str) -> AppWindow {
     );
     string_property!("settings-group-id", set_settings_group_id);
     string_property!("settings-group-name", set_settings_group_name);
+    string_property!("settings-home-currency", set_settings_home_currency);
+    if value.get("settings-currencies").is_some() {
+        app.set_settings_currencies(model(
+            items(&value, "settings-currencies")
+                .iter()
+                .map(|item| SharedString::from(item.as_str().unwrap_or_default()))
+                .collect::<Vec<_>>(),
+        ));
+    }
     string_property!("settings-rename-value", set_settings_rename_value);
     string_property!("settings-rename-error", set_settings_rename_error);
     bool_property!("settings-can-rename", set_settings_can_rename);
@@ -642,10 +678,7 @@ pub(super) fn fixture(name: &str) -> AppWindow {
         ));
     }
     if value.get("amount-field-label").is_none() {
-        app.set_amount_field_label(SharedString::from(format!(
-            "Amount in {}",
-            app.get_form_currency()
-        )));
+        app.set_amount_field_label(SharedString::from("Amount"));
     }
     if value.get("payer-button-label").is_none() {
         app.set_payer_button_label(SharedString::from(format!(

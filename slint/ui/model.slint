@@ -15,11 +15,20 @@ export struct ExpenseItem {
     accessible_label: string,
 }
 
-export struct BalanceItem {
-    person: string,
+export struct BalanceAmountItem {
     amount: string,
     // PoC direction: positive = 1, negative = -1, neutral = 0.
     direction: int,
+}
+
+export struct BalanceItem {
+    person: string,
+    // One line per non-zero currency balance of this person (fx milestone:
+    // per-person entries listing all currencies).
+    amounts: [BalanceAmountItem],
+    // Estimated home-currency total when the person holds foreign balances
+    // and daily rates are cached ("~ 66.00 EUR"); empty otherwise.
+    estimated-total: string,
     avatar_color: color,
     initial: string,
 }

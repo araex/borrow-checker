@@ -945,6 +945,9 @@ mod tests {
                 Effect::Render(_) | Effect::Notify(_) => {}
                 // Sync/backend effects are driven by the shell, not these tests.
                 Effect::Sync(_) | Effect::OpenBackend(_) => {}
+                // FX fetches are driven by the shell; tests answer them
+                // explicitly with Event::FxRatesLoaded when needed.
+                Effect::FetchFxRates(_) => {}
             }
         }
     }
@@ -1036,6 +1039,8 @@ mod tests {
             description: description.to_string(),
             amount_text: amount.to_string(),
             currency: editor.currency,
+            convert_currency: String::new(),
+            rate_text: String::new(),
             datetime_text: editor.datetime_text,
             paid_by: editor.paid_by,
             split_mode: editor.split_mode,
