@@ -659,10 +659,7 @@ pub(super) fn fixture(name: &str) -> AppWindow {
         ));
     }
     if value.get("amount-field-label").is_none() {
-        app.set_amount_field_label(SharedString::from(format!(
-            "Amount in {}",
-            app.get_form_currency()
-        )));
+        app.set_amount_field_label(SharedString::from("Amount"));
     }
     if value.get("payer-button-label").is_none() {
         app.set_payer_button_label(SharedString::from(format!(

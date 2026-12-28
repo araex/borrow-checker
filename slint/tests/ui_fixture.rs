@@ -60,6 +60,39 @@ fn bump(counter: &Rc<Cell<usize>>) -> impl FnMut() + 'static {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn editor_currency_dropdown_selects_every_allowed_currency() {
+    i_slint_backend_testing::init_no_event_loop();
+    let app = fixture("editor.json");
+    // The currency is the teal prefix string in the amount field...
+    assert_label(&app, "Currency: EUR");
+    assert_eq!(app.get_sheet(), "", "dropdown is not a sheet/screen");
+    // ...tapping it opens an inline dropdown listing every allowed currency.
+    click(&button(&app, "Currency: EUR"));
+    for code in ["EUR", "USD", "GBP", "CHF", "JPY"] {
+        assert_label(&app, &format!("Currency {code}"));
+    }
+    // Every currency is selectable — cycle through all five (the dropdown
+    // previously appeared to offer only CHF).
+    let weak = app.as_weak();
+    app.on_currency_picked(move |currency| {
+        // Simulate the shell/core roundtrip: the picked currency becomes the
+        // draft currency and the view re-renders with it.
+        if let Some(app) = weak.upgrade() {
+            app.set_form_currency(currency);
+        }
+    });
+    for code in ["USD", "GBP", "CHF", "JPY", "EUR"] {
+        click(&button(&app, &format!("Currency {code}")));
+        assert_eq!(app.get_form_currency(), code, "picking {code}");
+        assert_eq!(app.get_sheet(), "", "dropdown is not a sheet");
+        if code != "EUR" {
+            // Reopen the dropdown from the updated prefix for the next pick.
+            click(&button(&app, &format!("Currency: {code}")));
+        }
+    }
+}
+
+#[test]
 fn home_fixture_tabs_sync_ledger_and_debug_hook() {
     i_slint_backend_testing::init_no_event_loop();
     let app = fixture("home.json");
@@ -148,14 +181,12 @@ fn editor_fixture_labels_save_payer_and_inline_splits() {
     i_slint_backend_testing::init_no_event_loop();
     let app = fixture("editor.json");
     assert_eq!(app.get_sheet(), "");
-    assert_label(&app, "Amount in EUR");
-    assert_label(&app, "EUR");
+    assert_label(&app, "Amount");
     assert_label(&app, "Description");
-    // The editor now offers the allowed-currency picker (fx milestone);
-    // the conversion section is present but unrated by default.
-    assert_label(&app, "Currency");
-    assert_label(&app, "Track in another currency (optional)");
-    assert!(button(&app, "CHF").accessible_enabled().unwrap());
+    // The currency stays the teal prefix string in the amount field; tapping
+    // it opens an inline dropdown (not a sheet/screen).
+    assert_eq!(app.get_sheet(), "");
+    assert_label(&app, "Currency: EUR");
     assert!(
         ElementHandle::find_by_accessible_label(&app, "Time")
             .next()
@@ -899,6 +930,33 @@ fn participant_checked(app: &AppWindow, member_id: &str) -> bool {
         .find(|participant| participant.id == member_id)
         .map(|participant| participant.checked)
         .unwrap()
+}
+
+#[test]
+fn shell_currency_and_rate_roundtrip_through_core_updates_the_prefix() {
+    i_slint_backend_testing::init_no_event_loop();
+    let fixture = ShellFixture::new("fx-roundtrip");
+    fixture.wire();
+    fixture.open_editor();
+    // The user's exact scenario: the core processes SetDraftCurrency and
+    // emits Render — the teal prefix must follow, without any form-context
+    // change (regression: the FX setters lived in the form-changed-only
+    // path, so the prefix stayed stale).
+    fixture.dispatch(Event::SetDraftCurrency("JPY".to_string()));
+    assert_eq!(fixture.app.get_form_currency(), "JPY");
+    // Rate roundtrip: typing a rate updates the field and the live preview.
+    fixture.dispatch(Event::SetDraftRate("0.5".to_string()));
+    assert_eq!(fixture.app.get_form_rate(), "0.5");
+    // 12 JPY at 0.5 to home EUR → tracked as EUR 6.00.
+    assert_eq!(
+        fixture.app.get_form_converted_preview(),
+        "→ tracked as 6.00 EUR"
+    );
+    // Changing the currency clears the rate in the UI as well.
+    fixture.dispatch(Event::SetDraftCurrency("USD".to_string()));
+    assert_eq!(fixture.app.get_form_currency(), "USD");
+    assert_eq!(fixture.app.get_form_rate(), "");
+    assert_eq!(fixture.app.get_form_converted_preview(), "");
 }
 
 #[test]

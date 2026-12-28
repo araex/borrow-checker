@@ -20,7 +20,7 @@ rate is agreed, confirmed and frozen exact into the event.
 | D1 | Conversion happens **at expense time** via an optional manual rate; the payment-time quote/confirm flow is **dropped** (too complicated). | Simplest model that preserves exact accounting; matches how people actually record "I paid in CHF, count it as EUR". |
 | D2 | A rated expense **preserves original amount, currency and rate as data** (dual-tracked data, single debt). The debt lives in the converted currency. | Immutable history never loses information; the expense list can show both. |
 | D3 | Rate quote is **payment-currency-first**: "1 CHF = 0.952 EUR" for expenses, "1 EUR = 0.952 CHF" for settlements. Math is `debt = paid × rate` in both. | Matches the existing code (`obligation == amount × rate`); the spec docs are updated to the code, not vice versa. |
-| D4 | Balance view: **per-currency exact sections** plus a converted total in the **home currency** prefixed `~`. | Per-currency numbers are exact and offline-safe; the total is honestly labeled an estimate. |
+| D4 | Balance view: **one entry per person** listing all their non-zero currency balances, plus a per-person estimated total in the **home currency** prefixed `~` when they hold foreign balances. (Revised from per-currency sections per user feedback.) | Per-person numbers are exact and offline-safe; the estimate is honestly labeled. |
 | D5 | `~` because the overview uses **only the daily rate**, not historic rates. Offline or fetch failure → per-currency sections only, no total. | The estimate label says exactly what the number is. |
 | D6 | **Home currency is an explicit group setting saved in the backend** (synced domain event, editable in group settings). Default EUR. Not derived from the first expense. | No derivation ambiguity; all devices agree; visible and editable. |
 | D7 | **Allowed currency list is hardcoded per software version**: USD, EUR, GBP, CHF, JPY (EUR default). Same list for every picker. Lists only **grow** across versions. | Same as the old app; simple; known tradeoff accepted: older versions can't validate newer currencies in synced events (format_version gating). |
@@ -98,16 +98,21 @@ Never an input to any accounting math.
 
 ## 4. User flows
 
-### 4.1 Expense editor — optional manual rate
+### 4.1 Expense editor — optional manual rate (UI revised 2026-12-28 per user feedback)
 
-- Currency picker offers the 5 allowed currencies (EUR default), as today's editor
-  but widened.
-- An optional "convert" affordance (e.g. a chip/toggle "Track in another currency")
-  reveals: target currency picker (the same 5) and a rate field quoted payment-first
-  ("1 CHF = ___ EUR"). Leave empty → unrated expense, exactly like today.
-- On save with a rate: the editor shows the computed converted amount before
-  confirming ("CHF 100 → tracked as EUR 95.20"). Editing a rated expense re-freezes
-  the converted amount through the normal expense edit flow.
+- The currency selector is the **teal prefix string inside the amount field**
+  (as before the FX work); tapping it opens an **inline dropdown popup**
+  listing the 5 allowed currencies (current checked) — not a sheet or screen.
+- When the expense currency differs from the group's **home currency**, an optional
+  **"Fixed rate to home"** field appears, quoted payment-first
+  ("1 CHF = ___ EUR"). There is **no target chooser**: the conversion target is
+  always the home currency. Leave empty → unrated expense, exactly like today.
+- The editor shows the computed converted amount live ("→ tracked as EUR 95.20").
+  Editing a rated expense re-freezes the converted amount through the normal edit flow.
+- **Clearing rules**: changing the expense currency clears the rate (pair-specific);
+  an acknowledged home-currency change clears any conversion input on an open draft
+  for that group (the rate is relative to home). Saved rated expenses keep their
+  frozen converted currency as immutable history.
 - Expense rows show both: "CHF 100 → EUR 95.20" (original preserved, tracking clear).
 
 ### 4.2 Group settings — home currency
@@ -116,15 +121,17 @@ Never an input to any accounting math.
   (the 5 allowed currencies). Saves via `group.home_currency_set`, acknowledged like
   rename. Default EUR for groups that never set it.
 
-### 4.3 Balance view
+### 4.3 Balance view (revised 2026-12-28 per user feedback: per-person entries)
 
-- Balances tab lists **per-currency sections**: each currency with nonzero balances
-  gets its own exact rows (rated expenses appear in their converted currency's
-  section).
-- Below/above: the converted total in the home currency, prefixed `~`
-  ("~ EUR 212.40"), with the rate date available ("rates as of 2026-12-28").
+- Balances tab lists **one entry per person**, each listing all of that person's
+  non-zero balances, one line per currency (home currency first). Fully settled
+  persons keep a single neutral home-currency line.
+- When a person holds balances outside the home currency and daily rates are
+  cached, their entry gains an **estimated total line** in the home currency,
+  prefixed `~` ("~ EUR 66.00") — an estimate, daily rates only. A rate-date
+  caption ("Estimated totals use daily rates as of …") shows once above the list.
 - Rates load lazily on first need; until loaded (or on failure) only the exact
-  per-currency sections show. A failed fetch retries on the next view open.
+  lines show. A failed fetch is not auto-retried within the session.
 
 ### 4.4 Settlement — two modes
 
@@ -161,8 +168,8 @@ Never an input to any accounting math.
 | Purpose | Exact copy |
 |---|---|
 | Home currency setting | `Home currency` · `Rates as of {date}` |
-| Expense conversion | `Track in another currency` · `1 {original} =` · `Tracked as {amount} {currency}` · `{original} {amount} → {converted} {amount}` |
-| Overview total | `~ {amount} {currency}` (the `~` marks the estimate) |
+| Expense conversion | `Fixed rate to home (optional): 1 {original} = … {home}` · `→ tracked as {amount} {currency}` · `Currency: {code}` (dropdown button) |
+| Per-person estimate | `~ {amount} {home}` (line inside the person's balance entry) · `Estimated totals use daily rates as of {date}` |
 | Offline rates | `Exchange rates unavailable. Balances are shown per currency.` |
 | Settle-all | `Settle all in {currency}` · `Rate: 1 {payment} = {rate} {obligation}` · `Pay {amount} {payment} → clears {amount} {obligation}` |
 | Manual rate | `Enter rate manually` · `Rates unavailable offline. Enter the rate you agreed.` |

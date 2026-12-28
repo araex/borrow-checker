@@ -340,11 +340,11 @@ pub struct EditorVm {
     pub assigned_ok: bool,
     pub can_save: bool,
     pub save_hint: String,
-    /// Optional conversion inputs (fx-multi-currency design D2): target
-    /// currency (empty = unrated expense) and the manual rate text, plus a
-    /// live preview of the frozen converted amount when the inputs parse.
-    pub convert_currency: String,
+    /// Optional fixed conversion rate to the home currency (fx design): the
+    /// rate text, the home currency it targets, and a live preview of the
+    /// frozen converted amount when the inputs parse.
     pub rate_text: String,
+    pub home_currency: String,
     pub converted_preview: String,
     #[serde(default)]
     pub draft_impacts: Vec<DraftImpactVm>,
@@ -1514,8 +1514,13 @@ fn build_editor(model: &Model) -> EditorVm {
         assigned_ok: previews.assigned_ok,
         can_save,
         save_hint,
-        convert_currency: draft.convert_currency.clone(),
         rate_text: draft.rate_text.clone(),
+        home_currency: model
+            .session
+            .draft_group
+            .or(model.session.current_group)
+            .map(|group_id| validation::group_currency(model, group_id))
+            .unwrap_or_else(|| "EUR".to_string()),
         converted_preview: conversion_preview(draft),
         draft_impacts,
         error: draft.error.clone(),

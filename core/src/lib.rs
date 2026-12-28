@@ -787,8 +787,8 @@ pub enum Event {
     SetDraftDescription(String),
     SetDraftAmount(String),
     SetDraftCurrency(String),
-    /// Optional conversion inputs (fx-multi-currency design D2).
-    SetDraftConvertCurrency(String),
+    /// Optional fixed conversion rate to the home currency (fx design: the
+    /// target is always home, there is no target chooser).
     SetDraftRate(String),
     SetDraftDatetime(String),
     SetDraftPayer(Option<Uuid>),
@@ -2082,6 +2082,17 @@ fn acknowledge_save(
                 announcement = Some(format!("Group renamed to {group_name}."));
             }
             ManagementOperationKind::SetHomeCurrency => {
+                // A fixed conversion rate is relative to the home currency:
+                // changing home clears any conversion input on an open draft
+                // for this group (fx design: the rate option must not survive
+                // a home-currency change).
+                if model.session.draft_group == Some(pending.target_id)
+                    || model.session.current_group == Some(pending.target_id)
+                {
+                    model.session.draft.convert_currency.clear();
+                    model.session.draft.rate_text.clear();
+                    bump_draft_revision(model);
+                }
                 announcement = Some(format!("Home currency set to {}.", pending.name));
             }
             ManagementOperationKind::AddMember => {
@@ -3715,16 +3726,29 @@ impl App for BorrowChecker {
             }
             Event::SetDraftCurrency(currency) => {
                 model.session.draft.currency = currency;
-                bump_draft_revision(model);
-                render::render()
-            }
-            Event::SetDraftConvertCurrency(currency) => {
-                model.session.draft.convert_currency = currency;
+                // A rate is specific to its currency pair: changing the
+                // expense currency clears any conversion input.
+                model.session.draft.convert_currency.clear();
+                model.session.draft.rate_text.clear();
                 bump_draft_revision(model);
                 render::render()
             }
             Event::SetDraftRate(text) => {
-                model.session.draft.rate_text = text;
+                // The optional fixed rate is always to the group's home
+                // currency (fx design: no target chooser). Entering a rate
+                // targets home; clearing the text clears the conversion.
+                model.session.draft.rate_text = text.clone();
+                if text.trim().is_empty() {
+                    model.session.draft.convert_currency.clear();
+                } else {
+                    let home = model
+                        .session
+                        .draft_group
+                        .or(model.session.current_group)
+                        .map(|group_id| validation::group_currency(model, group_id))
+                        .unwrap_or_else(|| "EUR".to_string());
+                    model.session.draft.convert_currency = home;
+                }
                 bump_draft_revision(model);
                 render::render()
             }
@@ -4686,7 +4710,7 @@ mod tests {
         assert_eq!(actual.staging, expected.staging);
     }
 
-    fn save_succeeded(core: &TestCore, operation: &PersistOperation) -> Event {
+    pub(crate) fn save_succeeded(core: &TestCore, operation: &PersistOperation) -> Event {
         Event::SaveSucceeded {
             change_id: operation.change_id,
             version: operation.model.version,
@@ -4918,7 +4942,7 @@ mod tests {
         });
     }
 
-    fn raw_persist_effects(core: &TestCore, event: Event) -> Vec<PersistOperation> {
+    pub(crate) fn raw_persist_effects(core: &TestCore, event: Event) -> Vec<PersistOperation> {
         persist_operations(core.process_event_raw(event))
     }
 
@@ -9706,7 +9730,8 @@ mod fx_tests {
     use super::*;
     use crate::domain::{Group, Member, Ratio, Split, SplitKind, SplitMode};
     use crate::tests::{
-        draft_from_vm, entity_id, persist_effects, select, setup_two_members,
+        draft_from_vm, entity_id, persist_effects, raw_persist_effects, save_succeeded, select,
+        setup_two_members,
     };
     use std::str::FromStr;
 
@@ -9866,6 +9891,53 @@ mod fx_tests {
         );
         assert!(!balances.is_empty());
         assert!(balances.keys().all(|(_, currency)| currency == "EUR"));
+    }
+
+    #[test]
+    fn fixed_rate_targets_home_and_clears_on_currency_or_home_change() {
+        let core = setup_two_members();
+        let ana = entity_id(&core, "Ana");
+        let group_id = core.view().groups[0].id;
+        core.process_event(select(&core, ana));
+        core.process_event(Event::OpenExpenseForm(None));
+        core.process_event(Event::SetDraftAmount("100".to_string()));
+        core.process_event(Event::SetDraftCurrency("CHF".to_string()));
+        // Entering a rate targets the home currency (EUR); no chooser.
+        core.process_event(Event::SetDraftRate("0.952".to_string()));
+        {
+            let model = &raw_persist_effects(&core, Event::DismissError)
+                .first()
+                .map(|op| op.model.clone());
+            let _ = model;
+        }
+        assert_eq!(core.view().editor.rate_text, "0.952");
+        assert_eq!(core.view().editor.home_currency, "EUR");
+        assert_eq!(
+            core.view().editor.converted_preview,
+            "→ tracked as 95.20 EUR"
+        );
+
+        // Changing the expense currency clears the rate (pair-specific).
+        core.process_event(Event::SetDraftCurrency("USD".to_string()));
+        assert_eq!(core.view().editor.rate_text, "");
+        assert_eq!(core.view().editor.converted_preview, "");
+
+        // Re-enter a rate, then change the HOME currency: the acknowledged
+        // setting change clears the draft's conversion input.
+        core.process_event(Event::SetDraftRate("0.9".to_string()));
+        assert_eq!(core.view().editor.rate_text, "0.9");
+        let published = raw_persist_effects(
+            &core,
+            Event::SetHomeCurrency {
+                group_id,
+                home_currency: "CHF".to_string(),
+            },
+        )
+        .remove(0);
+        core.process_event(save_succeeded(&core, &published));
+        assert_eq!(core.view().group_settings.home_currency, "CHF");
+        assert_eq!(core.view().editor.rate_text, "");
+        assert_eq!(core.view().editor.converted_preview, "");
     }
 
     #[test]

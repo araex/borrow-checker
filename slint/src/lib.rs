@@ -396,24 +396,6 @@ fn set_raw_editor(ui: &AppWindow, vm: &ViewModel) {
     let editor = &vm.editor;
     ui.set_form_description(ss(editor.description.clone()));
     ui.set_form_amount(ss(editor.amount_text.clone()));
-    let currency = if editor.currency.is_empty() {
-        vm.group
-            .as_ref()
-            .map(|group| group.currency.clone())
-            .unwrap_or_else(|| "EUR".to_string())
-    } else {
-        editor.currency.clone()
-    };
-    ui.set_form_currency(ss(currency));
-    // Expense currency picker + optional manual conversion (design D2/D7).
-    ui.set_form_currencies(mrc(editor
-        .currencies
-        .iter()
-        .map(|currency| ss(currency.as_str()))
-        .collect::<Vec<_>>()));
-    ui.set_form_convert_currency(ss(editor.convert_currency.clone()));
-    ui.set_form_rate(ss(editor.rate_text.clone()));
-    ui.set_form_converted_preview(ss(editor.converted_preview.clone()));
     ui.set_custom_shares(mrc(editor
         .custom_shares
         .iter()
@@ -451,7 +433,22 @@ fn set_editor_view(ui: &AppWindow, vm: &ViewModel) {
         SplitMode::Custom => "custom",
         SplitMode::Remainder => "remainder",
     };
-    ui.set_amount_field_label(ss(format!("Amount in {currency}")));
+    ui.set_amount_field_label(ss("Amount"));
+    // FX fields always refresh from the core VM (unlike raw typing fields,
+    // which are preserved across re-renders): the currency prefix, the rate
+    // and the preview are discrete picks / derived values that must reflect
+    // core-side changes (currency picks, rate clearing on currency or home
+    // change) even when the form context did not change. During typing the
+    // core echoes the raw text back unchanged, so this is a no-op then.
+    ui.set_form_currency(ss(currency));
+    ui.set_form_currencies(mrc(editor
+        .currencies
+        .iter()
+        .map(|currency| ss(currency.as_str()))
+        .collect::<Vec<_>>()));
+    ui.set_form_home_currency(ss(editor.home_currency.clone()));
+    ui.set_form_rate(ss(editor.rate_text.clone()));
+    ui.set_form_converted_preview(ss(editor.converted_preview.clone()));
     ui.set_payer_button_label(ss(format!("Paid by {payer_name}")));
     ui.set_split_mode_button_label(ss(format!("and split {split_name}")));
     ui.set_split_mode_equal_label(ss("and split equally"));
@@ -3256,26 +3253,6 @@ fn wire_callbacks(
                     &core,
                     &storage,
                     Event::SetDraftCurrency(currency.to_string()),
-                    last_form_context.as_ref(),
-                );
-            }
-        });
-    }
-    {
-        let ui_handle = ui.as_weak();
-        let core = core.clone();
-        let storage = storage.clone();
-        let last_form_context = last_form_context.clone();
-        ui.on_convert_currency_picked(move |currency| {
-            if let Some(ui) = ui_handle.upgrade() {
-                if ui.get_write_locked() {
-                    return;
-                }
-                dispatch(
-                    &ui,
-                    &core,
-                    &storage,
-                    Event::SetDraftConvertCurrency(currency.to_string()),
                     last_form_context.as_ref(),
                 );
             }

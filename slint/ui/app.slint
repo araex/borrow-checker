@@ -700,6 +700,7 @@ component TextField inherits Rectangle {
     }
     callback edited(text: string);
     callback accepted();
+    callback prefix-clicked();
     height: root.big ? 80px : 64px;
     horizontal-stretch: 1;
     forward-focus: editor;
@@ -724,16 +725,19 @@ component TextField inherits Rectangle {
                 vertical-stretch: 0;
                 horizontal-stretch: 0;
             }
-            Text {
-                text: root.prefix;
+            TouchArea {
                 visible: root.prefix != "";
-                accessible-role: AccessibleRole.text;
-                accessible-label: root.prefix;
-                color: root.big ? Colors.positive : Colors.muted;
-                font-size: root.big ? 30px : 14px;
-                font-weight: 600;
-                vertical-alignment: center;
-                horizontal-stretch: 0;
+                clicked => { root.prefix-clicked(); }
+                Text {
+                    text: root.prefix;
+                    accessible-role: AccessibleRole.button;
+                    accessible-label: "Currency: " + root.prefix;
+                    color: root.big ? Colors.positive : Colors.muted;
+                    font-size: root.big ? 30px : 14px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    horizontal-stretch: 0;
+                }
             }
             // Viewport for the editor. Slint's TextInput does not scroll on its own —
             // its docs delegate that to the enclosing widget via
@@ -1723,10 +1727,10 @@ export component AppWindow inherits Window {
     // design D2/D7): the allowed list, the conversion target (empty = unrated),
     // the rate text and the core-computed frozen-amount preview.
     in-out property <[string]> form-currencies: [];
-    in-out property <string> form-convert-currency: "";
+    in-out property <string> form-home-currency: "EUR";
     in-out property <string> form-rate: "";
     in-out property <string> form-converted-preview: "";
-    in-out property <string> amount-field-label: "Amount in EUR";
+    in-out property <string> amount-field-label: "Amount";
     in-out property <string> form-payer: "Choose payer";
     in-out property <string> payer-button-label: "Paid by Ana";
     in-out property <string> split-mode-button-label: "and split equally";
@@ -1803,7 +1807,6 @@ export component AppWindow inherits Window {
     callback description-changed(text: string);
     callback amount-changed(text: string);
     callback currency-picked(currency: string);
-    callback convert-currency-picked(currency: string);
     callback rate-changed(text: string);
     callback custom-share-changed(id: string, text: string);
     callback remove-custom-row(id: string);
@@ -3035,79 +3038,76 @@ export component AppWindow inherits Window {
                             live-region: root.sheet == "" ? AccessibleLiveness.assertive : AccessibleLiveness.off;
                             dismissible: false;
                         }
-                        TextField {
-                            label: root.amount-field-label;
-                            prefix: root.form-currency;
-                            input-type: InputType.decimal;
-                            big: true;
-                            autofocus: true;
-                            value <=> root.form-amount;
-                            edited(text) => { root.record-event("set_draft_amount"); root.amount-changed(text); }
-                        }
-                        VerticalLayout {
+                        HorizontalLayout {
                             spacing: Metrics.s2;
-                            Small { text: "Currency"; accessible-label: "Currency"; }
-                            HorizontalLayout {
-                                spacing: Metrics.s2;
-                                for currency in root.form-currencies: Btn {
-                                    text: currency;
-                                    filled: currency == root.form-currency;
-                                    enabled: !root.write-locked;
-                                    clicked => {
-                                        if currency != root.form-currency {
+                            TextField {
+                                label: root.amount-field-label;
+                                // The currency stays the teal prefix string in
+                                // the amount field, as before; tapping it opens
+                                // an inline dropdown (not a sheet/screen).
+                                prefix: root.form-currency;
+                                prefix-clicked => { currency-popup.show(); }
+                                input-type: InputType.decimal;
+                                big: true;
+                                autofocus: true;
+                                value <=> root.form-amount;
+                                horizontal-stretch: 1;
+                                edited(text) => { root.record-event("set_draft_amount"); root.amount-changed(text); }
+                            }
+                        }
+                        // Inline dropdown popup for the currency prefix.
+                        currency-popup := PopupWindow {
+                            x: Metrics.s4;
+                            y: 88px;
+                            width: 220px;
+                            Rectangle {
+                                background: Colors.card;
+                                border-color: Colors.outline;
+                                border-width: 1px;
+                                border-radius: Metrics.radius-card;
+                                VerticalLayout {
+                                    padding: Metrics.s2;
+                                    spacing: Metrics.s1;
+                                    for currency in root.form-currencies: Target {
+                                        background: Colors.card;
+                                        accessible-label: "Currency " + currency;
+                                        clicked => {
                                             root.record-event("set_draft_currency");
                                             root.currency-picked(currency);
+                                            currency-popup.close();
+                                        }
+                                        HorizontalLayout {
+                                            padding: Metrics.s3;
+                                            spacing: Metrics.s3;
+                                            Body { text: currency; horizontal-stretch: 1; accessible-label: currency; }
+                                            Icon {
+                                                kind: "check";
+                                                color: Colors.positive;
+                                                visible: root.form-currency == currency;
+                                                width: 14px;
+                                                height: 14px;
+                                                horizontal-stretch: 0;
+                                                vertical-stretch: 0;
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
-                        VerticalLayout {
+                        // Optional fixed conversion rate to the HOME currency
+                        // (fx design: no target chooser). Only meaningful when
+                        // the expense currency differs from home.
+                        if root.form-currency != root.form-home-currency: VerticalLayout {
                             spacing: Metrics.s2;
-                            Small {
-                                text: "Track in another currency (optional)";
-                                color: Colors.muted;
-                                accessible-label: "Track in another currency (optional)";
+                            TextField {
+                                label: "Fixed rate to home (optional): 1 " + root.form-currency + " = … " + root.form-home-currency;
+                                input-type: InputType.decimal;
+                                value <=> root.form-rate;
+                                edited(text) => { root.record-event("set_draft_rate"); root.rate-changed(text); }
                             }
-                            HorizontalLayout {
-                                spacing: Metrics.s2;
-                                Btn {
-                                    text: "—";
-                                    filled: root.form-convert-currency == "";
-                                    enabled: !root.write-locked;
-                                    accessible-label: "Do not convert";
-                                    clicked => {
-                                        if root.form-convert-currency != "" {
-                                            root.record-event("set_draft_convert_currency");
-                                            root.convert-currency-picked("");
-                                        }
-                                    }
-                                }
-                                for currency in root.form-currencies: Btn {
-                                    text: currency;
-                                    visible: currency != root.form-currency;
-                                    filled: currency == root.form-convert-currency;
-                                    enabled: !root.write-locked;
-                                    clicked => {
-                                        if currency != root.form-convert-currency {
-                                            root.record-event("set_draft_convert_currency");
-                                            root.convert-currency-picked(currency);
-                                        }
-                                    }
-                                }
-                            }
-                            if root.form-convert-currency != "": VerticalLayout {
-                                spacing: Metrics.s2;
-                                TextField {
-                                    label: "Rate: 1 " + root.form-currency + " = … " + root.form-convert-currency;
-                                    input-type: InputType.decimal;
-                                    value <=> root.form-rate;
-                                    edited(text) => { root.record-event("set_draft_rate"); root.rate-changed(text); }
-                                }
-                                if root.form-converted-preview != "": Small {
-                                    text: root.form-converted-preview;
-                                    accessible-label: root.form-converted-preview;
-                                }
+                            if root.form-converted-preview != "": Small {
+                                text: root.form-converted-preview;
+                                accessible-label: root.form-converted-preview;
                             }
                         }
                         TextField {
