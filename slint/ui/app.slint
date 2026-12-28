@@ -2016,12 +2016,10 @@ export component AppWindow inherits Window {
                     dismiss => { root.record-event("dismiss_error"); root.dismiss-error(); }
                     retry => { root.record-event("retry_save"); root.retry-save(); }
                 }
-                if root.cancel-save-visible: Btn {
-                    text: "Cancel";
-                    accessible-label: "Cancel";
-                    clicked => { root.record-event("cancel_save"); root.cancel-save(); }
-                }
-                if root.load-error-text != "": ErrorBanner {
+                // At most one error banner is shown (first non-empty slot
+                // wins): stacking several would push the app bar — the main
+                // navigation — far down the screen.
+                if root.load-error-text != "" && root.error-text == "": ErrorBanner {
                     text: root.load-error-text;
                     live-region: root.sheet == "" ? AccessibleLiveness.assertive : AccessibleLiveness.off;
                     retry-visible: true;
@@ -2029,13 +2027,13 @@ export component AppWindow inherits Window {
                     retry-accessible-label: "Retry load";
                     retry => { root.record-event("retry_load"); root.retry-load(); }
                 }
-                if root.sync-error-text != "": ErrorBanner {
+                if root.sync-error-text != "" && root.error-text == "" && root.load-error-text == "": ErrorBanner {
                     text: root.sync-error-text;
                     live-region: root.sheet == "" ? AccessibleLiveness.assertive : AccessibleLiveness.off;
                     retry-visible: false;
                     dismissible: false;
                 }
-                if root.ledger-error-text != "": ErrorBanner {
+                if root.ledger-error-text != "" && root.error-text == "" && root.load-error-text == "" && root.sync-error-text == "": ErrorBanner {
                     text: root.ledger-error-text;
                     live-region: root.sheet == "" ? AccessibleLiveness.assertive : AccessibleLiveness.off;
                     retry-visible: true;
@@ -2043,13 +2041,18 @@ export component AppWindow inherits Window {
                     retry-accessible-label: root.retry-group-load-label;
                     retry => { root.record-event("retry_ledger_load"); root.retry-ledger-load(); }
                 }
-                if root.remote-recovery-visible: ErrorBanner {
+                if root.remote-recovery-visible && root.error-text == "" && root.load-error-text == "" && root.sync-error-text == "" && root.ledger-error-text == "": ErrorBanner {
                     text: "The remote has no dataset yet. Your local data is kept.";
                     live-region: root.sheet == "" ? AccessibleLiveness.assertive : AccessibleLiveness.off;
                     retry-visible: true;
                     dismissible: false;
                     retry-accessible-label: "Set up remote";
                     retry => { root.record-event("recover_remote"); root.recover-remote-clicked(); }
+                }
+                if root.cancel-save-visible: Btn {
+                    text: "Cancel";
+                    accessible-label: "Cancel";
+                    clicked => { root.record-event("cancel_save"); root.cancel-save(); }
                 }
 
             }

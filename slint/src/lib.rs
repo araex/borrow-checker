@@ -612,7 +612,13 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
     // stale Retry banner. Track it separately from ordinary notifications.
     {
         let mut context = last_form_context.borrow_mut();
-        if !recovery_visible && vm.error.is_none() {
+        // A toast must never duplicate a global error banner: if any banner
+        // slot is active, the message is already on screen.
+        let banner_active = vm.error.is_some()
+            || vm.load_error.is_some()
+            || vm.sync_error.is_some()
+            || vm.group_load_error.is_some();
+        if !recovery_visible && !banner_active {
             match (&context.recovery_toast, &vm.recovery_message) {
                 (Some(previous), Some(message)) if previous == message => {}
                 (_, Some(message)) => {

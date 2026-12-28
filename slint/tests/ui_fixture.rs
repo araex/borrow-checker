@@ -1013,23 +1013,50 @@ fn onboarding_global_retries_and_identity_callbacks() {
     i_slint_backend_testing::init_no_event_loop();
     let app = fixture("onboarding.json");
     assert_label(&app, "Who are you?");
-    assert_label(&app, "Something went wrong. Try again.");
     assert_label(&app, "Display name");
+    // Only the highest-priority error banner is shown at a time: with
+    // error-text set, the load/ledger banners and their retry buttons are
+    // suppressed, so a single banner never pushes the app bar away.
+    assert_label(&app, "Couldn't save locally — the change wasn't saved. Try again.");
+    assert!(
+        ElementHandle::find_by_accessible_label(&app, "Something went wrong. Try again.")
+            .next()
+            .is_none()
+    );
     assert_eq!(button(&app, "Retry save").accessible_enabled(), Some(true));
-    assert_eq!(button(&app, "Retry load").accessible_enabled(), Some(true));
-    assert_eq!(
-        button(&app, "Retry group load").accessible_enabled(),
-        Some(true)
+    assert!(ElementHandle::find_by_accessible_label(&app, "Retry load").next().is_none());
+    assert!(
+        ElementHandle::find_by_accessible_label(&app, "Retry group load")
+            .next()
+            .is_none()
     );
 
     let saves = counter();
     app.on_retry_save(bump(&saves));
     click(&button(&app, "Retry save"));
     assert_eq!(saves.get(), 1);
+
+    // Clearing error-text reveals the next banner in priority order.
+    app.set_error_text("".into());
+    assert_label(&app, "Something went wrong. Try again.");
+    assert_eq!(button(&app, "Retry load").accessible_enabled(), Some(true));
+    assert!(ElementHandle::find_by_accessible_label(&app, "Retry save").next().is_none());
+    assert!(
+        ElementHandle::find_by_accessible_label(&app, "Retry group load")
+            .next()
+            .is_none()
+    );
     let loads = counter();
     app.on_retry_load(bump(&loads));
     click(&button(&app, "Retry load"));
     assert_eq!(loads.get(), 1);
+
+    // Clearing the load error reveals the ledger banner.
+    app.set_load_error_text("".into());
+    assert_eq!(
+        button(&app, "Retry group load").accessible_enabled(),
+        Some(true)
+    );
     let group_loads = counter();
     app.on_retry_ledger_load(bump(&group_loads));
     click(&button(&app, "Retry group load"));
@@ -1677,8 +1704,14 @@ fn shell_failed_sync_shows_persistent_banner_until_next_attempt() {
         model: None,
         error: Some(SYNC_ERROR.to_string()),
     });
-    // The failure leaves a persistent banner, not just the transient toast.
+    // The failure leaves a persistent banner, and the same message is not
+    // duplicated as a transient toast overlay.
     assert_eq!(fixture.app.get_sync_error_text(), SYNC_ERROR);
+    assert_ne!(
+        fixture.app.get_toast(),
+        SYNC_ERROR,
+        "the sync failure must not be duplicated as a toast"
+    );
     // Clear the transient toast (it carries the same accessible label) so the
     // only remaining element with this label is the persistent banner.
     fixture.app.set_toast("".into());
@@ -1699,6 +1732,10 @@ fn shell_failed_sync_shows_persistent_banner_until_next_attempt() {
             .next()
             .is_none(),
         "the banner is gone once the next sync attempt starts"
+    );
+}
+
+#[test]
 fn shell_settle_up_proposes_and_records_plan() {
     i_slint_backend_testing::init_no_event_loop();
     let fixture = ShellFixture::new("settle-plan");

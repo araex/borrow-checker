@@ -402,6 +402,11 @@ pub fn sync_error_message(error: &StorageError) -> String {
             "The sync outcome is unknown. Check the remote before retrying.".to_string()
         }
         StorageError::Rejected(message) => message.clone(),
+        StorageError::Corrupt(_) | StorageError::InvalidData(_) | StorageError::IdConflict(_) => {
+            // Never leak the raw internal error (event IDs, hashes); same
+            // copy as the load path.
+            "This history can't be read — the saved data looks damaged.".to_string()
+        }
         other => other.to_string(),
     }
 }

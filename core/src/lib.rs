@@ -2803,8 +2803,11 @@ impl App for BorrowChecker {
                     model.set_authoritative_version(version);
                 }
                 if let Some(error) = error {
-                    model.session.sync_error = Some(error.clone());
-                    return notify(error);
+                    // One surface only: the persistent sync-error banner.
+                    // Also notifying would render the same message a second
+                    // time as a toast overlay.
+                    model.session.sync_error = Some(error);
+                    return render::render();
                 }
                 render::render()
             }
@@ -7148,7 +7151,8 @@ mod tests {
         assert_eq!(core.view().pending, 0);
         assert_eq!(core.view().groups.len(), 2);
 
-        // A failure report notifies and clears the busy state.
+        // A failure report records the persistent sync error (banner) and
+        // clears the busy state — without a duplicate toast notification.
         let effects = core.process_event(Event::Sync);
         let attempt_id = effects
             .iter()
@@ -7166,10 +7170,11 @@ mod tests {
             model: None,
             error: Some("offline".to_string()),
         });
-        assert!(effects.iter().any(|effect| match effect {
-            Effect::Notify(op) => op.operation.message == "offline",
-            _ => false,
-        }));
+        assert_eq!(core.view().sync_error.as_deref(), Some("offline"));
+        assert!(
+            !effects.iter().any(|effect| matches!(effect, Effect::Notify(_))),
+            "sync error surfaces as the banner only, never a duplicate toast"
+        );
     }
 
     #[test]
@@ -7209,13 +7214,12 @@ mod tests {
         // The retained integration is hydrated despite the failed push...
         assert_eq!(core.view().groups.len(), 2);
         assert_eq!(core.view().pending, 1);
-        // ...and the error is still surfaced.
+        // ...and the error is surfaced once, via the persistent sync-error
+        // banner, not a duplicate toast notification.
+        assert_eq!(core.view().sync_error.as_deref(), Some("push rejected"));
         assert!(
-            effects.iter().any(|effect| match effect {
-                Effect::Notify(op) => op.operation.message == "push rejected",
-                _ => false,
-            }),
-            "partial-sync failure still notifies"
+            !effects.iter().any(|effect| matches!(effect, Effect::Notify(_))),
+            "partial-sync failure must not also notify"
         );
     }
 
