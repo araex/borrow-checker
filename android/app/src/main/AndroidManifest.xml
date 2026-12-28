@@ -1,6 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <!-- Git sync and QR import open remotes over the network; without this
+         declaration Android blocks every socket and DNS query from the app
+         (surfaces as "No address associated with hostname"). -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <!-- QR invitation import: camera capture for scanning invite codes.
+         required=false so devices without a camera still install; scanning
+         then reports that no camera is available. -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+
     <!-- Pure native app: no Java/Kotlin code, the activity is NativeActivity and
          the Rust cdylib (libborrowchecker_slint.so) provides android_main. -->
     <application

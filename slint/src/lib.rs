@@ -10,11 +10,13 @@ pub mod config;
 pub mod invitation;
 mod logging;
 mod persist;
+pub mod scan;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::Mutex;
 
 use borrowchecker_core::domain::{Screen, SplitMode};
 use borrowchecker_core::{
@@ -1098,21 +1100,16 @@ fn dispatch(
                 );
             }
         }
+        // Repaint like the with-backend path: on a fresh device (no backend
+        // open yet) setup-form and QR-import errors must reach the setup
+        // page's error line too, not just the core's view model.
+        let vm = core.borrow().view();
+        push_view(ui, &vm, last_form_context);
         return;
     };
     dispatch_backend(ui, core, &*backend, storage, event, last_form_context);
 }
 
-/// Open (or switch to) the backend named by the setup screen.
-///
-/// The switch is staged: the destination is opened (bound, and initialized
-/// when fresh) and validate-loaded BEFORE the current handle is replaced, so
-/// a failed switch retains the old backend and core untouched. Opening
-/// another backend never transfers the current dataset implicitly, and
-/// credentials never carry over to a different endpoint. On success the core
-/// is rebuilt on the destination dataset — revision, history, selection and
-/// every in-flight attempt are dataset-specific and reset — and the shell's
-/// form context is reset with it.
 /// Staged backend-switch outcome: the opened destination storage, its loaded
 /// model and the storage-level pending list (used to seed the pending
 /// indication on the fresh core).
@@ -1122,11 +1119,61 @@ type OpenedBackend = (
     Vec<Uuid>,
 );
 
+/// Open (or switch to) the backend named by the setup screen: parse the
+/// form's config value, then run the shared staged open.
 fn handle_open_backend(
     ui: &AppWindow,
     core: &SharedCore,
     shared: &SharedStorage,
     config_value: serde_json::Value,
+    last_form_context: &RefCell<FormContext>,
+) {
+    let backend_kind = config_value
+        .get("backend")
+        .and_then(|v| v.as_str())
+        .unwrap_or("git");
+    let raw_backend_config = config_value
+        .get("backend_config")
+        .cloned()
+        .unwrap_or(serde_json::json!({}));
+    let parsed = match config::backend_config_from_setup(backend_kind, &raw_backend_config) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            tracing::error!("failed to open backend: {error}");
+            dispatch(
+                ui,
+                core,
+                shared,
+                Event::BackendOpened {
+                    ok: false,
+                    error: Some(error),
+                },
+                last_form_context,
+            );
+            return;
+        }
+    };
+    open_parsed_backend(ui, core, shared, parsed, last_form_context);
+}
+
+/// Open (or switch to) an already-parsed backend config: the shared tail of
+/// the setup-form submit path ([`handle_open_backend`]) and the QR-import
+/// path — a scanned invitation decodes to the same `BackendConfig` the setup
+/// form produces, so importing reuses the whole staged open unchanged.
+///
+/// The switch is staged: the destination is opened (bound, and initialized
+/// when fresh) and validate-loaded BEFORE the current handle is replaced, so
+/// a failed switch retains the old backend and core untouched. Opening
+/// another backend never transfers the current dataset implicitly, and
+/// credentials never carry over to a different endpoint. On success the core
+/// is rebuilt on the destination dataset — revision, history, selection and
+/// every in-flight attempt are dataset-specific and reset — and the shell's
+/// form context is reset with it.
+fn open_parsed_backend(
+    ui: &AppWindow,
+    core: &SharedCore,
+    shared: &SharedStorage,
+    mut parsed: config::BackendConfig,
     last_form_context: &RefCell<FormContext>,
 ) {
     // Block switching while a save is unresolved: the frozen operation
@@ -1147,15 +1194,6 @@ fn handle_open_backend(
         return;
     }
     let result: Result<OpenedBackend, String> = (|| {
-        let backend_kind = config_value
-            .get("backend")
-            .and_then(|v| v.as_str())
-            .unwrap_or("git");
-        let raw_backend_config = config_value
-            .get("backend_config")
-            .cloned()
-            .unwrap_or(serde_json::json!({}));
-        let mut parsed = config::backend_config_from_setup(backend_kind, &raw_backend_config)?;
         // The previous app-state informs the switch (read once, before the
         // staged open):
         // - credentials are kept only when the endpoint is unchanged (the
@@ -1241,6 +1279,140 @@ fn handle_open_backend(
             );
         }
     }
+}
+
+/// Scan-session state shared between the scan worker thread and the UI
+/// thread. Every field is `Send`: the worker only sends events into the
+/// channel, and the UI thread pulls them in [`drain_scan_events`] — the
+/// shell's `Rc` core never crosses to the worker thread.
+static SCAN_STATE: Mutex<ScanState> = Mutex::new(ScanState {
+    rx: None,
+    stop: None,
+    handle: None,
+});
+
+struct ScanState {
+    rx: Option<std::sync::mpsc::Receiver<scan::ScanEvent>>,
+    stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+/// Stop any running scan session and reap its worker thread. Called on
+/// cancel, on decode/failure, and before starting a new session.
+fn stop_scan_session() {
+    let (stop, handle) = {
+        let mut state = SCAN_STATE.lock().unwrap();
+        // Drop the channel too: stale events from a finished session must
+        // not drain into a later one (the worker's sends now fail silently).
+        state.rx = None;
+        (state.stop.take(), state.handle.take())
+    };
+    if let Some(stop) = stop {
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    if let Some(handle) = handle {
+        let _ = handle.join();
+    }
+}
+
+/// Move pending scan events from the worker's channel into the UI. The
+/// production pump is a Slint timer firing on the UI thread; tests call this
+/// directly (the testing backend runs no event loop, so timers never fire).
+fn drain_scan_events(
+    ui: &AppWindow,
+    core: &SharedCore,
+    storage: &SharedStorage,
+    last_form_context: &RefCell<FormContext>,
+) {
+    let events: Vec<scan::ScanEvent> = {
+        let state = SCAN_STATE.lock().unwrap();
+        match &state.rx {
+            Some(rx) => rx.try_iter().collect(),
+            None => Vec::new(),
+        }
+    };
+    for event in events {
+        apply_scan_event(ui, core, storage, last_form_context, event);
+    }
+}
+
+/// Apply one scan event on the UI thread. `Decoded` imports through the same
+/// staged open the setup form uses ([`open_parsed_backend`]); every failure
+/// surfaces through `Event::BackendOpened { ok: false }`, which the core
+/// renders into the setup page's error line.
+fn apply_scan_event(
+    ui: &AppWindow,
+    core: &SharedCore,
+    storage: &SharedStorage,
+    last_form_context: &RefCell<FormContext>,
+    event: scan::ScanEvent,
+) {
+    match event {
+        scan::ScanEvent::Status(message) => ui.set_scan_status(ss(message)),
+        scan::ScanEvent::Preview(frame) => ui.set_scan_frame(gray_frame_image(&frame)),
+        scan::ScanEvent::Decoded(payload) => {
+            // The payload is a secret (the QR image is the secret): never log it.
+            stop_scan_session();
+            ui.set_scan_status(ss("Opening storage…"));
+            match invitation::decode_invitation(&payload) {
+                Ok(config) => {
+                    open_parsed_backend(ui, core, storage, config, last_form_context);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "invitation import decode failed");
+                    dispatch(
+                        ui,
+                        core,
+                        storage,
+                        Event::BackendOpened {
+                            ok: false,
+                            error: Some(error),
+                        },
+                        last_form_context,
+                    );
+                }
+            }
+            close_scan_overlay(ui);
+        }
+        scan::ScanEvent::Failed(error) => {
+            stop_scan_session();
+            tracing::warn!(%error, "invitation scan failed");
+            dispatch(
+                ui,
+                core,
+                storage,
+                Event::BackendOpened {
+                    ok: false,
+                    error: Some(error),
+                },
+                last_form_context,
+            );
+            close_scan_overlay(ui);
+        }
+    }
+}
+
+/// Hide the scan overlay and drop the last preview frame.
+fn close_scan_overlay(ui: &AppWindow) {
+    ui.set_scan_active(false);
+    ui.set_scan_status(ss(""));
+    ui.set_scan_frame(slint::Image::default());
+}
+
+/// Convert a grayscale preview frame into a Slint image. The camera's Y
+/// plane already is grayscale; it is expanded to RGB here because Slint's
+/// gray8 image format is behind a non-default feature.
+fn gray_frame_image(frame: &scan::GrayFrame) -> slint::Image {
+    let mut buffer =
+        slint::SharedPixelBuffer::<slint::Rgb8Pixel>::new(frame.width as u32, frame.height as u32);
+    for (pixel, &gray) in buffer.make_mut_slice().iter_mut().zip(frame.pixels.iter()) {
+        *pixel = slint::Rgb8Pixel {
+            r: gray,
+            g: gray,
+            b: gray,
+        };
+    }
+    slint::Image::from_rgb8(buffer)
 }
 
 fn dispatch_backend(
@@ -1882,6 +2054,11 @@ fn wire_callbacks(
         }};
     }
 
+    // The scan button shows only where a camera capture backend exists
+    // (Android today; desktop capture is a follow-up). Set here rather than
+    // in run() so UI tests that wire callbacks directly see it too.
+    ui.set_scan_available(scan::capture_available());
+
     wire!(on_sync_clicked, (), { Event::Sync });
     // The group view's sum icon: ask core to compute the settlement plan
     // (core/src/settlement.rs) for the current group's balances, then open
@@ -2074,6 +2251,75 @@ fn wire_callbacks(
             if let Some(ui) = ui_handle.upgrade() {
                 ui.set_invite_qr_visible(false);
                 ui.set_invite_qr_commands(ss(""));
+            }
+        });
+    }
+    // Storage invitation import (spec flow 9, `config.imported`): scan an
+    // invite QR with the camera and open the storage it describes. The scan
+    // runs on a worker thread (capture + decode); its events reach the UI
+    // thread through a channel pumped by a Slint timer — the worker never
+    // touches the shell's Rc core. Errors surface on the setup page like
+    // form errors (Event::BackendOpened { ok: false }).
+    let scan_timer: Rc<RefCell<Option<slint::Timer>>> = Rc::new(RefCell::new(None));
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        let scan_timer = scan_timer.clone();
+        ui.on_scan_invite_clicked(move || {
+            let Some(ui) = ui_handle.upgrade() else {
+                return;
+            };
+            if ui.get_scan_active() {
+                return;
+            }
+            stop_scan_session();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let handle = scan::start_platform_scan(
+                move |event| {
+                    let _ = tx.send(event);
+                },
+                stop.clone(),
+            );
+            {
+                let mut state = SCAN_STATE.lock().unwrap();
+                state.rx = Some(rx);
+                state.stop = Some(stop);
+                state.handle = Some(handle);
+            }
+            ui.set_scan_status(ss("Starting camera…"));
+            ui.set_scan_frame(slint::Image::default());
+            ui.set_scan_active(true);
+            // Pump worker events into the UI thread. Created lazily on the
+            // first scan: a timer started outside a window context would not
+            // register, and this callback runs inside one.
+            if scan_timer.borrow().is_none() {
+                let timer = slint::Timer::default();
+                let ui_handle = ui_handle.clone();
+                let core = core.clone();
+                let storage = storage.clone();
+                let last_form_context = last_form_context.clone();
+                timer.start(
+                    slint::TimerMode::Repeated,
+                    std::time::Duration::from_millis(50),
+                    move || {
+                        if let Some(ui) = ui_handle.upgrade() {
+                            drain_scan_events(&ui, &core, &storage, last_form_context.as_ref());
+                        }
+                    },
+                );
+                *scan_timer.borrow_mut() = Some(timer);
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        ui.on_scan_cancel_clicked(move || {
+            if let Some(ui) = ui_handle.upgrade() {
+                stop_scan_session();
+                close_scan_overlay(&ui);
             }
         });
     }
@@ -2912,9 +3158,16 @@ fn wire_callbacks(
         let storage = storage.clone();
         let last_form_context = last_form_context.clone();
         ui.on_back_pressed(move || {
-            ui_handle
-                .upgrade()
-                .is_some_and(|ui| back_action(&ui, &core, &storage, last_form_context.as_ref()))
+            ui_handle.upgrade().is_some_and(|ui| {
+                // Back while the scan overlay is up cancels the scan instead
+                // of navigating away with the camera still running.
+                if ui.get_scan_active() {
+                    stop_scan_session();
+                    close_scan_overlay(&ui);
+                    return true;
+                }
+                back_action(&ui, &core, &storage, last_form_context.as_ref())
+            })
         });
     }
 }
@@ -3082,6 +3335,9 @@ fn android_main(app: slint::android::AndroidApp) {
     // Logger before Slint init so the earliest startup is captured; run()'s
     // own init is idempotent.
     logging::init();
+    // Capture the VM/activity pointers for the scan camera's JNI permission
+    // calls before the backend init consumes the app handle.
+    scan::init_android(&app);
     slint::android::init(app).expect("failed to initialize the Slint Android backend");
     run();
 }
@@ -3185,6 +3441,43 @@ pub mod testing {
         context: &Rc<RefCell<FormContext>>,
     ) {
         super::wire_callbacks(ui, core, storage, context);
+    }
+
+    /// Pump pending scan events into the UI synchronously. The production
+    /// pump is a Slint timer, which never fires under the testing backend's
+    /// no-event-loop init — tests call this in a poll loop while a scan
+    /// session runs on its worker thread.
+    pub fn pump_scan_events(
+        ui: &AppWindow,
+        core: &SharedCore,
+        storage: &SharedStorage,
+        context: &RefCell<FormContext>,
+    ) {
+        super::drain_scan_events(ui, core, storage, context);
+    }
+
+    /// Stop any running scan session (test teardown).
+    pub fn stop_scan() {
+        super::stop_scan_session();
+    }
+
+    /// Convert a grayscale scan frame into a Slint image — the same
+    /// conversion the scan overlay applies to camera previews. Exposed for
+    /// fixture captures.
+    pub fn scan_frame_image(frame: &scan::GrayFrame) -> slint::Image {
+        super::gray_frame_image(frame)
+    }
+
+    /// Open an already-parsed backend config through the staged switch path —
+    /// the seam a decoded QR invitation uses. Exposed for tests.
+    pub fn open_parsed(
+        ui: &AppWindow,
+        core: &SharedCore,
+        storage: &SharedStorage,
+        config: config::BackendConfig,
+        context: &RefCell<FormContext>,
+    ) {
+        super::open_parsed_backend(ui, core, storage, config, context);
     }
 
     pub fn back(

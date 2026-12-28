@@ -31,6 +31,9 @@ uuid.workspace = true
 # QR encoder for the storage-invitation export (invitation.rs). Default
 # features off: only the encoder core is used, no image/svg renderers.
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
+# QR decoder for the storage-invitation import (scan.rs). Default features
+# off: frames arrive as raw grayscale buffers, no image-crate integration.
+rqrr = { version = "0.11", default-features = false }
 
 # Desktop: winit + femtovg. Android: the android-activity backend with the
 # SOFTWARE renderer — the skia renderer's bindgen build is broken with the
@@ -55,6 +58,12 @@ slint = { version = "=1.19.1", default-features = false, features = [
     "renderer-software",
     "accessibility",
 ] }
+# Raw NDK camera2 + AImageReader bindings for QR import capture
+# (scan/camera_android.rs). Already in the tree through Slint's Android
+# backend; declared directly because the camera code uses them.
+ndk-sys = "0.6"
+# JNI for the runtime camera-permission check/request on the NativeActivity.
+jni = "0.21"
 
 [dev-dependencies]
 # Internal Slint crate, pinned to the exact runtime/compiler version so
