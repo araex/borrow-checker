@@ -1577,6 +1577,15 @@ export component AppWindow inherits Window {
     in-out property <string> setup-passphrase: "";
     in-out property <string> setup-error: "";
     in-out property <bool> setup-busy: false;
+    // Storage invitation export (QR): shell-owned state set from the saved
+    // app-state, never part of the core ViewModel — the payload carries the
+    // PAT and stays in the shell.
+    in-out property <bool> invite-available: false;
+    in-out property <string> invite-error: "";
+    in-out property <bool> invite-qr-visible: false;
+    in-out property <string> invite-qr-commands: "";
+    in-out property <float> invite-qr-viewbox: 0;
+    in-out property <string> invite-remote-label: "";
     in-out property <string> participant-overflow: "";
     in-out property <bool> expense-action-enabled: true;
     in-out property <string> new-group-action-label: "New group";
@@ -1767,6 +1776,8 @@ export component AppWindow inherits Window {
     callback setup-secret-changed(text: string);
     callback setup-passphrase-changed(text: string);
     callback submit-backend-setup();
+    callback invite-qr-clicked();
+    callback invite-qr-close();
 
     function record-event(name: string) {
         root.last-event = name;
@@ -2123,6 +2134,63 @@ export component AppWindow inherits Window {
                             enabled: !root.setup-busy;
                             accessible-label: "Continue";
                             clicked => { root.record-event("submit_backend_setup"); root.submit-backend-setup(); }
+                        }
+                        if root.invite-available: Card {
+                            Small {
+                                text: "Invite another device";
+                                accessible-label: "Invite another device";
+                            }
+                            if !root.invite-qr-visible: VerticalLayout {
+                                spacing: Metrics.s3;
+                                Body {
+                                    text: "Show a QR code that sets up this same storage on another device. Anyone who scans it gets access, so show it only to people you trust.";
+                                    color: Colors.muted;
+                                }
+                                if root.invite-error != "": Body {
+                                    text: root.invite-error;
+                                    color: Colors.negative;
+                                }
+                                Btn {
+                                    text: "Show invite QR code";
+                                    filled: true;
+                                    clicked => { root.record-event("invite_qr"); root.invite-qr-clicked(); }
+                                }
+                            }
+                            if root.invite-qr-visible: VerticalLayout {
+                                spacing: Metrics.s3;
+                                alignment: center;
+                                Rectangle {
+                                    width: 264px;
+                                    height: 264px;
+                                    background: #FFFFFF;
+                                    border-radius: Metrics.radius-bar;
+                                    accessible-role: image;
+                                    accessible-label: "Invite QR code for " + root.invite-remote-label;
+                                    Path {
+                                        x: Metrics.s4;
+                                        y: Metrics.s4;
+                                        width: parent.width - 2 * Metrics.s4;
+                                        height: parent.height - 2 * Metrics.s4;
+                                        commands: root.invite-qr-commands;
+                                        viewbox-width: root.invite-qr-viewbox;
+                                        viewbox-height: root.invite-qr-viewbox;
+                                        fill: #101214;
+                                    }
+                                }
+                                Small {
+                                    text: root.invite-remote-label;
+                                    color: Colors.muted;
+                                    horizontal-alignment: center;
+                                }
+                                Body {
+                                    text: "Scan this code with the other device to set up the same storage.";
+                                    color: Colors.muted;
+                                }
+                                Btn {
+                                    text: "Hide QR code";
+                                    clicked => { root.record-event("hide_invite_qr"); root.invite-qr-close(); }
+                                }
+                            }
                         }
                     }
                 }

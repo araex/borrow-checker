@@ -7,6 +7,7 @@
 slint::include_modules!();
 
 pub mod config;
+pub mod invitation;
 mod logging;
 mod persist;
 
@@ -536,6 +537,22 @@ fn sync_management_form_context(ui: &AppWindow, vm: &ViewModel, context: &RefCel
         ui.set_add_person_editor_open(false);
         ui.set_add_person_search(ss(""));
         update_add_person_name(ui, vm, "");
+    }
+}
+
+/// Refresh the storage-settings invite card from the saved app-state:
+/// available exactly when the invitation codec can encode it (git + HTTPS
+/// remote in invitation v1). A visible QR is dropped when the saved state
+/// stops being shareable.
+fn refresh_invite_available(ui: &AppWindow) {
+    let shareable = config::read_app_state()
+        .as_ref()
+        .is_some_and(invitation::is_shareable);
+    ui.set_invite_available(shareable);
+    if !shareable {
+        ui.set_invite_qr_visible(false);
+        ui.set_invite_qr_commands(ss(""));
+        ui.set_invite_error(ss(""));
     }
 }
 
@@ -1947,6 +1964,12 @@ fn wire_callbacks(
             let Some(ui) = ui_handle.upgrade() else {
                 return;
             };
+            // Entering storage settings afresh: the invite card reflects the
+            // saved app-state and any previously shown QR is dropped.
+            refresh_invite_available(&ui);
+            ui.set_invite_qr_visible(false);
+            ui.set_invite_qr_commands(ss(""));
+            ui.set_invite_error(ss(""));
             if let Some(cfg) = config::read_app_state() {
                 let (kind, remote_url) = match &cfg {
                     config::BackendConfig::Git(g) => {
@@ -1982,6 +2005,58 @@ fn wire_callbacks(
                 Event::EnterBackendSetup,
                 last_form_context.as_ref(),
             );
+        });
+    }
+    // Storage invitation export (spec flow 9, `config.exported`): encode the
+    // saved app-state's shareable subset and render it as a QR path for the
+    // invite card. The payload carries the PAT in plaintext (the v1 design:
+    // the QR image is itself the secret) and is never logged.
+    {
+        let ui_handle = ui.as_weak();
+        ui.on_invite_qr_clicked(move || {
+            let Some(ui) = ui_handle.upgrade() else {
+                return;
+            };
+            let result = config::read_app_state()
+                .ok_or_else(|| "No storage is configured yet.".to_string())
+                .and_then(|app_state| {
+                    let label = match &app_state {
+                        config::BackendConfig::Git(git) => git
+                            .remote_url
+                            .as_deref()
+                            .map(borrowchecker_core::logfmt::scrub_url_userinfo)
+                            .unwrap_or_default(),
+                        config::BackendConfig::Json(_) => String::new(),
+                    };
+                    invitation::encode_invitation(&app_state)
+                        .and_then(|payload| invitation::render_qr_path(&payload))
+                        .map(|qr| (qr, label))
+                });
+            match result {
+                Ok((qr, label)) => {
+                    ui.set_invite_remote_label(ss(label));
+                    ui.set_invite_qr_commands(ss(qr.commands));
+                    ui.set_invite_qr_viewbox(qr.viewbox);
+                    ui.set_invite_error(ss(""));
+                    ui.set_invite_qr_visible(true);
+                }
+                Err(error) => {
+                    // Error strings are static and carry no secret material.
+                    tracing::warn!(%error, "invitation export failed");
+                    ui.set_invite_qr_visible(false);
+                    ui.set_invite_qr_commands(ss(""));
+                    ui.set_invite_error(ss(error));
+                }
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        ui.on_invite_qr_close(move || {
+            if let Some(ui) = ui_handle.upgrade() {
+                ui.set_invite_qr_visible(false);
+                ui.set_invite_qr_commands(ss(""));
+            }
         });
     }
     wire!(on_resume_draft_clicked, (), { Event::ResumeDraft });
@@ -2878,6 +2953,9 @@ pub fn run() {
     }
     let ui = AppWindow::new().expect("failed to create the Slint window");
     ui.set_initial_loading(true);
+    // The invite card on the storage-settings page reflects the saved
+    // app-state from the start (first run without one → not available).
+    refresh_invite_available(&ui);
     // Backend selection from the local app-state; missing → setup screen.
     let shared: SharedStorage = Rc::new(RefCell::new(None));
     let (model, startup_error, needs_setup) = {

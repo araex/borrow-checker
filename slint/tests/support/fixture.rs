@@ -686,6 +686,42 @@ pub(super) fn fixture(name: &str) -> AppWindow {
     if value.get("pending-count-text").is_none() {
         app.set_pending_count_text(SharedString::from(app.get_pending().to_string()));
     }
+    string_property!("setup-backend", set_setup_backend);
+    string_property!("setup-remote-url", set_setup_remote_url);
+    if value.get("window-width").is_some() || value.get("window-height").is_some() {
+        let width = float(&value, "window-width");
+        let height = float(&value, "window-height");
+        app.window()
+            .set_size(slint::WindowSize::Logical(slint::LogicalSize {
+                width: if width > 0.0 { width } else { 420.0 },
+                height: if height > 0.0 { height } else { 790.0 },
+            }));
+    }
+    // Storage invitation export: an "invite" object runs the real invitation
+    // codec (app-state → payload → QR path) so captures exercise the same
+    // pipeline as the app instead of a hand-written image.
+    if let Some(invite) = value.get("invite") {
+        let remote_url = text(invite, "remote_url");
+        let mut setup = serde_json::json!({ "remote_url": remote_url.as_str() });
+        if let Some(token) = invite.get("https_token").and_then(|v| v.as_str()) {
+            setup["credentials"] = serde_json::json!({ "https_token": token });
+        }
+        let app_state = borrowchecker_slint::config::backend_config_from_setup("git", &setup)
+            .expect("fixture invite app-state");
+        let payload = borrowchecker_slint::invitation::encode_invitation(&app_state)
+            .expect("fixture invite payload");
+        let qr = borrowchecker_slint::invitation::render_qr_path(&payload)
+            .expect("fixture invite QR path");
+        app.set_invite_available(true);
+        app.set_invite_remote_label(SharedString::from(
+            borrowchecker_core::logfmt::scrub_url_userinfo(remote_url.as_str()),
+        ));
+        if boolean(invite, "show_qr") {
+            app.set_invite_qr_commands(SharedString::from(qr.commands));
+            app.set_invite_qr_viewbox(qr.viewbox);
+            app.set_invite_qr_visible(true);
+        }
+    }
     app.show().unwrap();
     if !initial_sheet.is_empty() {
         app.set_sheet(initial_sheet);
