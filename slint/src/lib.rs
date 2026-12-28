@@ -814,6 +814,12 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
     ui.set_balances(mrc(group
         .map(|group| group.balances.iter().map(balance_item).collect::<Vec<_>>())
         .unwrap_or_default()));
+    ui.set_approximate_total(ss(group
+        .and_then(|group| group.approximate_total.clone())
+        .unwrap_or_default()));
+    ui.set_fx_rates_date(ss(group
+        .and_then(|group| group.fx_rates_date.clone())
+        .unwrap_or_default()));
     ui.set_history(mrc(group
         .map(|group| group.activity.iter().map(activity_item).collect::<Vec<_>>())
         .unwrap_or_default()));
@@ -916,6 +922,12 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
         .unwrap_or_default();
     ui.set_settings_group_id(ss(settings_group_id.clone()));
     ui.set_settings_group_name(ss(settings_group_name.clone()));
+    // Home currency setting (fx-multi-currency design D6/D7).
+    ui.set_settings_home_currency(ss(settings.home_currency.clone()));
+    ui.set_settings_currencies(mrc(borrowchecker_core::SUPPORTED_CURRENCIES
+        .iter()
+        .map(|currency| ss(*currency))
+        .collect::<Vec<_>>()));
     ui.set_settings_rename_value(ss(settings.rename_value.clone()));
     ui.set_settings_can_rename(settings.can_rename);
     ui.set_settings_members_title(ss(format!("Members ({})", settings.members.len())));
@@ -2795,6 +2807,32 @@ fn wire_callbacks(
                     Event::RenameGroup {
                         group_id,
                         new_display_name: name.to_string(),
+                    },
+                    last_form_context.as_ref(),
+                );
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_home_currency_picked(move |id, currency| {
+            if let Some(ui) = ui_handle.upgrade() {
+                if ui.get_write_locked() {
+                    return;
+                }
+                let Some(group_id) = parse_id(&id) else {
+                    return;
+                };
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::SetHomeCurrency {
+                        group_id,
+                        home_currency: currency.to_string(),
                     },
                     last_form_context.as_ref(),
                 );

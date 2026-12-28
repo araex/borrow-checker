@@ -28,7 +28,9 @@ pub mod view;
 pub mod wire;
 
 pub use secret::SecretString;
-pub use validation::{RemoveBlockReason, remove_block_reason, remove_block_reason_copy};
+pub use validation::{
+    RemoveBlockReason, SUPPORTED_CURRENCIES, remove_block_reason, remove_block_reason_copy,
+};
 pub use view::*;
 
 use std::collections::{BTreeMap, BTreeSet};

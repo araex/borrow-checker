@@ -119,6 +119,8 @@ pub struct GroupSettingsMemberVm {
 #[serde(default)]
 pub struct GroupSettingsVm {
     pub group: Option<GroupSummaryVm>,
+    /// The group's home currency setting (fx-multi-currency design D6).
+    pub home_currency: String,
     pub rename_value: String,
     pub rename_error: Option<String>,
     pub can_rename: bool,
@@ -1804,6 +1806,7 @@ fn build_group_settings(model: &Model) -> GroupSettingsVm {
     let can_save_rename = rename_changed && management_idle && duplicate.is_none();
     GroupSettingsVm {
         group: Some(group_summary(model, &group)),
+        home_currency: group.home_currency().to_string(),
         duplicate_group: duplicate,
         rename_value,
         rename_error: model.session.rename_error.clone(),

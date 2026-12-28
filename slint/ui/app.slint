@@ -1598,6 +1598,11 @@ export component AppWindow inherits Window {
     in-out property <[ParticipantItem]> participants: [];
     in-out property <[ExpenseItem]> expenses: [];
     in-out property <[BalanceItem]> balances: [];
+    // Approximate cross-currency total in the home currency, prefixed with
+    // "~" by the core (daily rates only — an estimate). Empty when rates
+    // are unavailable; the per-currency rows stay exact meanwhile.
+    in-out property <string> approximate-total: "";
+    in-out property <string> fx-rates-date: "";
     in-out property <[ActivityItem]> history: [];
     in-out property <[DisputeItem]> disputes: [];
     in-out property <[DisputeItem]> review-disputes: [];
@@ -1677,6 +1682,10 @@ export component AppWindow inherits Window {
 
     in-out property <string> settings-group-id: "";
     in-out property <string> settings-group-name: "";
+    // Home currency setting (fx-multi-currency design D6): the group's
+    // home currency and the allowed list to pick from.
+    in-out property <string> settings-home-currency: "";
+    in-out property <[string]> settings-currencies: []; 
     in-out property <string> settings-rename-value: "";
     in-out property <string> settings-rename-error: "";
     in-out property <bool> settings-can-rename: false;
@@ -1811,6 +1820,7 @@ export component AppWindow inherits Window {
     callback discard-group-draft();
     callback rename-value-changed(text: string);
     callback rename-submitted(id: string, name: string);
+    callback home-currency-picked(id: string, currency: string);
     callback member-remove-clicked(id: string);
     callback add-existing-person(id: string);
     callback add-person-name-changed(text: string);
@@ -2529,6 +2539,12 @@ export component AppWindow inherits Window {
                                     Btn { text: "Review conflict"; filled: true; clicked => { root.record-event("review_dispute"); root.review-clicked(); } }
                                 }
                                 if !root.disputed && root.balances.length == 0: EmptyState { text: "All settled"; }
+                                if !root.disputed && root.approximate-total != "": Card {
+                                    Small {
+                                        text: root.approximate-total + (root.fx-rates-date != "" ? "  ·  rates as of " + root.fx-rates-date : "");
+                                        accessible-label: root.approximate-total;
+                                    }
+                                }
                                 for balance in root.balances: BalanceRow {
                                     item: balance;
                                     visible: !root.disputed;
@@ -2821,6 +2837,27 @@ export component AppWindow inherits Window {
                                     focus-generation: root.focus-generation;
                                     horizontal-stretch: 0;
                                     clicked => { root.record-event("rename_group"); root.open-rename(); }
+                                }
+                            }
+                        }
+                        if root.settings-group-id != "": Card {
+                            Small { text: "Home currency"; accessible-label: "Home currency"; }
+                            Small {
+                                text: "Used for the approximate total and as the default settle-all currency.";
+                                color: Colors.muted;
+                            }
+                            HorizontalLayout {
+                                spacing: Metrics.s2;
+                                for currency in root.settings-currencies: Btn {
+                                    text: currency;
+                                    filled: currency == root.settings-home-currency;
+                                    enabled: !root.write-locked;
+                                    clicked => {
+                                        if currency != root.settings-home-currency {
+                                            root.record-event("set_home_currency");
+                                            root.home-currency-picked(root.settings-group-id, currency);
+                                        }
+                                    }
                                 }
                             }
                         }

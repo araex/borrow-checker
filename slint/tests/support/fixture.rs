@@ -480,6 +480,15 @@ pub(super) fn fixture(name: &str) -> AppWindow {
     );
     string_property!("settings-group-id", set_settings_group_id);
     string_property!("settings-group-name", set_settings_group_name);
+    string_property!("settings-home-currency", set_settings_home_currency);
+    if value.get("settings-currencies").is_some() {
+        app.set_settings_currencies(model(
+            items(&value, "settings-currencies")
+                .iter()
+                .map(|item| SharedString::from(item.as_str().unwrap_or_default()))
+                .collect::<Vec<_>>(),
+        ));
+    }
     string_property!("settings-rename-value", set_settings_rename_value);
     string_property!("settings-rename-error", set_settings_rename_error);
     bool_property!("settings-can-rename", set_settings_can_rename);
