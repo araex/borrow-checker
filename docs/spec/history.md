@@ -24,6 +24,15 @@ If Ana and Bo edit the same expense offline, keep both versions. Each edit
 points to the version it replaced. Show every version with no successor,
 including deletions. Timestamps and file merges never decide the outcome.
 
+Concurrent edits of **different top-level fields** of one expense (for
+example the description and the amount) merge automatically: each top-level
+field is merged independently against the common-ancestor version, so every
+device derives the same result, and the merged record must still pass full
+validation. The nested `money` object (amount, splits, split mode) is a single
+field, so amount edits always conflict with split edits. Edits of the same
+field, delete-vs-edit, and merges that would produce an invalid expense remain
+a human-reviewed dispute.
+
 Conflicts are detected when the pulled log is replayed and shown immediately,
 but **pushing is blocked until every conflict is resolved locally**
 (resolve-before-push): the shared log never contains an open dispute. The sync
@@ -59,6 +68,7 @@ Use the same cases with each frontend and backend.
 | Action | Expected result |
 |---|---|
 | Ana edits CHF 12 to 15, Bo to 18. Sync in either order and restart. | The second device shows both authors and amounts on pull and must resolve before it can push. |
+| Ana edits the description and Bo the amount of the same expense offline. Sync in either order. | Both edits apply to the expense; no dispute is raised and pushing is not blocked. |
 | Ana chooses Bo's CHF 18 version. Sync twice. | Count CHF 18 once. One decision by Ana links both edits. |
 | Confirm deletion over a competing edit. | Both versions remain in history only. |
 | Another version arrives during review. | Refresh the choices and require confirmation again. |

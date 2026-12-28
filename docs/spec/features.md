@@ -107,7 +107,10 @@ in it.
 
 Once connected to a storage, save locally even when offline. On sync, pull remote
 changes and push queued ones. Validate the combined result even after a clean
-merge. Keep all [disputed versions](history.md#expense-conflicts) for review.
+merge. Concurrent edits of different top-level fields of one expense auto-merge
+without a dispute; only same-field, delete-vs-edit or invalid merges open one
+([expense conflicts](history.md#expense-conflicts)). Keep all
+[disputed versions](history.md#expense-conflicts) for review.
 A dispute blocks only its own group; other groups in the dataset stay available.
 A remote bound to a different dataset is rejected.
 
