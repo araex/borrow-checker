@@ -1457,10 +1457,12 @@ fn build_group_new(model: &Model) -> GroupNewVm {
         .iter()
         .filter(|person| person.selected)
         .all(|person| !person.name.trim().is_empty());
+    let duplicate = duplicate_group(model, &draft.name, None);
     let can_create = !draft.name.trim().is_empty()
         && !draft.creator_name.trim().is_empty()
         && staged_valid
         && draft.person_error.is_none()
+        && duplicate.is_none()
         && !save_unresolved(model);
     let has_meaningful_draft = draft.is_meaningful();
     GroupNewVm {
@@ -1483,7 +1485,7 @@ fn build_group_new(model: &Model) -> GroupNewVm {
         creator_error: (draft.show_errors && draft.creator_name.trim().is_empty())
             .then(|| "Enter your name.".to_string()),
         person_error: draft.person_error.clone(),
-        duplicate_group: duplicate_group(model, &draft.name, None),
+        duplicate_group: duplicate,
         has_meaningful_draft,
         action_label: if has_meaningful_draft {
             "Resume new group"
@@ -1589,13 +1591,15 @@ fn build_group_settings(model: &Model) -> GroupSettingsVm {
             group.display_name
         )
     };
+    let duplicate = duplicate_group(model, &rename_value, Some(group.id));
+    let can_save_rename = rename_changed && management_idle && duplicate.is_none();
     GroupSettingsVm {
         group: Some(group_summary(model, &group)),
-        duplicate_group: duplicate_group(model, &rename_value, Some(group.id)),
+        duplicate_group: duplicate,
         rename_value,
         rename_error: model.session.rename_error.clone(),
         can_rename: management_idle,
-        can_save_rename: rename_changed && management_idle,
+        can_save_rename,
         members,
         past_members,
         new_person_name,
@@ -1758,7 +1762,12 @@ pub fn build(model: &Model) -> ViewModel {
     ViewModel {
         screen,
         nav: screen.nav_tab(),
-        pending: model.session.pending_sync,
+        // Reflect local changes committed since the last sync report — notably
+        // before the first sync, where pending_sync is still 0 (F3).
+        pending: model
+            .session
+            .pending_sync
+            .max(if model.session.unsynced_local { 1 } else { 0 }),
         sync_blocked: !model.disputes.is_empty(),
         setup: BackendSetupVm {
             backend: model.session.setup_backend.clone(),

@@ -40,6 +40,24 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JsonBackendConfig {
     pub path: PathBuf,
+    /// The previous Git backend's non-secret remainder, stashed when switching
+    /// away from Git so the remote URL and its local repo dir survive a
+    /// Git -> JSON -> Git round-trip — including across an app restart (the
+    /// app-state file is the only carrier). Credentials are deliberately NOT
+    /// stashed: they are never duplicated outside the Git backend config.
+    /// Absent in app-state files written before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_git: Option<StashedGitConfig>,
+}
+
+/// The stashed remainder of a previous Git backend: only what the setup form
+/// prefill and the switch-back reuse need — the remote URL and the local repo
+/// dir (so an unchanged URL never re-downloads into a new hashed dir,
+/// orphaning the existing clone). Never credentials.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StashedGitConfig {
+    pub remote_url: String,
+    pub repo_dir: PathBuf,
 }
 
 /// The typed app-state: `{"backend": <enum>, "backend_config": <object>}`.
@@ -248,6 +266,9 @@ pub fn backend_config_from_setup(
             let base = json_state_base(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"));
             Ok(BackendConfig::Json(JsonBackendConfig {
                 path: base.join("borrowchecker").join("state.json"),
+                // The stash is attached by the shell's switch path, which
+                // reads the previous app-state; a bare setup build has none.
+                previous_git: None,
             }))
         }
         other => Err(format!("unknown backend: {other}")),
@@ -512,6 +533,72 @@ mod tests {
         assert_eq!(raw["backend"], "git");
         assert!(raw["backend_config"].is_object());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn json_app_state_without_the_stash_field_still_reads() {
+        // App-state files written before the previous_git field existed must
+        // keep reading (Option + serde default; read_app_state is lenient).
+        let dir =
+            std::env::temp_dir().join(format!("borrowchecker-config-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"backend":"json","backend_config":{"path":"/tmp/state.json"}}"#,
+        )
+        .unwrap();
+        let read_back = read_app_state_from(&path).expect("old app-state still reads");
+        match read_back {
+            BackendConfig::Json(json) => {
+                assert_eq!(json.path, PathBuf::from("/tmp/state.json"));
+                assert!(json.previous_git.is_none());
+            }
+            _ => panic!("expected json"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn previous_git_stash_roundtrips_through_the_app_state_file() {
+        let dir =
+            std::env::temp_dir().join(format!("borrowchecker-config-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let cfg = BackendConfig::Json(JsonBackendConfig {
+            path: dir.join("state.json"),
+            previous_git: Some(StashedGitConfig {
+                remote_url: "git@example.com:group/repo.git".to_string(),
+                repo_dir: dir.join("repo.git"),
+            }),
+        });
+        write_app_state_to(&path, &cfg).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            raw["backend_config"]["previous_git"]["remote_url"],
+            "git@example.com:group/repo.git"
+        );
+        let read_back = read_app_state_from(&path).expect("app-state written");
+        match read_back {
+            BackendConfig::Json(json) => {
+                let stash = json.previous_git.expect("stash persisted");
+                assert_eq!(stash.remote_url, "git@example.com:group/repo.git");
+                assert_eq!(stash.repo_dir, dir.join("repo.git"));
+            }
+            _ => panic!("expected json"),
+        }
+        // Without a stash the field is not written at all, so files stay in
+        // the old shape.
+        let plain = BackendConfig::Json(JsonBackendConfig {
+            path: dir.join("state.json"),
+            previous_git: None,
+        });
+        write_app_state_to(&path, &plain).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(raw["backend_config"].get("previous_git").is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

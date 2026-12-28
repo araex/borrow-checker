@@ -1078,6 +1078,15 @@ fn dispatch(
 /// is rebuilt on the destination dataset — revision, history, selection and
 /// every in-flight attempt are dataset-specific and reset — and the shell's
 /// form context is reset with it.
+/// Staged backend-switch outcome: the opened destination storage, its loaded
+/// model and the storage-level pending list (used to seed the pending
+/// indication on the fresh core).
+type OpenedBackend = (
+    Arc<dyn Storage>,
+    Option<borrowchecker_core::Model>,
+    Vec<Uuid>,
+);
+
 fn handle_open_backend(
     ui: &AppWindow,
     core: &SharedCore,
@@ -1102,7 +1111,7 @@ fn handle_open_backend(
         );
         return;
     }
-    let result: Result<(Arc<dyn Storage>, Option<borrowchecker_core::Model>), String> = (|| {
+    let result: Result<OpenedBackend, String> = (|| {
         let backend_kind = config_value
             .get("backend")
             .and_then(|v| v.as_str())
@@ -1112,35 +1121,73 @@ fn handle_open_backend(
             .cloned()
             .unwrap_or(serde_json::json!({}));
         let mut parsed = config::backend_config_from_setup(backend_kind, &raw_backend_config)?;
-        // Keep existing credentials only when the endpoint is unchanged (the
-        // secret field is never prefilled, so re-saving settings doesn't wipe
-        // the stored PAT/key). Credentials never carry to a different endpoint.
-        if let config::BackendConfig::Git(new_git) = &mut parsed
-            && new_git.credentials.is_empty()
-            && let Some(config::BackendConfig::Git(old)) = config::read_app_state()
-            && old.remote_url == new_git.remote_url
-        {
-            new_git.credentials = old.credentials.clone();
+        // The previous app-state informs the switch (read once, before the
+        // staged open):
+        // - credentials are kept only when the endpoint is unchanged (the
+        //   secret field is never prefilled, so re-saving settings doesn't
+        //   wipe the stored PAT/key); credentials never carry to a different
+        //   endpoint and are never copied into the stash below;
+        // - the local repo dir is REUSED when the remote URL is unchanged,
+        //   so switching back to Git never re-downloads into a new hashed
+        //   dir and orphans the existing clone;
+        // - switching AWAY from Git stashes the previous Git remote URL and
+        //   repo dir in the app-state file, so the setup form can be
+        //   prefilled on re-entry — including after an app restart.
+        let old_state = config::read_app_state();
+        match (&mut parsed, old_state.as_ref()) {
+            (config::BackendConfig::Git(new_git), Some(config::BackendConfig::Git(old)))
+                if old.remote_url == new_git.remote_url =>
+            {
+                if new_git.credentials.is_empty() {
+                    new_git.credentials = old.credentials.clone();
+                }
+                new_git.repo_dir = old.repo_dir.clone();
+            }
+            (config::BackendConfig::Git(new_git), Some(config::BackendConfig::Json(old_json))) => {
+                if let Some(stash) = &old_json.previous_git
+                    && stash.remote_url == new_git.remote_url.as_deref().unwrap_or("")
+                {
+                    new_git.repo_dir = stash.repo_dir.clone();
+                }
+            }
+            (config::BackendConfig::Json(new_json), Some(config::BackendConfig::Git(old))) => {
+                new_json.previous_git = Some(config::StashedGitConfig {
+                    remote_url: old.remote_url.clone().unwrap_or_default(),
+                    repo_dir: old.repo_dir.clone(),
+                });
+            }
+            (
+                config::BackendConfig::Json(new_json),
+                Some(config::BackendConfig::Json(old_json)),
+            ) => {
+                // Re-saving JSON settings keeps the stash alive.
+                new_json.previous_git = old_json.previous_git.clone();
+            }
+            _ => {}
         }
         // Stage: open (binds; initializes a fresh remote's dataset) and
         // validate-load the destination BEFORE replacing the current handle.
         let backend =
             config::open_storage(&parsed, persist::reducer()).map_err(|e| e.to_string())?;
-        let loaded = persist::load_strict(&*backend).map_err(|e| {
+        // F3: load with the storage-level pending list so the fresh core can
+        // seed the pending indication (the session flags are #[serde(skip)]).
+        let (loaded, pending) = persist::load_strict_with_pending(&*backend).map_err(|e| {
             tracing::error!("destination load failed: {e}");
             persist::load_error_message(&e).to_string()
         })?;
         config::write_app_state(&parsed).map_err(|e| e.to_string())?;
         tracing::info!(backend = %parsed.describe(), "backend opened");
-        Ok((Arc::from(backend), loaded))
+        Ok((Arc::from(backend), loaded, pending))
     })();
     match result {
-        Ok((backend, loaded)) => {
+        Ok((backend, loaded, pending)) => {
             *shared.borrow_mut() = Some(backend);
             // Fresh core on the destination dataset. Callbacks see it through
             // the shared slot; stale in-flight responses cannot match the new
             // core's fresh attempt sequence.
-            *core.borrow_mut() = Core::new_with(BorrowChecker, loaded.unwrap_or_default());
+            let mut model = loaded.unwrap_or_default();
+            seed_pending_indication(&mut model, &pending);
+            *core.borrow_mut() = Core::new_with(BorrowChecker, model);
             *last_form_context.borrow_mut() = FormContext::initial();
             dispatch(ui, core, shared, Event::LoadHistory, last_form_context);
         }
@@ -1170,8 +1217,14 @@ fn dispatch_backend(
     last_form_context: &RefCell<FormContext>,
 ) {
     if matches!(&event, Event::RetryLoad) {
-        let event = match persist::load_strict(backend) {
-            Ok(model) => Event::ModelLoaded(Box::new(model.unwrap_or_default())),
+        let event = match persist::load_strict_with_pending(backend) {
+            Ok((model, pending)) => {
+                // ModelLoaded replaces the whole model, session included, so
+                // re-seed the pending indication the cold start would show.
+                let mut model = model.unwrap_or_default();
+                seed_pending_indication(&mut model, &pending);
+                Event::ModelLoaded(Box::new(model))
+            }
             Err(error) => {
                 tracing::error!("failed to reload state: {error}");
                 Event::LoadFailed(persist::load_error_message(&error).to_string())
@@ -1659,9 +1712,6 @@ fn update_rename_local(ui: &AppWindow, vm: &ViewModel, text: &str) {
     let trimmed = text.trim();
     let group = vm.group_settings.group.as_ref();
     let group_name = group.map(|group| group.display_name.as_str()).unwrap_or("");
-    ui.set_settings_can_save_rename(
-        !trimmed.is_empty() && trimmed != group_name && vm.group_settings.can_rename,
-    );
     let matches = vm
         .groups
         .iter()
@@ -1670,6 +1720,12 @@ fn update_rename_local(ui: &AppWindow, vm: &ViewModel, text: &str) {
                 && group.display_name == trimmed
         })
         .collect::<Vec<_>>();
+    ui.set_settings_can_save_rename(
+        !trimmed.is_empty()
+            && trimmed != group_name
+            && matches.is_empty()
+            && vm.group_settings.can_rename,
+    );
     ui.set_settings_duplicate_message(ss(if trimmed.is_empty() || matches.is_empty() {
         String::new()
     } else {
@@ -1877,7 +1933,11 @@ fn wire_callbacks(
     });
     wire!(on_submit_backend_setup, (), { Event::SubmitBackendSetup });
     // Storage settings: reopen the setup screen, prefilled from the app-state
-    // (the secret itself is never prefilled — re-enter it to change it).
+    // (the secret itself is never prefilled — re-enter it to change it). On
+    // the JSON side the remote URL field is prefilled from the stashed
+    // previous Git config, so toggling the kind back to "git" offers the old
+    // URL instead of forgetting it; the stash lives in the app-state file and
+    // therefore survives an app restart.
     {
         let ui_handle = ui.as_weak();
         let core = core.clone();
@@ -1892,7 +1952,13 @@ fn wire_callbacks(
                     config::BackendConfig::Git(g) => {
                         ("git", g.remote_url.clone().unwrap_or_default())
                     }
-                    config::BackendConfig::Json(_) => ("json", String::new()),
+                    config::BackendConfig::Json(j) => (
+                        "json",
+                        j.previous_git
+                            .as_ref()
+                            .map(|stash| stash.remote_url.clone())
+                            .unwrap_or_default(),
+                    ),
                 };
                 dispatch(
                     &ui,
@@ -2068,6 +2134,31 @@ fn wire_callbacks(
     wire!(on_group_settings_clicked, (), {
         Event::Navigate(Screen::GroupSettings)
     });
+    {
+        // "Switch identity" in group settings: clear the current group's
+        // selected identity so the onboarding gate offers the member pick
+        // again. No-op without a current group; core backstops the
+        // save-unresolved case.
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_switch_identity_clicked(move || {
+            if let Some(ui) = ui_handle.upgrade() {
+                let vm = core.borrow().view();
+                let Some(group_id) = current_group_id(&vm) else {
+                    return;
+                };
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::ResetIdentity { group_id },
+                    last_form_context.as_ref(),
+                );
+            }
+        });
+    }
     {
         let ui_handle = ui.as_weak();
         let core = core.clone();
@@ -2753,6 +2844,15 @@ fn clear_loading_after_first_render(ui: &AppWindow) {
     }
 }
 
+/// Seed the core's pending indication from the storage-level pending list at
+/// cold start: the session's sync bookkeeping is `#[serde(skip)]`, so without
+/// this a relaunch would hide unsynced local changes until the first sync
+/// report arrives (F3).
+fn seed_pending_indication(model: &mut borrowchecker_core::Model, pending: &[Uuid]) {
+    model.session.pending_sync = pending.len() as u32;
+    model.session.unsynced_local = !pending.is_empty();
+}
+
 /// Create the window, wire it to a fresh (or restored) core, and run Slint.
 pub fn run() {
     // Logger first, so the startup line below is the earliest possible log
@@ -2788,12 +2888,18 @@ pub fn run() {
                 match config::open_storage(&backend_config, persist::reducer()) {
                     Ok(backend) => {
                         let backend: Arc<dyn Storage> = Arc::from(backend);
-                        let loaded = persist::load_strict(&*backend);
+                        // F3: also load the storage-level pending list so the
+                        // fresh core can seed the pending indication (the
+                        // session flags are #[serde(skip)] and reset on every
+                        // relaunch).
+                        let loaded = persist::load_strict_with_pending(&*backend);
                         *shared.borrow_mut() = Some(backend);
                         match loaded {
-                            Ok(model) => {
+                            Ok((model, pending)) => {
+                                let mut model = model.unwrap_or_default();
+                                seed_pending_indication(&mut model, &pending);
                                 tracing::info!(backend = %backend_config.describe(), "backend opened");
-                                (model.unwrap_or_default(), None, false)
+                                (model, None, false)
                             }
                             Err(error) => {
                                 tracing::error!("failed to load state: {error}");
@@ -2914,14 +3020,34 @@ pub mod testing {
         persist::hydrate_model(version, state)
     }
 
-    /// Load the persisted model exactly like `run()`'s cold start does
+    /// Load the persisted model like `run()`'s cold start does
     /// (`persist::load_strict`): hydrated from storage, restricted to the
     /// current group's records, with a first group auto-selected when the
     /// device has no current group yet (`Model::ensure_current_group`).
+    /// Unlike `run()`, this does NOT seed the pending indication from the
+    /// storage-level pending list — use [`testing::load_strict_seeded`] when a
+    /// drive must observe the pending badge state a real relaunch shows.
     pub fn load_strict(
         storage: &dyn borrowchecker_storage::Storage,
     ) -> Result<Option<borrowchecker_core::Model>, borrowchecker_storage::StorageError> {
         persist::load_strict(storage)
+    }
+
+    /// Load the persisted model exactly like `run()`'s cold start does today:
+    /// [`testing::load_strict`] plus seeding the session's pending indication
+    /// from the storage-level pending list (the session flags are
+    /// `#[serde(skip)]`, so `run()` re-seeds them on every relaunch).
+    pub fn load_strict_seeded(
+        storage: &dyn borrowchecker_storage::Storage,
+    ) -> Result<Option<borrowchecker_core::Model>, borrowchecker_storage::StorageError> {
+        let (model, pending) = persist::load_strict_with_pending(storage)?;
+        match model {
+            Some(mut model) => {
+                seed_pending_indication(&mut model, &pending);
+                Ok(Some(model))
+            }
+            None => Ok(None),
+        }
     }
 
     pub fn form_context() -> Rc<RefCell<FormContext>> {

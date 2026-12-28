@@ -1738,6 +1738,7 @@ export component AppWindow inherits Window {
     callback dismiss-toast();
     callback new-group-clicked();
     callback group-settings-clicked();
+    callback switch-identity-clicked();
     callback new-group-name-changed(text: string);
     callback new-group-creator-name-changed(text: string);
     callback new-group-participant-toggled(id: string, checked: bool);
@@ -2192,6 +2193,17 @@ export component AppWindow inherits Window {
                             clicked => {
                                 root.record-event("add_entity");
                                 root.add-entity(root.new-member-name);
+                            }
+                        }
+                        // Never strand the user on this gate: with no members
+                        // and an empty name field every other button here is
+                        // disabled, so storage settings stay reachable
+                        // unconditionally (same callback as the home AppBar).
+                        Btn {
+                            text: "Storage settings";
+                            clicked => {
+                                root.record-event("storage_settings");
+                                root.storage-clicked();
                             }
                         }
                     }
@@ -2702,6 +2714,15 @@ export component AppWindow inherits Window {
                                 text: root.settings-members-title;
                                 horizontal-stretch: 1;
                                 accessible-label: root.settings-members-title;
+                            }
+                            Btn {
+                                text: "Switch identity";
+                                enabled: !root.write-locked;
+                                focus-id: "switch-identity";
+                                requested-focus-id: root.focus-target;
+                                focus-generation: root.focus-generation;
+                                horizontal-stretch: 0;
+                                clicked => { root.record-event("switch_identity"); root.switch-identity-clicked(); }
                             }
                             Btn {
                                 text: "Add member";

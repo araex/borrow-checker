@@ -489,6 +489,19 @@ pub struct Session {
     /// Sync bookkeeping (arrives from storage via the shell).
     #[serde(skip)]
     pub pending_sync: u32,
+    /// A local domain change was committed for persist and no sync report has
+    /// since shown it pushed. Bridges the gap before the first sync report:
+    /// `pending_sync` is only written by `Event::Synced`.
+    #[serde(skip)]
+    pub unsynced_local: bool,
+    /// Monotonic count of local domain commits, compared against
+    /// `sync_change_baseline` so a sync report cannot clear a change that was
+    /// committed while that sync was in flight.
+    #[serde(skip)]
+    pub local_change_seq: u64,
+    /// `local_change_seq` captured when the current sync attempt started.
+    #[serde(skip)]
+    pub sync_change_baseline: u64,
     #[serde(skip)]
     pub syncing: bool,
     #[serde(skip)]
@@ -1689,6 +1702,15 @@ fn domain_change_with_id(
         }
     }
     mark_saving(model, &mut operation);
+    if !operation.events.is_empty() {
+        // A domain change is committed for persist: the session holds unsynced
+        // local changes until a sync report shows nothing remains. Session-only
+        // writes never set this — persist_only carries no events, and the
+        // session-only domain_change_with_id callers (e.g. SelectIdentity)
+        // pass empty payloads.
+        model.session.unsynced_local = true;
+        model.session.local_change_seq = model.session.local_change_seq.wrapping_add(1);
+    }
     let command = render::render().then(persist_command(operation));
     (command, change_id)
 }
@@ -1706,6 +1728,12 @@ fn create_group(model: &mut Model) -> Command<Effect, Event> {
         return render::render();
     }
     if name.is_empty() || creator_name.is_empty() {
+        model.session.new_group.show_errors = true;
+        return render::render();
+    }
+    // Backstop: the view already disables Submit and shows the duplicate
+    // warning up front; refuse here too so no path can create a duplicate.
+    if model.groups.iter().any(|group| group.display_name == name) {
         model.session.new_group.show_errors = true;
         return render::render();
     }
@@ -2777,6 +2805,9 @@ impl App for BorrowChecker {
                 model.session.syncing = true;
                 model.session.sync_error = None;
                 model.session.sync_attempt = model.session.sync_attempt.wrapping_add(1);
+                // Remember how many local commits this attempt starts from:
+                // the report may predate changes committed while it flies.
+                model.session.sync_change_baseline = model.session.local_change_seq;
                 let attempt_id = model.session.sync_attempt;
                 Command::notify_shell(SyncOperation { attempt_id }).into()
             }
@@ -2795,6 +2826,14 @@ impl App for BorrowChecker {
                 }
                 model.session.syncing = false;
                 model.session.pending_sync = pending.len() as u32;
+                if error.is_none()
+                    && model.session.local_change_seq == model.session.sync_change_baseline
+                {
+                    // The report is not an error fallback and no local change
+                    // was committed while this sync was in flight, so it covers
+                    // every local change: reflect it exactly.
+                    model.session.unsynced_local = !pending.is_empty();
+                }
                 model.session.last_sync = Some((integrated > 0, pushed));
                 if integrated > 0
                     && let Some(pulled) = pulled
@@ -3153,6 +3192,17 @@ impl App for BorrowChecker {
                     return render::render();
                 };
                 if group.display_name == name {
+                    return render::render();
+                }
+                // Backstop: refuse renaming onto another group's name (the
+                // view disables Save and shows the warning up front).
+                if model
+                    .groups
+                    .iter()
+                    .any(|other| other.id != group_id && other.display_name == name)
+                {
+                    model.session.rename_error =
+                        Some(format!("A group named {name} already exists."));
                     return render::render();
                 }
                 let by = match require_actor(model, group_id) {
@@ -4701,7 +4751,9 @@ mod tests {
         let vm = core.view();
         assert_eq!(vm.screen, Screen::GroupDetail);
         assert_eq!(vm.nav, Some(domain::NavTab::Groups));
-        assert_eq!(vm.pending, 0);
+        // Local commits before any sync report show as pending (F3): the
+        // group creation and this expense are unsynced local changes.
+        assert_eq!(vm.pending, 1);
         let group = vm.group.as_ref().unwrap();
         assert_eq!(group.header.kind, HeaderKind::Owed);
         assert_eq!(group.header.text, "You are owed 6.00 EUR");
@@ -7283,6 +7335,110 @@ mod tests {
                 .iter()
                 .any(|effect| matches!(effect, Effect::Notify(_))),
             "partial-sync failure must not also notify"
+        );
+    }
+
+    #[test]
+    fn pending_indication_tracks_local_commits_and_sync_reports() {
+        let core = setup_two_members();
+        // Local commits before any sync report show as pending (F3).
+        assert_eq!(core.view().pending, 1);
+
+        // A sync report that pushed everything clears the indication.
+        let effects = core.process_event(Event::Sync);
+        let attempt_id = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Sync(op) => Some(op.operation.attempt_id),
+                _ => None,
+            })
+            .expect("sync emits one Sync effect");
+        core.process_event(Event::Synced {
+            attempt_id,
+            integrated: 0,
+            pushed: true,
+            pending: Vec::new(),
+            version: 1,
+            model: None,
+            conflicts: 0,
+            error: None,
+        });
+        assert_eq!(core.view().pending, 0);
+
+        // A local change committed while a sync is in flight must NOT be
+        // wiped by that sync's report: the report predates the change.
+        let effects = core.process_event(Event::Sync);
+        let attempt_id = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Sync(op) => Some(op.operation.attempt_id),
+                _ => None,
+            })
+            .expect("sync emits one Sync effect");
+        add_expense(&core, "9.99");
+        assert_eq!(core.view().pending, 1);
+        core.process_event(Event::Synced {
+            attempt_id,
+            integrated: 0,
+            pushed: true,
+            pending: Vec::new(),
+            version: 2,
+            model: None,
+            conflicts: 0,
+            error: None,
+        });
+        assert_eq!(
+            core.view().pending,
+            1,
+            "an in-flight local commit survives the sync report that predates it"
+        );
+
+        // The next sync that starts after the commit covers it and clears.
+        let effects = core.process_event(Event::Sync);
+        let attempt_id = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Sync(op) => Some(op.operation.attempt_id),
+                _ => None,
+            })
+            .expect("sync emits one Sync effect");
+        core.process_event(Event::Synced {
+            attempt_id,
+            integrated: 0,
+            pushed: true,
+            pending: Vec::new(),
+            version: 3,
+            model: None,
+            conflicts: 0,
+            error: None,
+        });
+        assert_eq!(core.view().pending, 0);
+
+        // An error report never clears the indication: its pending list may
+        // be an empty fallback rather than an authoritative report.
+        add_expense(&core, "4.50");
+        let effects = core.process_event(Event::Sync);
+        let attempt_id = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Sync(op) => Some(op.operation.attempt_id),
+                _ => None,
+            })
+            .expect("sync emits one Sync effect");
+        core.process_event(Event::Synced {
+            attempt_id,
+            integrated: 0,
+            pushed: false,
+            pending: Vec::new(),
+            version: 4,
+            model: None,
+            conflicts: 0,
+            error: Some("offline".to_string()),
+        });
+        assert_eq!(
+            core.view().pending,
+            1,
+            "an error report must not clear the unsynced-local indication"
         );
     }
 
