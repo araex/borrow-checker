@@ -95,6 +95,14 @@ pub(crate) fn parse_share_input(input: &str, currency: &str) -> Result<Option<Sp
     Ok(Some(SplitKind::Fixed(amount)))
 }
 
+/// Whether a share input is an explicit zero ("0", "0.00"): in remainder
+/// mode that excludes the member from the split instead of allocating zero.
+pub(crate) fn is_zero_amount(input: &str) -> bool {
+    BigDecimal::from_str(input.trim())
+        .map(|amount| amount == 0)
+        .unwrap_or(false)
+}
+
 /// Build the splits for a draft, validating the exact totals per
 /// docs/spec/accounting.md#allocating-shares and the ui-copy error messages.
 /// `members` are the group's active member IDs.
@@ -201,11 +209,14 @@ fn build_splits(
         }
         SplitMode::Remainder => {
             // Entered amounts are deducted from the total; every blank row
-            // shares the remainder equally.
+            // shares the remainder equally; an explicit 0 excludes the member.
             let mut splits: Vec<Split> = Vec::new();
             let mut blanks: Vec<Uuid> = Vec::new();
             for share in &draft.custom {
                 if !members.contains(&share.member_id) {
+                    continue;
+                }
+                if is_zero_amount(&share.input) {
                     continue;
                 }
                 match parse_share_input(&share.input, &draft.currency)? {
@@ -567,12 +578,20 @@ pub fn validate_expense(model: &Model, expense: &Expense) -> Result<(), String> 
     {
         return Err("Duplicate participant in the split.".to_string());
     }
+    // In remainder mode a member absent from the splits was excluded with an
+    // explicit 0 — a blank row would mean "share the remainder", so the
+    // rebuild must start from "0" to round-trip the exclusion.
+    let excluded_input = if expense.split_mode == SplitMode::Remainder {
+        "0".to_string()
+    } else {
+        String::new()
+    };
     let mut custom: Vec<CustomShareDraft> = group
         .active_member_ids()
         .iter()
         .map(|member_id| CustomShareDraft {
             member_id: *member_id,
-            input: String::new(),
+            input: excluded_input.clone(),
         })
         .collect();
     for split in &expense.splits {
@@ -830,6 +849,21 @@ mod tests {
                 .all(|s| matches!(&s.kind, SplitKind::Ratio(r) if r.to_string() == "1/2"))
         );
 
+        // An explicit 0 excludes the member: Ana is not in the split at all
+        // and Bo (blank) takes the whole remainder.
+        let draft = remainder_draft("12", ana, bo, "0.00", "");
+        let expense =
+            build_expense(&model, group_id, Uuid::new_v4(), &draft, None).expect("valid draft");
+        assert_eq!(expense.splits.len(), 1);
+        assert!(
+            expense.splits[0].member_id == bo
+                && matches!(&expense.splits[0].kind, SplitKind::Ratio(r) if r.to_string() == "1/1")
+        );
+        assert_eq!(
+            crate::accounting::share_of(&expense, ana),
+            crate::accounting::exact_decimal(&BigDecimal::from(0))
+        );
+
         // The remainder split_mode round-trips through the wire format.
         let payload = wire::payload_to_wire(&DomainEvent::ExpenseCreated {
             expense: expense.clone(),
@@ -883,5 +917,29 @@ mod tests {
                 .iter()
                 .all(|s| matches!(&s.kind, SplitKind::Fixed(_)))
         );
+
+        // Every row at 0 excludes everyone: no participants remain.
+        let draft = remainder_draft("12", ana, bo, "0", "0");
+        let err = build_expense(&model, group_id, Uuid::new_v4(), &draft, None)
+            .expect_err("all-zero draft rejected");
+        assert_eq!(err, "Select at least one participant.");
+    }
+
+    #[test]
+    fn remainder_mode_exclusion_round_trips_through_validate_expense() {
+        let (model, ana, bo, group_id) = model_with_group();
+        // Bo is excluded with an explicit 0 and is absent from the splits.
+        let draft = remainder_draft("4", ana, bo, "4", "0");
+        let expense =
+            build_expense(&model, group_id, Uuid::new_v4(), &draft, None).expect("valid draft");
+        assert!(
+            expense
+                .splits
+                .iter()
+                .all(|split| split.member_id != bo)
+        );
+        // Rebuilding the draft from the stored splits must keep Bo excluded
+        // (a blank row would enroll Bo in the remainder).
+        validate_expense(&model, &expense).expect("excluded member stays excluded");
     }
 }

@@ -1123,8 +1123,12 @@ fn editor_previews(
                 return invalid_amount_previews(draft, equal_participants, custom_shares);
             };
             // Blank rows are participants: they share the remainder equally.
+            // An explicit 0 excludes the member (no bar segment, no share).
             let mut entries: Vec<(&CustomShareVm, Option<SplitKind>)> = Vec::new();
             for share in custom_shares {
+                if validation::is_zero_amount(&share.input) {
+                    continue;
+                }
                 match validation::parse_share_input(&share.input, &draft.currency) {
                     Ok(kind) => entries.push((share, kind)),
                     Err(message) => {
@@ -1346,9 +1350,13 @@ fn build_editor(model: &Model) -> EditorVm {
         SplitMode::Custom => custom_shares
             .iter()
             .any(|share| !share.input.trim().is_empty()),
-        // In remainder mode every row participates — blank rows share the
-        // remainder — so any valid row is enough.
-        SplitMode::Remainder => custom_shares.iter().any(|share| share.valid),
+        // In remainder mode blank rows share the remainder and an explicit 0
+        // excludes the member, so any valid participating row is enough.
+        SplitMode::Remainder => custom_shares.iter().any(|share| {
+            share.valid
+                && (share.input.trim().is_empty()
+                    || !validation::is_zero_amount(&share.input))
+        }),
     };
     let can_save = selection_valid && draft_impacts.is_empty();
     let save_hint = if let Some(impact) = draft_impacts.first() {
@@ -1363,7 +1371,7 @@ fn build_editor(model: &Model) -> EditorVm {
         "Remove stale rows and review the split before saving.".to_string()
     } else if draft.split_mode == SplitMode::Remainder {
         format!(
-            "Enter an amount to deduct it from the total (20 = {} 20.00); leave blank to share the remainder equally.",
+            "Enter an amount to deduct it from the total (20 = {} 20.00), leave blank to share the remainder equally, or enter 0 to exclude.",
             draft.currency
         )
     } else {

@@ -39,7 +39,7 @@ frontends say the same thing.
 | Split sentence | `Paid by {payer ▾}` and `and split {mode ▾}` (two phrases) |
 | Sheet titles | Choose payer · Choose split mode (Equally, Custom, Remainder) · Groups · Settle up · Add member |
 | Share helper (custom) | `Leave blank to exclude. Enter an amount (20 = {CURRENCY} 20.00) or a ratio (1/2 = half the remainder).` |
-| Share helper (remainder) | `Enter an amount to deduct it from the total (20 = {CURRENCY} 20.00); leave blank to share the remainder equally.` |
+| Share helper (remainder) | `Enter an amount to deduct it from the total (20 = {CURRENCY} 20.00), leave blank to share the remainder equally, or enter 0 to exclude.` |
 | Review screen | Conflict review · Keep this version · Revise instead · Delete expense (Keep and Revise are enabled only when a version is picked and the pick is not a deletion; Delete is always enabled — slint/ui/app.slint) |
 | Pending badge | Pending |
 

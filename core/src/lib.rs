@@ -3420,7 +3420,17 @@ impl App for BorrowChecker {
                                             }
                                         }
                                     })
-                                    .unwrap_or_default();
+                                    // A member absent from a remainder split was
+                                    // excluded with an explicit 0 — loading a
+                                    // blank row would silently enroll them in
+                                    // the remainder on the next save.
+                                    .unwrap_or_else(|| {
+                                        if expense.split_mode == SplitMode::Remainder {
+                                            "0".to_string()
+                                        } else {
+                                            String::new()
+                                        }
+                                    });
                                 CustomShareDraft {
                                     member_id: *id,
                                     input,
@@ -4194,7 +4204,16 @@ impl App for BorrowChecker {
                                         }
                                     }
                                 })
-                                .unwrap_or_default();
+                                // A member absent from a remainder split was
+                                // excluded with an explicit 0 — not a blank
+                                // remainder participant.
+                                .unwrap_or_else(|| {
+                                    if expense.split_mode == SplitMode::Remainder {
+                                        "0".to_string()
+                                    } else {
+                                        String::new()
+                                    }
+                                });
                             CustomShareDraft {
                                 member_id: *id,
                                 input,
@@ -5175,15 +5194,67 @@ mod tests {
                 .all(|participant| participant.checked)
         );
 
-        // Fixed shares covering the total are rejected.
+        // An explicit 0 excludes the member: Bo drops out, Cleo (blank)
+        // alone takes the 60 remainder after Ana's fixed 30.
+        core.process_event(Event::SetDraftSplitMode(SplitMode::Remainder));
+        core.process_event(Event::SetCustomShare {
+            member_id: ana,
+            input: "30".into(),
+        });
+        core.process_event(Event::SetCustomShare {
+            member_id: bo,
+            input: "0".into(),
+        });
+        assert_eq!(core.view().editor.each_text, "60.00 EUR each");
+        let persisted = persist_effects(&core, Event::SubmitExpense);
+        assert_eq!(core.view().editor.error, None);
+        let expense = &persisted[0].model.expenses[0];
+        assert!(
+            expense
+                .splits
+                .iter()
+                .all(|split| split.member_id != bo)
+        );
+        assert!(
+            expense
+                .splits
+                .iter()
+                .any(|split| split.member_id == cleo
+                    && matches!(&split.kind, SplitKind::Ratio(r) if r.to_string() == "1/1"))
+        );
+
+        // Re-opening loads the excluded member as an explicit 0, not a blank
+        // row — otherwise saving would enroll Bo in the remainder.
+        core.process_event(Event::OpenExpenseForm(Some(expense.id)));
+        let editor = core.view().editor;
+        let input_of = |id: Uuid| {
+            editor
+                .custom_shares
+                .iter()
+                .find(|share| share.member_id == id)
+                .map(|share| share.input.clone())
+        };
+        assert_eq!(input_of(ana).as_deref(), Some("30"));
+        assert_eq!(input_of(bo).as_deref(), Some("0"));
+        assert_eq!(input_of(cleo).as_deref(), Some(""));
+        // Saving the reloaded draft unchanged keeps Bo excluded.
+        let resaved = persist_effects(&core, Event::SubmitExpense);
+        assert_eq!(core.view().editor.error, None);
+        let resaved_expense = &resaved[0].model.expenses.last().unwrap();
+        assert!(
+            resaved_expense
+                .splits
+                .iter()
+                .all(|split| split.member_id != bo)
+        );
+        core.process_event(Event::OpenExpenseForm(Some(expense.id)));
+
+        // Fixed shares covering the total are rejected (Cleo stays blank,
+        // so there is a remainder pool but no room in it).
         core.process_event(Event::SetDraftSplitMode(SplitMode::Remainder));
         core.process_event(Event::SetCustomShare {
             member_id: bo,
             input: "60".into(),
-        });
-        core.process_event(Event::SetCustomShare {
-            member_id: cleo,
-            input: "30".into(),
         });
         core.process_event(Event::SubmitExpense);
         assert_eq!(
