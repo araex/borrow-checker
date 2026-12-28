@@ -93,6 +93,28 @@ fn editor_currency_dropdown_selects_every_allowed_currency() {
 }
 
 #[test]
+fn home_fx_balances_show_one_entry_per_person_with_estimated_totals() {
+    i_slint_backend_testing::init_no_event_loop();
+    let app = fixture("home_fx.json");
+    click(&button(&app, "Balances"));
+    assert_eq!(app.get_tab(), 1);
+    // One entry per person, listing every non-zero currency...
+    assert_label(&app, "Ana");
+    assert_label(&app, "+47.60 EUR");
+    assert_label(&app, "+20.00 USD");
+    assert_label(&app, "Bo");
+    assert_label(&app, "-47.60 EUR");
+    assert_label(&app, "-20.00 USD");
+    // ...plus the estimated home-currency total line per person...
+    assert_label(&app, "~ 66.00 EUR");
+    assert_label(&app, "~ -66.00 EUR");
+    // ...and the rate-date caption once.
+    assert_label(&app, "Estimated totals use daily rates as of 2026-12-28");
+    // Exactly two balance entries (one per person), not per currency.
+    assert_eq!(app.get_balances().row_count(), 2);
+}
+
+#[test]
 fn home_fixture_tabs_sync_ledger_and_debug_hook() {
     i_slint_backend_testing::init_no_event_loop();
     let app = fixture("home.json");

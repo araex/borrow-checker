@@ -965,7 +965,8 @@ impl Operation for OpenBackendOperation {
 }
 
 /// Operation asking the shell to fetch the daily FX rate table for one base
-/// currency from the provider (frankfurter.app, ECB reference rates). The
+/// currency from the provider (exchangerate-api.com v4, the PoC's provider).
+/// The
 /// shell answers with [`Event::FxRatesLoaded`]. Requested lazily on first
 /// need and cached in memory for the session only — never persisted, never
 /// synced (fx-multi-currency design D8/D9).
@@ -2672,7 +2673,22 @@ impl App for BorrowChecker {
             return save_error(model);
         }
         match event {
-            Event::LoadHistory => read_history_command(model),
+            // Boot and backend-switch hydration signal: the shell dispatches
+            // this right after constructing the core on the loaded model (no
+            // ModelLoaded event is involved on those paths). Land on the
+            // group's expenses view rather than a transient management screen
+            // resumed from the persisted session, and lazily fetch any daily
+            // FX tables the overview needs (fx/UI feedback 2026-12-28).
+            Event::LoadHistory => {
+                if matches!(
+                    model.session.screen,
+                    Screen::GroupSettings | Screen::GroupNew
+                ) && model.session.current_group.is_some()
+                {
+                    model.session.screen = Screen::GroupDetail;
+                }
+                render_with_fx(model).then(read_history_command(model))
+            }
             Event::HistoryLoaded {
                 generation,
                 entries,
@@ -2734,7 +2750,19 @@ impl App for BorrowChecker {
                 model.session.observed_storage_version = observed.max(model.version);
                 model.session.recovery_error = None;
                 model.session.load_error = None;
-                render::render().then(read_history_command(model))
+                // Startup lands on the group's expenses view, not on a
+                // transient management screen resumed from the persisted
+                // session (fx/UI feedback 2026-12-28).
+                if matches!(
+                    model.session.screen,
+                    Screen::GroupSettings | Screen::GroupNew
+                ) && model.session.current_group.is_some()
+                {
+                    model.session.screen = Screen::GroupDetail;
+                }
+                // Startup may restore the group detail directly: trigger the
+                // lazy FX fetch here too, not only on Navigate/GroupLoaded.
+                render_with_fx(model).then(read_history_command(model))
             }
             Event::Reconciled(loaded, attempt_id) => {
                 let Some(change_id) = model.session.save_state.change_id() else {
@@ -5091,7 +5119,12 @@ mod tests {
         let balances: Vec<(&str, &str)> = group
             .balances
             .iter()
-            .map(|balance| (balance.name.as_str(), balance.amount_text.as_str()))
+            .flat_map(|balance| {
+                balance
+                    .amounts
+                    .iter()
+                    .map(move |amount| (balance.name.as_str(), amount.amount_text.as_str()))
+            })
             .collect();
         assert!(balances.contains(&("Ana", "+6.00 EUR")));
         assert!(balances.contains(&("Bo", "-6.00 EUR")));
@@ -6797,12 +6830,12 @@ mod tests {
         assert_eq!(persists[0].events[0].previous.len(), 1);
         let group = core.view().group.unwrap();
         assert!(group.expenses.is_empty());
-        assert!(
-            group
-                .balances
+        assert!(group.balances.iter().all(|balance| {
+            balance
+                .amounts
                 .iter()
-                .all(|balance| balance.amount_text == "0.00 EUR")
-        );
+                .all(|amount| amount.amount_text == "0.00 EUR")
+        }));
         assert_eq!(persists[0].model.record_heads.len(), 4);
     }
 
@@ -6819,14 +6852,12 @@ mod tests {
         let persists = persist_effects(&core, Event::RecordSettlement);
         assert_eq!(persists[0].events[0].event_type, "settlement.recorded");
         assert_eq!(persists[0].model.settlements[0].currency, "EUR");
-        assert!(
-            core.view()
-                .group
-                .unwrap()
-                .balances
+        assert!(core.view().group.unwrap().balances.iter().all(|balance| {
+            balance
+                .amounts
                 .iter()
-                .all(|balance| balance.amount_text == "0.00 EUR")
-        );
+                .all(|amount| amount.amount_text == "0.00 EUR")
+        }));
     }
 
     #[test]
@@ -6920,15 +6951,11 @@ mod tests {
         // After recording, balances should be zero.
         let operation = &persists[0];
         let core2 = TestCore(Core::new_with(BorrowChecker, operation.model.clone()));
-        assert!(
-            core2
-                .view()
-                .group
-                .unwrap()
-                .balances
+        assert!(core2.view().group.unwrap().balances.iter().all(|b| {
+            b.amounts
                 .iter()
-                .all(|b| b.amount_text == "0.00 EUR")
-        );
+                .all(|amount| amount.amount_text == "0.00 EUR")
+        }));
     }
 
     #[test]
@@ -9762,42 +9789,41 @@ mod fx_tests {
             group_id,
             description: "Dinner".to_string(),
             paid_by: ana,
-            amount: BigDecimal::from_str("100").unwrap(),
             currency: "CHF".to_string(),
             datetime: Utc::now(),
-            splits: vec![
-                Split {
-                    member_id: ana,
-                    kind: SplitKind::Ratio(Ratio::equal_share(2).unwrap()),
-                },
-                Split {
-                    member_id: bo,
-                    kind: SplitKind::Ratio(Ratio::equal_share(2).unwrap()),
-                },
-            ],
-            split_mode: SplitMode::Equal,
-            exchange_rate: Some(Ratio::new(BigInt::from(119), BigInt::from(125)).unwrap()),
-            converted_amount: Some(BigDecimal::from_str("95.2").unwrap()),
-            converted_currency: Some("EUR".to_string()),
+            money: domain::MoneySplit {
+                amount: BigDecimal::from_str("100").unwrap(),
+                splits: vec![
+                    Split {
+                        member_id: ana,
+                        kind: SplitKind::Ratio(Ratio::equal_share(2).unwrap()),
+                    },
+                    Split {
+                        member_id: bo,
+                        kind: SplitKind::Ratio(Ratio::equal_share(2).unwrap()),
+                    },
+                ],
+                split_mode: SplitMode::Equal,
+                exchange_rate: Some(Ratio::new(BigInt::from(119), BigInt::from(125)).unwrap()),
+                converted_amount: Some(BigDecimal::from_str("95.2").unwrap()),
+                converted_currency: Some("EUR".to_string()),
+            },
         };
         // An unrated USD expense keeps its own currency.
         let mut usd = expense.clone();
         usd.id = Uuid::new_v4();
         usd.currency = "USD".to_string();
-        usd.amount = BigDecimal::from_str("40").unwrap();
-        usd.exchange_rate = None;
-        usd.converted_amount = None;
-        usd.converted_currency = None;
+        usd.money.amount = BigDecimal::from_str("40").unwrap();
+        usd.money.exchange_rate = None;
+        usd.money.converted_amount = None;
+        usd.money.converted_currency = None;
         let mut model = Model::default();
         model.groups.push(group);
         model.expenses.push(expense);
         model.expenses.push(usd);
         model.session.current_group = Some(group_id);
         model.session.screen = Screen::GroupDetail;
-        model
-            .session
-            .identities
-            .insert(group_id, ana);
+        model.session.identities.insert(group_id, ana);
         (model, group_id, ana, bo)
     }
 
@@ -9873,14 +9899,18 @@ mod fx_tests {
         let expense = operation.model.expenses.last().expect("expense");
         // Original data preserved; debt tracked in the converted currency.
         assert_eq!(expense.currency, "CHF");
-        assert_eq!(expense.amount.to_string(), "100");
-        assert_eq!(expense.converted_currency.as_deref(), Some("EUR"));
+        assert_eq!(expense.money.amount.to_string(), "100");
+        assert_eq!(expense.money.converted_currency.as_deref(), Some("EUR"));
         assert_eq!(
-            expense.converted_amount.as_ref().map(|a| a.to_string()),
+            expense
+                .money
+                .converted_amount
+                .as_ref()
+                .map(|a| a.to_string()),
             Some("95.2".to_string())
         );
         assert_eq!(
-            expense.exchange_rate,
+            expense.money.exchange_rate,
             Some(Ratio::new(BigInt::from(119), BigInt::from(125)).unwrap())
         );
         // Balances land in the converted currency bucket only.
@@ -9975,5 +10005,97 @@ mod fx_tests {
             .filter(|effect| matches!(effect, Effect::FetchFxRates(_)))
             .count();
         assert_eq!(fetches, 0);
+    }
+
+    #[test]
+    fn group_vm_notes_loading_then_shows_estimates_once_rates_arrive() {
+        let (mut model, _, _, _) = model_with_foreign_expense();
+        // Rates not yet loaded: the balances tab explains why no ~ totals show.
+        let group = view::build(&model).group.expect("group vm");
+        assert_eq!(
+            group.fx_rates_note.as_deref(),
+            Some("Loading exchange rates…")
+        );
+        assert!(!group.fx_rates_note_error);
+        assert!(group.fx_rates_date.is_none());
+        assert!(
+            group
+                .balances
+                .iter()
+                .all(|row| row.estimated_total.is_none())
+        );
+
+        // Rates arrive: estimates appear and the note clears.
+        apply_fx_rates_loaded(
+            &mut model,
+            "USD".to_string(),
+            "2026-12-28".to_string(),
+            vec![("EUR".to_string(), "0.92".to_string())],
+            None,
+        );
+        let group = view::build(&model).group.expect("group vm");
+        assert_eq!(group.fx_rates_note, None);
+        assert!(!group.fx_rates_note_error);
+        assert_eq!(group.fx_rates_date.as_deref(), Some("2026-12-28"));
+        assert!(
+            group
+                .balances
+                .iter()
+                .any(|row| row.estimated_total.is_some())
+        );
+    }
+
+    #[test]
+    fn group_vm_notes_failure_when_rate_fetch_failed() {
+        let (mut model, _, _, _) = model_with_foreign_expense();
+        model.session.fx_rates_failed.insert("USD".to_string());
+        let group = view::build(&model).group.expect("group vm");
+        assert_eq!(
+            group.fx_rates_note.as_deref(),
+            Some("Estimated totals unavailable — exchange rates could not be loaded.")
+        );
+        assert!(group.fx_rates_note_error);
+        assert!(
+            group
+                .balances
+                .iter()
+                .all(|row| row.estimated_total.is_none())
+        );
+    }
+
+    #[test]
+    fn model_loaded_resets_transient_management_screens_to_group_detail() {
+        let core = setup_two_members();
+        let ana = entity_id(&core, "Ana");
+        let current = persist_effects(&core, select(&core, ana)).remove(0);
+        for screen in [Screen::GroupSettings, Screen::GroupNew] {
+            let mut loaded = current.model.clone();
+            loaded.session.screen = screen;
+            assert!(loaded.session.current_group.is_some());
+            core.process_event(Event::ModelLoaded(Box::new(loaded)));
+            assert_eq!(core.view().screen, Screen::GroupDetail);
+        }
+    }
+
+    #[test]
+    fn load_history_boot_signal_resets_screen_and_requests_fx() {
+        use crux_core::Core;
+        // Boot path: the shell constructs the core directly on the loaded
+        // model and dispatches LoadHistory — ModelLoaded never runs.
+        let (mut model, _, _, _) = model_with_foreign_expense();
+        model.session.screen = Screen::GroupSettings;
+        let core = Core::new_with(BorrowChecker, model);
+        let effects = core.process_event(Event::LoadHistory);
+        // Startup lands on the group's expenses view…
+        assert_eq!(core.view().screen, Screen::GroupDetail);
+        // …and lazily requests the missing daily table (USD here).
+        let bases: Vec<String> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::FetchFxRates(request) => Some(request.operation.base.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bases, vec!["USD".to_string()]);
     }
 }

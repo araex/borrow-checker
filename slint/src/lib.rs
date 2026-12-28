@@ -26,16 +26,20 @@ use borrowchecker_core::{
 };
 use borrowchecker_storage::{LookupOutcome, Storage, StorageError};
 
-/// Fetch the daily FX rate table for one base currency from frankfurter.app
-/// (ECB reference rates, no API key, open source). One call returns the full
-/// table for the base. Blocking on the dispatch path like the existing git
-/// sync, with a global timeout so the UI cannot hang indefinitely; async
-/// fetch is follow-up work. Failures are reported to the core, never cached
-/// (fx-multi-currency design D8/D9).
+/// Fetch the daily FX rate table for one base currency from
+/// exchangerate-api.com — the provider the pre-rewrite PoC used (user
+/// decision 2026-12-28, after frankfurter rates never appeared on device).
+/// One call returns the full table for the base. Blocking on the dispatch
+/// path like the existing git sync, with a global timeout so the UI cannot
+/// hang indefinitely; async fetch is follow-up work. Failures are reported
+/// to the core, never cached (fx-multi-currency design D8/D9).
 ///
-/// Returns (rate date, rates as decimal strings per 1 unit of base, error).
+/// Endpoint: api.exchangerate-api.com/v4/latest/{base}. The response carries
+/// the same `date` + `rates` shape as the previous provider, so the parser
+/// below is unchanged. Returns (rate date, rates as decimal strings
+/// per 1 unit of base, error).
 fn fetch_fx_rates(base: &str) -> (String, Vec<(String, String)>, Option<String>) {
-    let url = format!("https://api.frankfurter.app/latest?from={base}");
+    let url = format!("https://api.exchangerate-api.com/v4/latest/{base}");
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(15)))
         .build();
@@ -47,6 +51,12 @@ fn fetch_fx_rates(base: &str) -> (String, Vec<(String, String)>, Option<String>)
             return fail(format!("Exchange rates unavailable: {error}"));
         }
     };
+    if response.status() != 200 {
+        return fail(format!(
+            "Exchange rates unavailable: provider returned HTTP {}",
+            response.status()
+        ));
+    }
     let json: serde_json::Value = match response.body_mut().read_json() {
         Ok(json) => json,
         Err(error) => {
@@ -315,12 +325,19 @@ fn expense_item(expense: &borrowchecker_core::ExpenseRowVm) -> ExpenseItem {
 fn balance_item(balance: &borrowchecker_core::BalanceRowVm) -> BalanceItem {
     BalanceItem {
         person: ss(balance.name.clone()),
-        amount: ss(balance.amount_text.clone()),
-        direction: match balance.direction {
-            BalanceDirection::Positive => 1,
-            BalanceDirection::Negative => -1,
-            BalanceDirection::Neutral => 0,
-        },
+        amounts: mrc(balance
+            .amounts
+            .iter()
+            .map(|amount| BalanceAmountItem {
+                amount: ss(amount.amount_text.clone()),
+                direction: match amount.direction {
+                    BalanceDirection::Positive => 1,
+                    BalanceDirection::Negative => -1,
+                    BalanceDirection::Neutral => 0,
+                },
+            })
+            .collect::<Vec<_>>()),
+        estimated_total: ss(balance.estimated_total.clone().unwrap_or_default()),
         avatar_color: avatar_color(balance.color_index),
         initial: initial(&balance.name),
     }
@@ -820,12 +837,17 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
     ui.set_balances(mrc(group
         .map(|group| group.balances.iter().map(balance_item).collect::<Vec<_>>())
         .unwrap_or_default()));
-    ui.set_approximate_total(ss(group
-        .and_then(|group| group.approximate_total.clone())
-        .unwrap_or_default()));
     ui.set_fx_rates_date(ss(group
         .and_then(|group| group.fx_rates_date.clone())
         .unwrap_or_default()));
+    ui.set_fx_rates_note(ss(group
+        .and_then(|group| group.fx_rates_note.clone())
+        .unwrap_or_default()));
+    ui.set_fx_rates_note_error(
+        group
+            .map(|group| group.fx_rates_note_error)
+            .unwrap_or(false),
+    );
     ui.set_history(mrc(group
         .map(|group| group.activity.iter().map(activity_item).collect::<Vec<_>>())
         .unwrap_or_default()));

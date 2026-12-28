@@ -603,13 +603,26 @@ component BalanceRow inherits Rectangle {
             horizontal-stretch: 1;
             overflow: elide;
             accessible-label: root.item.person;
+            vertical-alignment: center;
         }
-        Body {
-            text: root.item.amount;
-            color: root.item.direction > 0 ? Colors.positive : root.item.direction < 0 ? Colors.negative : Colors.muted;
-            horizontal-alignment: right;
+        VerticalLayout {
+            spacing: Metrics.s1;
             horizontal-stretch: 0;
-            accessible-label: root.item.amount;
+            alignment: center;
+            for amount in root.item.amounts: Body {
+                text: amount.amount;
+                color: amount.direction > 0 ? Colors.positive : amount.direction < 0 ? Colors.negative : Colors.muted;
+                horizontal-alignment: right;
+                horizontal-stretch: 0;
+                accessible-label: amount.amount;
+            }
+            if root.item.estimated-total != "": Small {
+                text: root.item.estimated-total;
+                color: Colors.muted;
+                horizontal-alignment: right;
+                horizontal-stretch: 0;
+                accessible-label: root.item.estimated-total;
+            }
         }
     }
 }
@@ -1602,11 +1615,10 @@ export component AppWindow inherits Window {
     in-out property <[ParticipantItem]> participants: [];
     in-out property <[ExpenseItem]> expenses: [];
     in-out property <[BalanceItem]> balances: [];
-    // Approximate cross-currency total in the home currency, prefixed with
-    // "~" by the core (daily rates only — an estimate). Empty when rates
-    // are unavailable; the per-currency rows stay exact meanwhile.
-    in-out property <string> approximate-total: "";
+    // Rate date behind any per-person estimated totals (empty when none).
     in-out property <string> fx-rates-date: "";
+    in-out property <string> fx-rates-note: "";
+    in-out property <bool> fx-rates-note-error: false;
     in-out property <[ActivityItem]> history: [];
     in-out property <[DisputeItem]> disputes: [];
     in-out property <[DisputeItem]> review-disputes: [];
@@ -2552,11 +2564,15 @@ export component AppWindow inherits Window {
                                     Btn { text: "Review conflict"; filled: true; clicked => { root.record-event("review_dispute"); root.review-clicked(); } }
                                 }
                                 if !root.disputed && root.balances.length == 0: EmptyState { text: "All settled"; }
-                                if !root.disputed && root.approximate-total != "": Card {
-                                    Small {
-                                        text: root.approximate-total + (root.fx-rates-date != "" ? "  ·  rates as of " + root.fx-rates-date : "");
-                                        accessible-label: root.approximate-total;
-                                    }
+                                if !root.disputed && root.fx-rates-date != "": Small {
+                                    text: "Estimated totals use daily rates as of " + root.fx-rates-date;
+                                    color: Colors.muted;
+                                    accessible-label: "Estimated totals use daily rates as of " + root.fx-rates-date;
+                                }
+                                if !root.disputed && root.fx-rates-note != "": Small {
+                                    text: root.fx-rates-note;
+                                    color: root.fx-rates-note-error ? Colors.warning-ink : Colors.muted;
+                                    accessible-label: root.fx-rates-note;
                                 }
                                 for balance in root.balances: BalanceRow {
                                     item: balance;

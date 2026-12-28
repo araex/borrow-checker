@@ -6,9 +6,9 @@
 use std::path::Path;
 
 use borrowchecker_slint::{
-    ActivityItem, AppWindow, BalanceItem, ChoiceItem, CustomShareItem, DisputeItem, EntityItem,
-    ExpenseItem, LedgerItem, NewGroupParticipantItem, ParticipantItem, SettingsMemberItem,
-    SplitSegment, StagedPersonItem,
+    ActivityItem, AppWindow, BalanceAmountItem, BalanceItem, ChoiceItem, CustomShareItem,
+    DisputeItem, EntityItem, ExpenseItem, LedgerItem, NewGroupParticipantItem, ParticipantItem,
+    SettingsMemberItem, SplitSegment, StagedPersonItem,
 };
 use serde_json::Value;
 use slint::{ComponentHandle as _, Model as _, ModelRc, SharedString, VecModel};
@@ -203,10 +203,27 @@ fn expense(value: &Value) -> ExpenseItem {
 }
 
 fn balance(value: &Value) -> BalanceItem {
+    // Fixture format: either the new per-person shape ("amounts": [{amount,
+    // direction}], "estimated_total") or the legacy single "amount"/
+    // "direction" pair, which maps to one amount line.
+    let amounts = if value.get("amounts").is_some() {
+        items(value, "amounts")
+            .iter()
+            .map(|item| BalanceAmountItem {
+                amount: text(item, "amount"),
+                direction: int(item, "direction"),
+            })
+            .collect::<Vec<_>>()
+    } else {
+        vec![BalanceAmountItem {
+            amount: text(value, "amount"),
+            direction: int(value, "direction"),
+        }]
+    };
     BalanceItem {
         person: text(value, "person"),
-        amount: text(value, "amount"),
-        direction: int(value, "direction"),
+        amounts: model(amounts),
+        estimated_total: text(value, "estimated_total"),
         avatar_color: color(value),
         initial: text(value, "initial"),
     }
@@ -362,6 +379,8 @@ pub(super) fn fixture(name: &str) -> AppWindow {
     string_property!("selected-entity-name", set_selected_entity_name);
     string_property!("balance-caption", set_balance_caption);
     string_property!("balance-amount", set_balance_amount);
+    string_property!("fx-rates-date", set_fx_rates_date);
+    string_property!("fx-rates-note", set_fx_rates_note);
     string_property!("form-description", set_form_description);
     string_property!("form-amount", set_form_amount);
     string_property!("form-currency", set_form_currency);

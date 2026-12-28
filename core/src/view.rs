@@ -213,16 +213,25 @@ pub enum BalanceDirection {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BalanceAmountVm {
+    pub amount_text: String,
+    pub direction: BalanceDirection,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BalanceRowVm {
     pub member_id: Uuid,
     pub name: String,
     pub color_index: u8,
-    pub amount_text: String,
-    pub direction: BalanceDirection,
-    /// The currency this row's balance is denominated in (the tracking
-    /// currency of the underlying expenses). Rows are grouped per currency
-    /// (fx-multi-currency design D4).
-    pub currency: String,
+    /// One entry per person listing all of their non-zero balances, one
+    /// line per currency (home currency first, then stable order). A person
+    /// with no non-zero balance gets a single neutral home-currency line
+    /// (fx-multi-currency design D4, per-person layout).
+    pub amounts: Vec<BalanceAmountVm>,
+    /// Estimated total in the home currency when this person holds balances
+    /// outside it and the daily rates are cached ("~ 66.00 EUR"). None when
+    /// any needed rate is unavailable — the exact lines stay visible.
+    pub estimated_total: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -248,15 +257,15 @@ pub struct GroupVm {
     pub expenses: Vec<ExpenseRowVm>,
     pub balances: Vec<BalanceRowVm>,
     pub activity: Vec<ActivityVm>,
-    /// Approximate total of the viewer's balances across currencies,
-    /// converted into the home currency at the cached daily rates and
-    /// prefixed with "~" — an estimate, because only the daily rate is used,
-    /// never historic rates (fx-multi-currency design D5). None when the
-    /// viewer has no foreign balances or any needed rate is unavailable
-    /// (offline / not yet loaded); the per-currency rows stay exact.
-    pub approximate_total: Option<String>,
-    /// The provider's rate date behind `approximate_total`, when shown.
+    /// The provider's rate date behind any per-person estimated totals,
+    /// when at least one is shown (fx-multi-currency design D5).
     pub fx_rates_date: Option<String>,
+    /// Why no estimated totals show despite foreign balances: rates still
+    /// loading, or the fetch failed. None when estimates show or no foreign
+    /// balances exist (fx UI feedback 2026-12-28: failures must be visible).
+    pub fx_rates_note: Option<String>,
+    /// Whether `fx_rates_note` reports a failure (vs. still loading).
+    pub fx_rates_note_error: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -815,75 +824,167 @@ fn expense_row(model: &Model, group_id: Uuid, expense: &Expense) -> ExpenseRowVm
 
 fn balance_rows(model: &Model, group: &Group, home: &str) -> Vec<BalanceRowVm> {
     let exact = accounting::exact_balances(group.id, &model.expenses, &model.settlements);
-    // Per-currency sections (fx-multi-currency design D4): the home currency
-    // first (always, preserving today's single-currency behavior), then every
-    // foreign currency with nonzero balances in stable order.
-    let mut currencies: Vec<String> = vec![home.to_string()];
-    let mut foreign: Vec<String> = exact
-        .iter()
-        .filter(|((_, currency), balance)| {
-            currency != home && balance.numer() != &BigInt::from(0)
-        })
-        .map(|((_, currency), _)| currency.clone())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    foreign.sort();
-    currencies.extend(foreign);
-
-    let mut rows = Vec::new();
-    for currency in &currencies {
-        rows.extend(balance_rows_for_currency(model, group, &exact, currency));
-    }
-    rows
-}
-
-fn balance_rows_for_currency(
-    model: &Model,
-    group: &Group,
-    exact: &HashMap<(Uuid, String), accounting::Exact>,
-    currency: &str,
-) -> Vec<BalanceRowVm> {
-    let payable = accounting::payable_balances(exact, currency);
+    // One entry per person (fx-multi-currency design D4, per-person layout):
+    // active members plus anyone referenced by a balance, as before.
     let mut ids = group.active_member_ids();
     let mut referenced: Vec<Uuid> = exact
         .keys()
-        .filter(|(_, cur)| cur == currency)
         .map(|(id, _)| *id)
         .filter(|id| !ids.contains(id))
         .collect();
     referenced.sort();
     ids.extend(referenced);
 
+    // Payable balances per currency with any nonzero balance, home first.
+    let mut currencies: Vec<String> = exact
+        .iter()
+        .filter(|(_, balance)| balance.numer() != &BigInt::from(0))
+        .map(|((_, currency), _)| currency.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    currencies.sort_by_key(|currency| (currency != home, currency.clone()));
+    let payable: Vec<(String, Vec<(Uuid, BigInt)>)> = currencies
+        .iter()
+        .map(|currency| {
+            (
+                currency.clone(),
+                accounting::payable_balances(&exact, currency),
+            )
+        })
+        .collect();
+
     ids.into_iter()
         .map(|member_id| {
-            let cents = payable
-                .iter()
-                .find(|(id, _)| *id == member_id)
-                .map(|(_, cents)| cents.clone())
-                .unwrap_or_else(|| BigInt::from(0));
-            let number = accounting::format_cents_bigint(&cents);
-            let amount_text = if cents.sign() == Sign::Plus {
-                format!("+{number} {currency}")
+            let mut amounts: Vec<BalanceAmountVm> = Vec::new();
+            let mut has_foreign = false;
+            for (currency, balances) in &payable {
+                let cents = balances
+                    .iter()
+                    .find(|(id, _)| *id == member_id)
+                    .map(|(_, cents)| cents.clone())
+                    .unwrap_or_else(|| BigInt::from(0));
+                if cents.sign() == Sign::NoSign {
+                    continue;
+                }
+                if currency != home {
+                    has_foreign = true;
+                }
+                let number = accounting::format_cents_bigint(&cents);
+                let amount_text = if cents.sign() == Sign::Plus {
+                    format!("+{number} {currency}")
+                } else {
+                    format!("{number} {currency}")
+                };
+                let direction = match cents.sign() {
+                    Sign::Plus => BalanceDirection::Positive,
+                    Sign::Minus => BalanceDirection::Negative,
+                    Sign::NoSign => BalanceDirection::Neutral,
+                };
+                amounts.push(BalanceAmountVm {
+                    amount_text,
+                    direction,
+                });
+            }
+            if amounts.is_empty() {
+                // Fully settled: keep one neutral home-currency line so every
+                // person still gets an entry, as before.
+                amounts.push(BalanceAmountVm {
+                    amount_text: format!("0.00 {home}"),
+                    direction: BalanceDirection::Neutral,
+                });
+            }
+            let estimated_total = if has_foreign {
+                estimated_total_for(model, &exact, member_id, home)
             } else {
-                format!("{number} {currency}")
-            };
-            let direction = match cents.sign() {
-                Sign::Plus => BalanceDirection::Positive,
-                Sign::Minus => BalanceDirection::Negative,
-                Sign::NoSign => BalanceDirection::Neutral,
+                None
             };
             let name = name_of(model, member_id);
             BalanceRowVm {
                 member_id,
                 color_index: avatar_color_index(&name),
                 name,
-                amount_text,
-                direction,
-                currency: currency.to_string(),
+                amounts,
+                estimated_total,
             }
         })
         .collect()
+}
+
+/// One person's balances across all currencies converted into the home
+/// currency at the cached daily rates, rounded once half-even and prefixed
+/// with "~" — an estimate, because only the daily rate is used, never
+/// historic rates (fx-multi-currency design D5). None when any needed rate
+/// is not cached (offline / not yet loaded).
+fn estimated_total_for(
+    model: &Model,
+    exact: &HashMap<(Uuid, String), accounting::Exact>,
+    member_id: Uuid,
+    home: &str,
+) -> Option<String> {
+    let mut total = accounting::Exact::from_integer(BigInt::from(0));
+    let mut any = false;
+    for ((id, currency), balance) in exact {
+        if *id != member_id || balance.numer() == &BigInt::from(0) {
+            continue;
+        }
+        any = true;
+        if currency == home {
+            total += balance;
+            continue;
+        }
+        let rate = model.session.fx_rate(currency, home)?;
+        total += balance * accounting::exact_decimal(&rate);
+    }
+    if !any {
+        return None;
+    }
+    let rounded = accounting::round_to_payment_unit(&total);
+    Some(format!(
+        "~ {}",
+        accounting::format_display(&rounded, home).0
+    ))
+}
+
+/// Why no estimated totals show despite foreign balances: rates still
+/// loading, or the fetch failed. `None` when estimates show or no foreign
+/// balances exist (fx UI feedback 2026-12-28: failures must be visible).
+/// Returns the note text and whether it reports a failure.
+fn fx_rates_note(
+    model: &Model,
+    group_id: Uuid,
+    home: &str,
+    rows: &[BalanceRowVm],
+) -> Option<(String, bool)> {
+    if rows.iter().any(|row| row.estimated_total.is_some()) {
+        return None;
+    }
+    let exact = accounting::exact_balances(group_id, &model.expenses, &model.settlements);
+    let mut needed = std::collections::BTreeSet::new();
+    for ((_, currency), balance) in &exact {
+        if currency != home && balance.numer() != &BigInt::from(0) {
+            needed.insert(currency.clone());
+        }
+    }
+    if needed.is_empty() {
+        return None;
+    }
+    if needed
+        .iter()
+        .any(|base| model.session.fx_rates_failed.contains(base))
+    {
+        return Some((
+            "Estimated totals unavailable — exchange rates could not be loaded.".to_string(),
+            true,
+        ));
+    }
+    if needed
+        .iter()
+        .any(|base| !model.session.fx_rates.contains_key(base))
+    {
+        return Some(("Loading exchange rates…".to_string(), false));
+    }
+    None
 }
 
 fn header(model: &Model, group: &Group, currency: &str, disputed: bool) -> HeaderVm {
@@ -955,10 +1056,30 @@ fn build_group(
         .filter(|member| !member.removed)
         .map(|member| member_vm(model, group.id, member))
         .collect();
-    let (approximate_total, fx_rates_date) = if disputed {
-        (None, None)
+    let balances = if disputed {
+        Vec::new()
     } else {
-        approximate_total(model, group, &currency)
+        balance_rows(model, group, &currency)
+    };
+    // The rate date behind any per-person estimated totals (all daily tables
+    // are fetched within the same session, so the newest date is representative).
+    let fx_rates_date = if balances.iter().any(|row| row.estimated_total.is_some()) {
+        model
+            .session
+            .fx_rates
+            .values()
+            .map(|table| table.date.clone())
+            .max()
+    } else {
+        None
+    };
+    let (fx_rates_note, fx_rates_note_error) = if disputed {
+        (None, false)
+    } else {
+        match fx_rates_note(model, group.id, &currency, &balances) {
+            Some((note, error)) => (Some(note), error),
+            None => (None, false),
+        }
     };
     GroupVm {
         id: group.id,
@@ -971,63 +1092,16 @@ fn build_group(
             .into_iter()
             .map(|expense| expense_row(model, group.id, expense))
             .collect(),
-        balances: if disputed {
-            Vec::new()
-        } else {
-            balance_rows(model, group, &currency)
-        },
+        balances,
         activity: activity
             .iter()
             .filter(|entry| entry.group_id == group.id)
             .map(|entry| entry.row.clone())
             .collect(),
-        approximate_total,
         fx_rates_date,
+        fx_rates_note,
+        fx_rates_note_error,
     }
-}
-
-/// The viewer's balances across all currencies converted into the home
-/// currency at the cached daily rates, rounded once half-even and prefixed
-/// with "~" — an estimate, because only the daily rate is used, never
-/// historic rates (fx-multi-currency design D5). None when the viewer has no
-/// identity, no foreign balances, or any needed rate is not cached (offline /
-/// not yet loaded); the per-currency rows stay exact meanwhile.
-fn approximate_total(
-    model: &Model,
-    group: &Group,
-    home: &str,
-) -> (Option<String>, Option<String>) {
-    let Some(viewer) = model.selected_identity(group.id) else {
-        return (None, None);
-    };
-    let exact = accounting::exact_balances(group.id, &model.expenses, &model.settlements);
-    let mut total = accounting::Exact::from_integer(BigInt::from(0));
-    let mut date: Option<String> = None;
-    let mut any_foreign = false;
-    for ((member, currency), balance) in &exact {
-        if *member != viewer || balance.numer() == &BigInt::from(0) {
-            continue;
-        }
-        if currency == home {
-            total += balance;
-            continue;
-        }
-        any_foreign = true;
-        let Some(rate) = model.session.fx_rate(currency, home) else {
-            return (None, None);
-        };
-        total += balance * accounting::exact_decimal(&rate);
-        if let Some(table) = model.session.fx_rates.get(currency) {
-            date = Some(table.date.clone());
-        }
-    }
-    if !any_foreign {
-        // Single-currency group: the exact header already says it all.
-        return (None, None);
-    }
-    let rounded = accounting::round_to_payment_unit(&total);
-    let (text, _) = accounting::format_display(&rounded, home);
-    (Some(format!("~ {text}")), date)
 }
 
 struct EditorPreviews {
@@ -2092,6 +2166,7 @@ pub fn build(model: &Model) -> ViewModel {
 }
 
 #[cfg(test)]
+#[cfg(test)]
 mod fx_view_tests {
     use super::*;
     use crate::domain::{Group, Member, Ratio, Split, SplitKind, SplitMode};
@@ -2102,8 +2177,8 @@ mod fx_view_tests {
     use std::str::FromStr;
 
     /// A group where Ana paid CHF 100 (rated to EUR 95.20) for both, and
-    /// USD 40 (unrated) for both. Home currency EUR; viewer Ana.
-    fn model_with_foreign_balances() -> (Model, Group, Uuid) {
+    /// USD 40 (unrated) for both. Home currency EUR.
+    fn model_with_foreign_balances() -> (Model, Group, Uuid, Uuid) {
         let ana = Uuid::new_v4();
         let bo = Uuid::new_v4();
         let group_id = Uuid::new_v4();
@@ -2129,75 +2204,124 @@ mod fx_view_tests {
             group_id,
             description: "Dinner".to_string(),
             paid_by: ana,
-            amount: BigDecimal::from_str("100").unwrap(),
             currency: "CHF".to_string(),
             datetime: chrono::Utc::now(),
-            splits: vec![
-                Split {
-                    member_id: ana,
-                    kind: SplitKind::Ratio(Ratio::equal_share(2).unwrap()),
-                },
-                Split {
-                    member_id: bo,
-                    kind: SplitKind::Ratio(Ratio::equal_share(2).unwrap()),
-                },
-            ],
-            split_mode: SplitMode::Equal,
-            exchange_rate: Some(Ratio::new(BigInt::from(119), BigInt::from(125)).unwrap()),
-            converted_amount: Some(BigDecimal::from_str("95.2").unwrap()),
-            converted_currency: Some("EUR".to_string()),
+            money: crate::domain::MoneySplit {
+                amount: BigDecimal::from_str("100").unwrap(),
+                splits: vec![
+                    Split {
+                        member_id: ana,
+                        kind: SplitKind::Ratio(Ratio::equal_share(2).unwrap()),
+                    },
+                    Split {
+                        member_id: bo,
+                        kind: SplitKind::Ratio(Ratio::equal_share(2).unwrap()),
+                    },
+                ],
+                split_mode: SplitMode::Equal,
+                exchange_rate: Some(Ratio::new(BigInt::from(119), BigInt::from(125)).unwrap()),
+                converted_amount: Some(BigDecimal::from_str("95.2").unwrap()),
+                converted_currency: Some("EUR".to_string()),
+            },
         };
         let mut usd = rated.clone();
         usd.id = Uuid::new_v4();
         usd.currency = "USD".to_string();
-        usd.amount = BigDecimal::from_str("40").unwrap();
-        usd.exchange_rate = None;
-        usd.converted_amount = None;
-        usd.converted_currency = None;
+        usd.money.amount = BigDecimal::from_str("40").unwrap();
+        usd.money.exchange_rate = None;
+        usd.money.converted_amount = None;
+        usd.money.converted_currency = None;
         let mut model = Model::default();
         model.groups.push(group.clone());
         model.expenses.push(rated);
         model.expenses.push(usd);
-        model.session.identities.insert(group_id, ana);
-        (model, group, ana)
+        (model, group, ana, bo)
     }
 
-    #[test]
-    fn approximate_total_is_absent_until_rates_arrive() {
-        let (model, group, _) = model_with_foreign_balances();
-        let (total, date) = approximate_total(&model, &group, "EUR");
-        assert_eq!(total, None);
-        assert_eq!(date, None);
-    }
-
-    #[test]
-    fn approximate_total_converts_foreign_balances_at_cached_rates() {
-        let (mut model, group, _) = model_with_foreign_balances();
-        // USD table: 1 USD = 0.92 EUR.
+    fn usd_table(model: &mut Model) {
         model.session.fx_rates.insert(
             "USD".to_string(),
             FxRateTable {
                 date: "2026-12-28".to_string(),
-                rates: BTreeMap::from([(
-                    "EUR".to_string(),
-                    BigDecimal::from_str("0.92").unwrap(),
-                )]),
+                rates: BTreeMap::from([("EUR".to_string(), BigDecimal::from_str("0.92").unwrap())]),
             },
         );
-        let (total, date) = approximate_total(&model, &group, "EUR");
-        // Ana: +47.60 EUR (rated CHF expense) + 20 USD × 0.92 = +18.40 EUR
-        // → ~ 66.00 EUR.
-        assert_eq!(total.as_deref(), Some("~ 66.00 EUR"));
-        assert_eq!(date.as_deref(), Some("2026-12-28"));
     }
 
     #[test]
-    fn approximate_total_is_absent_for_single_currency_groups() {
-        let (mut model, group, ana) = model_with_foreign_balances();
-        // Drop the unrated USD expense: only the rated (EUR-tracked) one remains.
-        model.expenses.retain(|expense| expense.currency == "CHF");
-        let _ = ana;
-        let (total, _) = approximate_total(&model, &group, "EUR");
-        assert_eq!(total, None);
+    fn one_entry_per_person_lists_all_nonzero_currencies() {
+        let (model, group, ana, bo) = model_with_foreign_balances();
+        let rows = balance_rows(&model, &group, "EUR");
+        assert_eq!(rows.len(), 2, "one entry per person");
+        let ana_row = rows.iter().find(|row| row.member_id == ana).unwrap();
+        // Ana: +47.60 EUR (rated) and +20.00 USD (unrated), home first.
+        let texts: Vec<&str> = ana_row
+            .amounts
+            .iter()
+            .map(|amount| amount.amount_text.as_str())
+            .collect();
+        assert_eq!(texts, vec!["+47.60 EUR", "+20.00 USD"]);
+        let bo_row = rows.iter().find(|row| row.member_id == bo).unwrap();
+        let texts: Vec<&str> = bo_row
+            .amounts
+            .iter()
+            .map(|amount| amount.amount_text.as_str())
+            .collect();
+        assert_eq!(texts, vec!["-47.60 EUR", "-20.00 USD"]);
+    }
+
+    #[test]
+    fn estimated_total_line_appears_only_with_foreign_balances_and_rates() {
+        let (mut model, group, ana, bo) = model_with_foreign_balances();
+        // No rates cached: no estimated lines anywhere.
+        let rows = balance_rows(&model, &group, "EUR");
+        assert!(rows.iter().all(|row| row.estimated_total.is_none()));
+
+        usd_table(&mut model);
+        let rows = balance_rows(&model, &group, "EUR");
+        let ana_row = rows.iter().find(|row| row.member_id == ana).unwrap();
+        // Ana: 47.60 EUR + 20 USD × 0.92 = 66.00 EUR.
+        assert_eq!(ana_row.estimated_total.as_deref(), Some("~ 66.00 EUR"));
+        let bo_row = rows.iter().find(|row| row.member_id == bo).unwrap();
+        assert_eq!(bo_row.estimated_total.as_deref(), Some("~ -66.00 EUR"));
+    }
+
+    #[test]
+    fn settled_person_gets_one_neutral_home_line_and_no_estimate() {
+        let (mut model, group, ana, _bo) = model_with_foreign_balances();
+        // Settle everything with same-currency payments so both are at zero.
+        let group_id = group.id;
+        let bo = model
+            .groups
+            .iter()
+            .find(|g| g.id == group_id)
+            .unwrap()
+            .members
+            .iter()
+            .find(|m| m.id != ana)
+            .unwrap()
+            .id;
+        for (currency, amount) in [("EUR", "47.6"), ("USD", "20")] {
+            model
+                .settlements
+                .push(crate::domain::Settlement::same_currency(
+                    Uuid::new_v4(),
+                    group_id,
+                    bo,
+                    ana,
+                    BigDecimal::from_str(amount).unwrap(),
+                    currency.to_string(),
+                    chrono::Utc::now(),
+                ));
+        }
+        usd_table(&mut model);
+        let rows = balance_rows(&model, &group, "EUR");
+        assert_eq!(rows.len(), 2);
+        for row in &rows {
+            assert_eq!(row.amounts.len(), 1);
+            assert_eq!(row.amounts[0].amount_text, "0.00 EUR");
+            assert_eq!(row.amounts[0].direction, BalanceDirection::Neutral);
+            assert_eq!(row.estimated_total, None);
+        }
     }
 }

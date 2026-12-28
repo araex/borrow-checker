@@ -24,8 +24,8 @@ rate is agreed, confirmed and frozen exact into the event.
 | D5 | `~` because the overview uses **only the daily rate**, not historic rates. Offline or fetch failure → per-currency sections only, no total. | The estimate label says exactly what the number is. |
 | D6 | **Home currency is an explicit group setting saved in the backend** (synced domain event, editable in group settings). Default EUR. Not derived from the first expense. | No derivation ambiguity; all devices agree; visible and editable. |
 | D7 | **Allowed currency list is hardcoded per software version**: USD, EUR, GBP, CHF, JPY (EUR default). Same list for every picker. Lists only **grow** across versions. | Same as the old app; simple; known tradeoff accepted: older versions can't validate newer currencies in synced events (format_version gating). |
-| D8 | Rate provider: **frankfurter.app** (ECB reference rates, no key, open source, ~30 currencies — covers all 5 allowed currencies, updates daily). | Fits the 100% FOSS / F-Droid constraint; no key management; daily cadence matches the daily cache. |
-| D9 | Rate cache: **in memory only**, fetched **lazily** (first time rates are needed in a session), at most once per session per base currency, refetched on next launch. Failed fetches are not cached. | Bounds API usage to ~one call per session; single-currency users never trigger a fetch; no persistence to go stale or sync. |
+| D8 | Rate provider: **exchangerate-api.com v4** (`https://api.exchangerate-api.com/v4/latest/<BASE>`), the provider the pre-rewrite PoC used — switched to per user decision 2026-12-28 after frankfurter rates never appeared on device. No key, free tier, daily updates, same `date` + `rates` JSON shape as the original frankfurter choice (supersedes the earlier frankfurter.app/.dev decision). | Matches the proven PoC integration; no key management; daily cadence matches the daily cache. |
+| D9 | Rate cache: **in memory only**, fetched **lazily** (first time rates are needed in a session), at most once per session per base currency, refetched on next launch. Failed fetches are remembered for the session (no auto-retry) and surfaced in the UI. | Bounds API usage to ~one call per session; single-currency users never trigger a fetch; no persistence to go stale or sync. |
 | D10 | Settlement: **two modes** — per-currency plans (existing solver) and **settle-all in one wanted currency** (default: home currency). Settle-all rate comes from the provider or a manually typed rate (manual wins), is confirmed by the user and **frozen exact into the event — no `~`**. Offline settle-all → manual entry only. | The settled rate is the agreed rate, not an estimate; freezing it makes history exact. |
 
 ## 2. Domain model changes
@@ -123,6 +123,9 @@ Never an input to any accounting math.
 
 ### 4.3 Balance view (revised 2026-12-28 per user feedback: per-person entries)
 
+- Startup lands on the group's **expenses view**: a persisted session screen of
+  GroupSettings/GroupNew is reset to the group detail on hydration (`ModelLoaded`),
+  so the app never resumes on a transient management screen.
 - Balances tab lists **one entry per person**, each listing all of that person's
   non-zero balances, one line per currency (home currency first). Fully settled
   persons keep a single neutral home-currency line.
@@ -131,7 +134,10 @@ Never an input to any accounting math.
   prefixed `~` ("~ EUR 66.00") — an estimate, daily rates only. A rate-date
   caption ("Estimated totals use daily rates as of …") shows once above the list.
 - Rates load lazily on first need; until loaded (or on failure) only the exact
-  lines show. A failed fetch is not auto-retried within the session.
+  lines show. A failed fetch is not auto-retried within the session. While rates
+  are in flight a muted caption ("Loading exchange rates…") shows above the list;
+  when a fetch failed a warning-colored caption ("Estimated totals unavailable —
+  exchange rates could not be loaded.") shows instead — failures are never silent.
 
 ### 4.4 Settlement — two modes
 
@@ -146,15 +152,24 @@ Never an input to any accounting math.
 
 ## 5. FX provider and cache
 
-- **Provider:** `https://api.frankfurter.app/latest?from=<BASE>` — one call returns
+- **Provider:** `https://api.exchangerate-api.com/v4/latest/<BASE>` — one call returns
   the full daily table for one base currency (so one call per base, not per pair).
-  No API key. ECB reference rates, published once daily.
+  No API key. This is the provider the pre-rewrite PoC used; switched to it per
+  user decision 2026-12-28 (frankfurter.app 301-redirects to frankfurter.dev, and
+  its rates never appeared on device). The response carries the same `date` +
+  `rates` shape, so the shell parser is provider-agnostic.
 - **Cache:** in-memory map in the shell, keyed by base currency, holding the table
   plus fetch date. Session-lifetime only; refetched on next launch. Never written to
   the synced event log or any persisted document.
 - **Fetch policy:** lazy — first time a screen needs rates (balance overview total,
-  settle-all). At most one fetch per session per base currency. A failed fetch is not
-  cached, so the next need retries. No background fetches.
+  settle-all). Triggered on navigation to the group detail, on group load, and on
+  startup hydration — the shell dispatches `LoadHistory` right after constructing
+  the core on the loaded model at boot (and after a backend switch), which resets
+  transient management screens to the group detail and runs the same lazy-fetch
+  render path; `ModelLoaded` (retry-load) does too. At most one fetch per session
+  per base currency. A failed fetch is remembered
+  for the session (not auto-retried) and surfaced in the balances tab. No background
+  fetches.
 - **Core/host split:** the core requests rates via a new `fetch_fx_rates` effect
   (already listed in `events.md`); the shell executes the HTTP call and answers with
   an event carrying the table or the error. The core stays side-effect-free.
@@ -170,7 +185,7 @@ Never an input to any accounting math.
 | Home currency setting | `Home currency` · `Rates as of {date}` |
 | Expense conversion | `Fixed rate to home (optional): 1 {original} = … {home}` · `→ tracked as {amount} {currency}` · `Currency: {code}` (dropdown button) |
 | Per-person estimate | `~ {amount} {home}` (line inside the person's balance entry) · `Estimated totals use daily rates as of {date}` |
-| Offline rates | `Exchange rates unavailable. Balances are shown per currency.` |
+| Offline rates | `Loading exchange rates…` (muted, while in flight) · `Estimated totals unavailable — exchange rates could not be loaded.` (warning color, on failure) |
 | Settle-all | `Settle all in {currency}` · `Rate: 1 {payment} = {rate} {obligation}` · `Pay {amount} {payment} → clears {amount} {obligation}` |
 | Manual rate | `Enter rate manually` · `Rates unavailable offline. Enter the rate you agreed.` |
 
