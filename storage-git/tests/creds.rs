@@ -290,7 +290,11 @@ fn credential_home_initializer_sets_home_once_and_sweeps_keys() {
     assert!(std::env::var_os("SSH_AUTH_SOCK").is_none());
     // Regression: the process HOME must NOT be repointed at the credential
     // home — that would move the app's own XDG config/data/cache paths.
-    assert_eq!(std::env::var_os("HOME"), home_before, "HOME must stay unchanged");
+    assert_eq!(
+        std::env::var_os("HOME"),
+        home_before,
+        "HOME must stay unchanged"
+    );
 
     // A symlinked home is refused.
     let real = dir.join("real");
