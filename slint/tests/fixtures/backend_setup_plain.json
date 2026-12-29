@@ -1,0 +1,7 @@
+{
+  "page": "backend-setup",
+  "setup-backend": "git",
+  "setup-remote-url": "https://example.com/group/repo.git",
+  "window-width": 420,
+  "window-height": 1250
+}

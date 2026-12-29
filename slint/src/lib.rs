@@ -2182,8 +2182,8 @@ fn wire_callbacks(
     }
 
     // The scan button shows only where a camera capture backend exists
-    // (Android today; desktop capture is a follow-up). Set here rather than
-    // in run() so UI tests that wire callbacks directly see it too.
+    // (Android, macOS, Linux). Set here rather than in run() so UI tests
+    // that wire callbacks directly see it too.
     ui.set_scan_available(scan::capture_available());
 
     wire!(on_sync_clicked, (), { Event::Sync });
@@ -3504,7 +3504,17 @@ pub fn run() {
             let Some(ui) = ui_handle.upgrade() else {
                 return slint::CloseRequestResponse::HideWindow;
             };
-            if back_action(&ui, &core, &storage, last_form_context.as_ref()) {
+            let keep_window = back_action(&ui, &core, &storage, last_form_context.as_ref());
+            if !keep_window {
+                // The window is going away: stop any running scan so the
+                // camera does not keep running with no UI left to cancel it
+                // (back_action does not know about scans; the back-pressed
+                // handler covers in-window navigation only). No-op when no
+                // scan is running.
+                stop_scan_session();
+                close_scan_overlay(&ui);
+            }
+            if keep_window {
                 slint::CloseRequestResponse::KeepWindowShown
             } else {
                 slint::CloseRequestResponse::HideWindow
