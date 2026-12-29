@@ -799,10 +799,13 @@ pub enum Event {
     ImportMapRowTapped {
         row: usize,
     },
-    /// Assign a member to the column currently being mapped. Assigning a
-    /// member that another column already uses moves it (bijection).
+    /// Assign a member to the column currently being mapped. By default
+    /// (`duplicate == false`) a member already used by another column moves
+    /// to this one (bijection); `duplicate == true` is the exceptional
+    /// opt-in that also assigns an already-used member to this column.
     ImportMappingSelected {
         member_id: Uuid,
+        duplicate: bool,
     },
     /// Clear the inline Splitwise import error and discard any prepared import
     /// (sheet opened / input edited / sheet dismissed).
@@ -2021,15 +2024,22 @@ fn import_map_row_tapped(model: &mut Model, row: usize) -> Command<Effect, Event
     render::render()
 }
 
-/// Assign a member to the column currently being mapped. The mapping stays a
-/// bijection: a member already used by another column moves to this one.
-fn import_mapping_selected(model: &mut Model, member_id: Uuid) -> Command<Effect, Event> {
+/// Assign a member to the column currently being mapped. Unless `duplicate`
+/// is set, a member already used by another column moves to this one, so the
+/// mapping stays a bijection by default.
+fn import_mapping_selected(
+    model: &mut Model,
+    member_id: Uuid,
+    duplicate: bool,
+) -> Command<Effect, Event> {
     if let Some(pending) = &mut model.session.pending_import
         && let Some(row) = pending.editing_row
     {
-        for (i, slot) in pending.mapping.iter_mut().enumerate() {
-            if i != row && *slot == Some(member_id) {
-                *slot = None;
+        if !duplicate {
+            for (i, slot) in pending.mapping.iter_mut().enumerate() {
+                if i != row && *slot == Some(member_id) {
+                    *slot = None;
+                }
             }
         }
         pending.mapping[row] = Some(member_id);
@@ -2089,8 +2099,10 @@ fn import_splitwise_csv(model: &mut Model, group_id: Uuid) -> Command<Effect, Ev
         );
     }
     // Column i maps to mapping[i]. Only involved columns need a mapping; they
-    // must be assigned to distinct active members (an injection — members not
-    // matched to any export person are simply not part of the import).
+    // must be assigned to active members. Several columns may map to the
+    // same member (an explicit duplicate mapping) — their shares combine. The
+    // mapping is an injection: members not matched to any export person are
+    // simply not part of the import.
     let mut column_member: Vec<Option<Uuid>> = Vec::with_capacity(export.people.len());
     for (i, slot) in pending.mapping.iter().enumerate() {
         if !involved[i] {
@@ -2106,14 +2118,6 @@ fn import_splitwise_csv(model: &mut Model, group_id: Uuid) -> Command<Effect, Ev
                 );
             }
         }
-    }
-    let assigned: std::collections::BTreeSet<Uuid> =
-        column_member.iter().flatten().copied().collect();
-    if assigned.len() != column_member.iter().flatten().count() {
-        return import_fail(
-            model,
-            "Match every person involved in expenses to a different member.".to_string(),
-        );
     }
     let expenses = match export.expenses(group_id, &column_member) {
         Ok(expenses) => expenses,
@@ -3675,7 +3679,10 @@ impl App for BorrowChecker {
             }
             Event::ImportSplitwiseCsv { group_id } => import_splitwise_csv(model, group_id),
             Event::ImportMapRowTapped { row } => import_map_row_tapped(model, row),
-            Event::ImportMappingSelected { member_id } => import_mapping_selected(model, member_id),
+            Event::ImportMappingSelected {
+                member_id,
+                duplicate,
+            } => import_mapping_selected(model, member_id, duplicate),
             Event::DismissImportError => {
                 model.session.import_error = None;
                 model.session.pending_import = None;

@@ -2164,7 +2164,10 @@ fn splitwise_mapping_selection_reassigns_columns_as_a_bijection() {
         harness.view().import_preview.as_ref().unwrap().editing_row,
         Some(0)
     );
-    harness.raw(Event::ImportMappingSelected { member_id: colin });
+    harness.raw(Event::ImportMappingSelected {
+        member_id: colin,
+        duplicate: false,
+    });
     let preview = harness.view().import_preview.clone().unwrap();
     assert_eq!(preview.editing_row, None);
     assert_eq!(preview.rows[0].member_id, Some(colin));
@@ -2176,7 +2179,10 @@ fn splitwise_mapping_selection_reassigns_columns_as_a_bijection() {
     // Complete the mapping: column 5 gets serafin back.
     let serafin = entity_id(&harness.view(), "serafin");
     harness.raw(Event::ImportMapRowTapped { row: 4 });
-    harness.raw(Event::ImportMappingSelected { member_id: serafin });
+    harness.raw(Event::ImportMappingSelected {
+        member_id: serafin,
+        duplicate: false,
+    });
     assert!(
         harness
             .view()
@@ -2199,6 +2205,72 @@ fn splitwise_mapping_selection_reassigns_columns_as_a_bijection() {
     );
     harness.ack(&operation);
     assert_eq!(harness.view().group.unwrap().expenses.len(), 13);
+}
+
+#[test]
+fn splitwise_mapping_can_duplicate_a_member_as_an_explicit_opt_in() {
+    let (harness, _creation) = setup_group_with_sample_people();
+    // Three export people whose names match no member, so nothing is pre-filled.
+    let csv = "Datum,Beschreibung,Kategorie,Kosten,Währung,anna,bert,cy\n\
+               2026-12-26,Dinner,Allgemein,10.00,EUR,8.00,-2.00,-6.00\n";
+    prepare(&harness, csv);
+    let serafin = entity_id(&harness.view(), "serafin");
+    let nicholas = entity_id(&harness.view(), "Nicholas Wright");
+
+    // Column 0 (anna) -> serafin.
+    harness.raw(Event::ImportMapRowTapped { row: 0 });
+    harness.raw(Event::ImportMappingSelected {
+        member_id: serafin,
+        duplicate: false,
+    });
+    // Column 1 (bert) -> serafin as well, via the explicit duplicate opt-in:
+    // column 0 keeps its mapping instead of freeing it.
+    harness.raw(Event::ImportMapRowTapped { row: 1 });
+    harness.raw(Event::ImportMappingSelected {
+        member_id: serafin,
+        duplicate: true,
+    });
+    let preview = harness.view().import_preview.clone().unwrap();
+    assert_eq!(preview.rows[0].member_id, Some(serafin));
+    assert_eq!(preview.rows[1].member_id, Some(serafin));
+    // Column 2 (cy) -> Nicholas Wright.
+    harness.raw(Event::ImportMapRowTapped { row: 2 });
+    harness.raw(Event::ImportMappingSelected {
+        member_id: nicholas,
+        duplicate: false,
+    });
+
+    // The import succeeds and the two columns' shares combine into one split
+    // entry for serafin: shares anna=2, bert=2, cy=6 -> serafin 4, nicholas 6.
+    let operation = confirm_import(&harness);
+    assert_eq!(operation.events.len(), 1);
+    let expense = match &operation.events[0].payload {
+        DomainEvent::ExpenseCreated { expense } => expense.clone(),
+        other => panic!("expected expense.created, got {other:?}"),
+    };
+    assert_eq!(expense.paid_by, serafin, "the payer column maps to serafin");
+    assert_eq!(expense.money.split_mode, SplitMode::Custom);
+    assert_eq!(expense.money.splits.len(), 2, "one split entry per member");
+    let serafin_split = expense
+        .money
+        .splits
+        .iter()
+        .find(|s| s.member_id == serafin)
+        .expect("serafin is a participant");
+    assert!(
+        matches!(&serafin_split.kind, SplitKind::Fixed(amount) if amount == &BigDecimal::from(4))
+    );
+    let nicholas_split = expense
+        .money
+        .splits
+        .iter()
+        .find(|s| s.member_id == nicholas)
+        .expect("nicholas is a participant");
+    assert!(
+        matches!(&nicholas_split.kind, SplitKind::Fixed(amount) if amount == &BigDecimal::from(6))
+    );
+    harness.ack(&operation);
+    assert_eq!(harness.view().group.unwrap().expenses.len(), 1);
 }
 
 #[test]

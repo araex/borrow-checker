@@ -129,6 +129,10 @@ pub struct FormContext {
     /// Shell-side Splitwise import error (file unreadable), shown in the
     /// import sheet alongside the core's validation errors.
     import_file_error: Option<String>,
+    /// Pending auto-dismiss of the toast shown for `Effect::Notify`.
+    /// Dropping the handle cancels the timer, so a newer toast simply
+    /// replaces the entry.
+    toast_timer: Option<slint::Timer>,
 }
 
 impl FormContext {
@@ -145,6 +149,7 @@ impl FormContext {
             custom_rows: Vec::new(),
             handled_management_outcome: None,
             import_file_error: None,
+            toast_timer: None,
         }
     }
 }
@@ -2189,7 +2194,26 @@ fn dispatch_backend(
                 }
             },
             Effect::Notify(request) => {
-                ui.set_toast(ss(request.operation.message));
+                let message = request.operation.message;
+                ui.set_toast(ss(message.clone()));
+                // Auto-dismiss the toast after a few seconds. The timer only
+                // clears the toast if it is still the same message, and a newer
+                // toast replaces (cancels) the pending timer.
+                let ui_handle = ui.as_weak();
+                let timer = slint::Timer::default();
+                timer.start(
+                    slint::TimerMode::SingleShot,
+                    std::time::Duration::from_millis(4000),
+                    move || {
+                        if let Some(ui) = ui_handle.upgrade() {
+                            // Only clear if this toast is still the one on screen.
+                            if *ui.get_toast() == *message {
+                                ui.set_toast(ss(""));
+                            }
+                        }
+                    },
+                );
+                last_form_context.borrow_mut().toast_timer = Some(timer);
             }
         }
     }
@@ -3097,6 +3121,9 @@ fn wire_callbacks(
         ui.on_import_map_row_tapped(move |index| {
             if let Some(ui) = ui_handle.upgrade() {
                 ui.set_sheet(ss("import-pick"));
+                // Duplicating a member is the exceptional case: every pick
+                // starts from the default (members move, no duplicates).
+                ui.set_import_allow_duplicates(false);
                 dispatch(
                     &ui,
                     &core,
@@ -3123,12 +3150,16 @@ fn wire_callbacks(
             let Ok(member_id) = Uuid::parse_str(&id) else {
                 return;
             };
+            let duplicate = ui.get_import_allow_duplicates();
             ui.set_sheet(ss("import-map"));
             dispatch(
                 &ui,
                 &core,
                 &storage,
-                Event::ImportMappingSelected { member_id },
+                Event::ImportMappingSelected {
+                    member_id,
+                    duplicate,
+                },
                 last_form_context.as_ref(),
             );
         });
@@ -3596,7 +3627,10 @@ fn wire_callbacks(
         ui.on_dismiss_toast(move || {
             if let Some(ui) = ui_handle.upgrade() {
                 let had_recovery_toast = last_form_context.borrow().recovery_toast.is_some();
-                last_form_context.borrow_mut().recovery_toast = None;
+                let mut context = last_form_context.borrow_mut();
+                context.recovery_toast = None;
+                context.toast_timer = None;
+                drop(context);
                 ui.set_toast(ss(""));
                 if had_recovery_toast {
                     dispatch(

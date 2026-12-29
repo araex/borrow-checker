@@ -354,40 +354,51 @@ impl SplitwiseExport {
                 row.cost.normalized()
             ));
         }
+        // Aggregate shares per member: several export columns may map to the
+        // same member (an explicit duplicate mapping); their shares combine so
+        // each member appears at most once in the splits. Columns without a
+        // mapping are uninvolved and always have a zero share.
+        let mut share_by_member: Vec<(Uuid, BigDecimal)> = Vec::new();
+        for (i, share) in shares.iter().enumerate() {
+            let Some(member) = column_member[i] else {
+                continue;
+            };
+            match share_by_member.iter_mut().find(|(m, _)| *m == member) {
+                Some(entry) => entry.1 += share,
+                None => share_by_member.push((member, share.clone())),
+            }
+        }
         // The payer may end up outside the split (share 0): the payer and
         // the split membership are independent in the domain model.
-        let participants: Vec<usize> = shares
+        let participants: Vec<usize> = share_by_member
             .iter()
             .enumerate()
-            .filter(|(_, share)| **share > 0)
+            .filter(|(_, (_, share))| *share > 0)
             .map(|(i, _)| i)
             .collect();
         if participants.is_empty() {
             return Err(format!("{label}: no one has a share in this expense."));
         }
         for &i in &participants {
-            if !is_whole_payment_unit(&shares[i]) {
+            if !is_whole_payment_unit(&share_by_member[i].1) {
                 return Err(format!(
                     "{label}: the amounts are not whole {currency} cents, which can't be stored exactly.",
                     currency = row.currency
                 ));
             }
         }
-        // The payer and every split participant are involved columns, so their
-        // mapping entry must be present.
-        let member_of = |i: usize| -> Result<Uuid, String> {
-            column_member[i].ok_or_else(|| {
-                format!(
-                    "{label}: {} is not matched to a member of the group.",
-                    self.people[i]
-                )
-            })
-        };
+        // The payer is an involved column, so its mapping entry must be present.
+        let payer_member = column_member[payer].ok_or_else(|| {
+            format!(
+                "{label}: {} is not matched to a member of the group.",
+                self.people[payer]
+            )
+        })?;
         let n = participants.len();
-        let first_share = shares[participants[0]].clone().normalized();
+        let first_share = share_by_member[participants[0]].1.clone().normalized();
         let (split_mode, splits) = if participants
             .iter()
-            .all(|&i| shares[i].normalized() == first_share)
+            .all(|&i| share_by_member[i].1.normalized() == first_share)
             && &first_share * BigDecimal::from(n as i64) == row.cost.normalized()
         {
             // All shares equal: store as a plain equal split.
@@ -396,26 +407,22 @@ impl SplitwiseExport {
                 SplitMode::Equal,
                 participants
                     .iter()
-                    .map(|&i| {
-                        Ok(Split {
-                            member_id: member_of(i)?,
-                            kind: SplitKind::Ratio(ratio.clone()),
-                        })
+                    .map(|&i| Split {
+                        member_id: share_by_member[i].0,
+                        kind: SplitKind::Ratio(ratio.clone()),
                     })
-                    .collect::<Result<Vec<_>, String>>()?,
+                    .collect(),
             )
         } else {
             (
                 SplitMode::Custom,
                 participants
                     .iter()
-                    .map(|&i| {
-                        Ok(Split {
-                            member_id: member_of(i)?,
-                            kind: SplitKind::Fixed(shares[i].clone().normalized()),
-                        })
+                    .map(|&i| Split {
+                        member_id: share_by_member[i].0,
+                        kind: SplitKind::Fixed(share_by_member[i].1.clone().normalized()),
                     })
-                    .collect::<Result<Vec<_>, String>>()?,
+                    .collect(),
             )
         };
         let datetime = row
@@ -427,7 +434,7 @@ impl SplitwiseExport {
             id: Uuid::new_v4(),
             group_id,
             description: row.description.clone(),
-            paid_by: member_of(payer)?,
+            paid_by: payer_member,
             currency: row.currency.clone(),
             datetime,
             money: MoneySplit {

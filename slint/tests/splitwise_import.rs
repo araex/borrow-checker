@@ -88,9 +88,43 @@ fn labels(app: &AppWindow) -> Vec<String> {
     out
 }
 
+/// Click the single checkbox whose accessible label contains `needle`.
+fn click_checkbox(app: &AppWindow, needle: &str) {
+    let needle = needle.to_string();
+    let in_closure = needle.clone();
+    let found: Vec<ElementHandle> = ElementQuery::from_root(app)
+        .match_predicate(move |e| {
+            e.accessible_role() == Some(AccessibleRole::Checkbox)
+                && e.accessible_label()
+                    .map(|l| l.to_string().contains(in_closure.as_str()))
+                    .unwrap_or(false)
+        })
+        .find_all();
+    assert_eq!(
+        found.len(),
+        1,
+        "expected exactly one element containing {needle:?}, found {}",
+        found.len()
+    );
+    found[0].mock_single_click(slint::platform::PointerEventButton::Left);
+}
+
 /// Set up a device with one group "Base" (members Ana, Bo — in that order)
 /// and the wired real UI.
 fn setup() -> (
+    std::path::PathBuf,
+    SharedStorage,
+    AppWindow,
+    SharedCore,
+    Rc<RefCell<FormContext>>,
+) {
+    setup_with_members(&["Ana", "Bo"])
+}
+
+/// Like `setup`, but with the given member names (first one is the creator).
+fn setup_with_members(
+    members: &[&str],
+) -> (
     std::path::PathBuf,
     SharedStorage,
     AppWindow,
@@ -126,15 +160,19 @@ fn setup() -> (
         &core,
         &storage,
         ctx.as_ref(),
-        Event::SetCreatorName("Ana".into()),
+        Event::SetCreatorName(members[0].into()),
     );
-    dispatch(
-        &app,
-        &core,
-        &storage,
-        ctx.as_ref(),
-        Event::StageNewPerson { name: "Bo".into() },
-    );
+    for name in &members[1..] {
+        dispatch(
+            &app,
+            &core,
+            &storage,
+            ctx.as_ref(),
+            Event::StageNewPerson {
+                name: (*name).into(),
+            },
+        );
+    }
     dispatch(&app, &core, &storage, ctx.as_ref(), Event::CreateGroup);
     assert_eq!(app.get_page(), "home");
     (dir, storage, app, core, ctx)
@@ -343,6 +381,76 @@ fn splitwise_import_shows_inline_error_for_a_bad_file() {
     click_button(&app, "Import 2 expenses");
     assert_eq!(app.get_sheet(), "");
     assert_eq!(core.borrow().view().group.unwrap().expenses.len(), 2);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn splitwise_import_can_assign_the_same_member_to_several_columns_via_the_opt_in_toggle() {
+    init_no_event_loop();
+    let (dir, _storage, app, core, _ctx) = setup_with_members(&["Ana", "Bo", "Cy"]);
+
+    // One expense split three ways; all three export columns are involved
+    // and pre-fill to the same-named members.
+    let csv_path = dir.join("export.csv");
+    fs::write(
+        &csv_path,
+        "Datum,Beschreibung,Kategorie,Kosten,Währung,Ana,Bo,Cy\n\
+         2026-01-02,Dinner,Allgemein,12.00,EUR,6.00,-3.00,-3.00\n",
+    )
+    .unwrap();
+
+    let chooser = app.get_group_chooser_label();
+    click_button(&app, &chooser);
+    click_button(&app, "Group settings");
+    click_button(&app, "Import a Splitwise CSV export");
+    app.set_import_csv_path(csv_path.to_string_lossy().to_string().into());
+    click_button(&app, "Import file");
+    assert_eq!(app.get_sheet(), "import-map");
+    let ls = labels(&app);
+    assert!(ls.iter().any(|l| l == "Column 2: Bo is Bo"), "{ls:?}");
+
+    // Open the picker for column 2. The duplicate opt-in is off by default.
+    click_button(&app, "Column 2:");
+    assert_eq!(app.get_sheet(), "import-pick");
+    assert!(!app.get_import_allow_duplicates(), "off by default");
+
+    // Without the toggle, picking Ana (already used by column 1) would move
+    // her. Enable the exceptional opt-in instead, then pick Ana.
+    click_checkbox(&app, "Allow the same member for several columns");
+    assert!(app.get_import_allow_duplicates(), "toggle is on");
+    click_button(&app, "Match Bo to Ana");
+    assert_eq!(app.get_sheet(), "import-map");
+    let ls = labels(&app);
+    assert!(
+        ls.iter().any(|l| l == "Column 1: Ana is Ana"),
+        "column 1 keeps Ana: {ls:?}"
+    );
+    assert!(
+        ls.iter().any(|l| l == "Column 2: Bo is Ana"),
+        "column 2 duplicates Ana: {ls:?}"
+    );
+
+    // The toggle resets to off for the next pick.
+    click_button(&app, "Column 3:");
+    assert_eq!(app.get_sheet(), "import-pick");
+    assert!(!app.get_import_allow_duplicates(), "reset to off per pick");
+    click_button(&app, "Match Cy to Cy");
+    assert_eq!(app.get_sheet(), "import-map");
+
+    // All involved columns are assigned, so the import can be confirmed.
+    click_button(&app, "Import 1 expense");
+    assert_eq!(app.get_sheet(), "");
+    let vm = core.borrow().view();
+    let group = vm.group.expect("the current group is open");
+    assert_eq!(group.expenses.len(), 1);
+    let dinner = &group.expenses[0];
+    assert_eq!(dinner.description, "Dinner");
+    assert!(
+        dinner.meta.contains("Ana"),
+        "paid by Ana (the duplicated member): {}",
+        dinner.meta
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
