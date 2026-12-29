@@ -939,6 +939,30 @@ component ErrorBanner inherits Rectangle {
     }
 }
 
+// Persistent non-error warning (the secret-store file fallback): warn icon
+// plus wrapped text, no actions — the condition clears only when an OS
+// secret store becomes available.
+component WarningBanner inherits Rectangle {
+    in property <string> text;
+    height: max(Metrics.s14, content.preferred-height);
+    background: Colors.warning-bg;
+    border-color: Colors.warning-ink;
+    border-width: 1px;
+    border-radius: Metrics.radius-card;
+    content := VerticalLayout {
+        width: root.width;
+        padding-left: Metrics.s4;
+        padding-right: Metrics.s4;
+        padding-top: Metrics.s2;
+        padding-bottom: Metrics.s2;
+        HorizontalLayout {
+            spacing: Metrics.s3;
+            Icon { kind: "warn"; color: Colors.warning-ink; width: 16px; height: 16px; horizontal-stretch: 0; vertical-stretch: 0; }
+            Body { text: root.text; color: Colors.warning-ink; horizontal-stretch: 1; accessible-label: root.text; }
+        }
+    }
+}
+
 component EmptyState inherits Rectangle {
     in property <string> text;
     in property <string> detail: "";
@@ -1688,6 +1712,9 @@ export component AppWindow inherits Window {
     in-out property <string> setup-passphrase: "";
     in-out property <string> setup-error: "";
     in-out property <bool> setup-busy: false;
+    // File-fallback warning: git credentials rest in the app-state file
+    // because no OS secret store is available (set by the shell).
+    in-out property <string> secret-store-warning: "";
     // Storage removal (destructive, two-step confirm): shell-owned state —
     // has-storage reflects the saved app-state, the armed flag is transient
     // UI state disarmed on page change, cancel or successful removal.
@@ -2211,6 +2238,9 @@ export component AppWindow inherits Window {
                     text: "Cancel";
                     accessible-label: "Cancel";
                     clicked => { root.record-event("cancel_save"); root.cancel-save(); }
+                }
+                if root.secret-store-warning != "": WarningBanner {
+                    text: root.secret-store-warning;
                 }
 
             }
