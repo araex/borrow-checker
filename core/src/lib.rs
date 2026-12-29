@@ -28,7 +28,9 @@ pub mod view;
 pub mod wire;
 
 pub use secret::SecretString;
-pub use validation::{RemoveBlockReason, remove_block_reason, remove_block_reason_copy};
+pub use validation::{
+    RemoveBlockReason, SUPPORTED_CURRENCIES, remove_block_reason, remove_block_reason_copy,
+};
 pub use view::*;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -317,6 +319,7 @@ pub enum ManagementOperationKind {
     SelectIdentity,
     CreateGroup,
     RenameGroup,
+    SetHomeCurrency,
     AddMember,
     RemoveMember,
 }
@@ -415,6 +418,16 @@ pub(crate) struct ChangeLinks {
     pub corrects: Option<Uuid>,
 }
 
+/// One cached daily FX rate table. Session-only: never persisted, never
+/// synced (fx-multi-currency design D9).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FxRateTable {
+    /// The provider's rate date (ISO 8601 date).
+    pub date: String,
+    /// Currency → rate per 1 unit of the base currency, as exact decimals.
+    pub rates: BTreeMap<String, BigDecimal>,
+}
+
 /// Device-local session state (navigation, selection, form drafts).
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Session {
@@ -425,6 +438,17 @@ pub struct Session {
     /// Monotonic request generation used to reject delayed history responses.
     #[serde(skip)]
     pub history_generation: u64,
+    /// In-memory daily FX rate tables keyed by base currency. Session-only:
+    /// refetched on the next launch (fx-multi-currency design D9).
+    #[serde(skip)]
+    pub fx_rates: BTreeMap<String, FxRateTable>,
+    /// Bases with an in-flight fetch, so a render never double-requests.
+    #[serde(skip)]
+    pub fx_rates_pending: BTreeSet<String>,
+    /// Bases whose last fetch failed. Not auto-retried on every render; a
+    /// later session (or an explicit refresh) retries them.
+    #[serde(skip)]
+    pub fx_rates_failed: BTreeSet<String>,
     pub screen: Screen,
     /// Selected local identity per Group: group ID → member ID. Membership is
     /// group-local; a device convenience picker never implies shared members.
@@ -676,6 +700,16 @@ pub enum Event {
     CancelSave,
     // Sync: one validated storage sync effect and its report.
     Sync,
+    /// The shell answers a [`Effect::FetchFxRates`] request. `rates` are
+    /// exact decimal strings per 1 unit of `base`; `date` is the provider's
+    /// rate date. On failure `error` is set and nothing is cached, so a
+    /// later need can retry (fx-multi-currency design D9).
+    FxRatesLoaded {
+        base: String,
+        date: String,
+        rates: Vec<(String, String)>,
+        error: Option<String>,
+    },
     /// The single sync report. `pending` lists event IDs still awaiting push;
     /// `model` carries the authoritatively reloaded state when the sync
     /// integrated remote changes.
@@ -726,6 +760,11 @@ pub enum Event {
         group_id: Uuid,
         new_display_name: String,
     },
+    /// Set the group's home currency (fx-multi-currency design D6).
+    SetHomeCurrency {
+        group_id: Uuid,
+        home_currency: String,
+    },
     /// Add a new group-local member record by display name. Duplicate names
     /// are allowed; identity is the fresh member UUID.
     AddMember {
@@ -748,6 +787,9 @@ pub enum Event {
     SetDraftDescription(String),
     SetDraftAmount(String),
     SetDraftCurrency(String),
+    /// Optional fixed conversion rate to the home currency (fx design: the
+    /// target is always home, there is no target chooser).
+    SetDraftRate(String),
     SetDraftDatetime(String),
     SetDraftPayer(Option<Uuid>),
     SetDraftSplitMode(SplitMode),
@@ -922,6 +964,22 @@ impl Operation for OpenBackendOperation {
     type Output = ();
 }
 
+/// Operation asking the shell to fetch the daily FX rate table for one base
+/// currency from the provider (exchangerate-api.com v4, the PoC's provider).
+/// The
+/// shell answers with [`Event::FxRatesLoaded`]. Requested lazily on first
+/// need and cached in memory for the session only — never persisted, never
+/// synced (fx-multi-currency design D8/D9).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FetchFxRatesOperation {
+    /// The base currency to fetch the table for (rates are per 1 unit of base).
+    pub base: String,
+}
+
+impl Operation for FetchFxRatesOperation {
+    type Output = ();
+}
+
 /// Side effects the core requests from the shell.
 #[effect]
 pub enum Effect {
@@ -934,6 +992,7 @@ pub enum Effect {
     Notify(NotifyOperation),
     Sync(SyncOperation),
     OpenBackend(OpenBackendOperation),
+    FetchFxRates(FetchFxRatesOperation),
 }
 
 // ---------------------------------------------------------------------------
@@ -1212,6 +1271,7 @@ fn event_would_persist(event: &Event) -> bool {
             | Event::GroupLoaded { .. }
             | Event::CreateGroup
             | Event::RenameGroup { .. }
+            | Event::SetHomeCurrency { .. }
             | Event::AddMember { .. }
             | Event::RenameMember { .. }
             | Event::RemoveMember { .. }
@@ -1378,12 +1438,18 @@ pub fn apply_domain_event(model: &mut Model, group_id: Uuid, payload: &DomainEve
                     id: *id,
                     display_name: display_name.clone(),
                     members: Vec::new(),
+                    home_currency: None,
                 });
             }
         }
         DomainEvent::GroupRenamed { display_name } => {
             if let Some(group) = model.groups.iter_mut().find(|g| g.id == group_id) {
                 group.display_name = display_name.clone();
+            }
+        }
+        DomainEvent::GroupHomeCurrencySet { home_currency } => {
+            if let Some(group) = model.groups.iter_mut().find(|g| g.id == group_id) {
+                group.home_currency = Some(home_currency.clone());
             }
         }
         DomainEvent::MemberAdded {
@@ -2016,6 +2082,20 @@ fn acknowledge_save(
                 }
                 announcement = Some(format!("Group renamed to {group_name}."));
             }
+            ManagementOperationKind::SetHomeCurrency => {
+                // A fixed conversion rate is relative to the home currency:
+                // changing home clears any conversion input on an open draft
+                // for this group (fx design: the rate option must not survive
+                // a home-currency change).
+                if model.session.draft_group == Some(pending.target_id)
+                    || model.session.current_group == Some(pending.target_id)
+                {
+                    model.session.draft.convert_currency.clear();
+                    model.session.draft.rate_text.clear();
+                    bump_draft_revision(model);
+                }
+                announcement = Some(format!("Home currency set to {}.", pending.name));
+            }
             ManagementOperationKind::AddMember => {
                 if pending.draft_revision == model.session.add_person_revision
                     && model.session.add_person_group == Some(pending.target_id)
@@ -2109,6 +2189,86 @@ fn acknowledgment_command(model: &mut Model, message: Option<String>) -> Command
 
 fn notify(message: String) -> Command<Effect, Event> {
     render::render().then(Command::notify_shell(NotifyOperation { message }).into())
+}
+
+impl Session {
+    /// The cached daily rate for converting 1 unit of `from` into `to`.
+    /// Same-currency converts at exactly 1. None when the table for `from`
+    /// is not cached (fx-multi-currency design D9).
+    pub fn fx_rate(&self, from: &str, to: &str) -> Option<BigDecimal> {
+        if from == to {
+            return Some(BigDecimal::from(1));
+        }
+        self.fx_rates.get(from)?.rates.get(to).cloned()
+    }
+}
+
+/// The base currencies whose daily tables the current group's overview
+/// needs: every currency with nonzero exact balances that differs from the
+/// home currency (fx-multi-currency design D4/D9).
+fn fx_bases_needed(model: &Model, group_id: Uuid) -> Vec<String> {
+    let home = validation::group_currency(model, group_id);
+    let exact = accounting::exact_balances(group_id, &model.expenses, &model.settlements);
+    let mut bases = BTreeSet::new();
+    for ((_, currency), balance) in &exact {
+        if currency != &home && balance.numer() != &BigInt::from(0) {
+            bases.insert(currency.clone());
+        }
+    }
+    bases.into_iter().collect()
+}
+
+/// Apply a shell's answer to a FetchFxRates request (fx-multi-currency
+/// design D9): success caches the table for the session; failure caches
+/// nothing and marks the base failed so renders do not retry-storm — a
+/// later session (or an explicit refresh) retries.
+fn apply_fx_rates_loaded(
+    model: &mut Model,
+    base: String,
+    date: String,
+    rates: Vec<(String, String)>,
+    error: Option<String>,
+) {
+    model.session.fx_rates_pending.remove(&base);
+    if error.is_some() {
+        model.session.fx_rates_failed.insert(base);
+    } else {
+        model.session.fx_rates_failed.remove(&base);
+        let table = FxRateTable {
+            date,
+            rates: rates
+                .into_iter()
+                .filter_map(|(currency, rate)| {
+                    rate.parse::<BigDecimal>().ok().map(|rate| (currency, rate))
+                })
+                .collect(),
+        };
+        model.session.fx_rates.insert(base, table);
+    }
+}
+
+/// Render, lazily requesting any missing daily FX tables for the current
+/// group's overview: first need per session per base, at most one in-flight
+/// per base, failed bases not auto-retried (fx-multi-currency design D9).
+fn render_with_fx(model: &mut Model) -> Command<Effect, Event> {
+    let mut command = render::render();
+    let Some(group_id) = model.session.current_group else {
+        return command;
+    };
+    if !matches!(model.session.screen, Screen::GroupDetail | Screen::Settle) {
+        return command;
+    }
+    for base in fx_bases_needed(model, group_id) {
+        if model.session.fx_rates.contains_key(&base)
+            || model.session.fx_rates_pending.contains(&base)
+            || model.session.fx_rates_failed.contains(&base)
+        {
+            continue;
+        }
+        model.session.fx_rates_pending.insert(base.clone());
+        command = command.then(Command::notify_shell(FetchFxRatesOperation { base }).into());
+    }
+    command
 }
 
 fn editable_members(model: &Model, group_id: Uuid) -> Vec<Uuid> {
@@ -2513,7 +2673,22 @@ impl App for BorrowChecker {
             return save_error(model);
         }
         match event {
-            Event::LoadHistory => read_history_command(model),
+            // Boot and backend-switch hydration signal: the shell dispatches
+            // this right after constructing the core on the loaded model (no
+            // ModelLoaded event is involved on those paths). Land on the
+            // group's expenses view rather than a transient management screen
+            // resumed from the persisted session, and lazily fetch any daily
+            // FX tables the overview needs (fx/UI feedback 2026-12-28).
+            Event::LoadHistory => {
+                if matches!(
+                    model.session.screen,
+                    Screen::GroupSettings | Screen::GroupNew
+                ) && model.session.current_group.is_some()
+                {
+                    model.session.screen = Screen::GroupDetail;
+                }
+                render_with_fx(model).then(read_history_command(model))
+            }
             Event::HistoryLoaded {
                 generation,
                 entries,
@@ -2575,7 +2750,19 @@ impl App for BorrowChecker {
                 model.session.observed_storage_version = observed.max(model.version);
                 model.session.recovery_error = None;
                 model.session.load_error = None;
-                render::render().then(read_history_command(model))
+                // Startup lands on the group's expenses view, not on a
+                // transient management screen resumed from the persisted
+                // session (fx/UI feedback 2026-12-28).
+                if matches!(
+                    model.session.screen,
+                    Screen::GroupSettings | Screen::GroupNew
+                ) && model.session.current_group.is_some()
+                {
+                    model.session.screen = Screen::GroupDetail;
+                }
+                // Startup may restore the group detail directly: trigger the
+                // lazy FX fetch here too, not only on Navigate/GroupLoaded.
+                render_with_fx(model).then(read_history_command(model))
             }
             Event::Reconciled(loaded, attempt_id) => {
                 let Some(change_id) = model.session.save_state.change_id() else {
@@ -2979,8 +3166,17 @@ impl App for BorrowChecker {
                 if screen == Screen::Activity {
                     render::render().then(read_history_command(model))
                 } else {
-                    render::render()
+                    render_with_fx(model)
                 }
+            }
+            Event::FxRatesLoaded {
+                base,
+                date,
+                rates,
+                error,
+            } => {
+                apply_fx_rates_loaded(model, base, date, rates, error);
+                render::render()
             }
             Event::SelectIdentity {
                 group_id,
@@ -3066,7 +3262,10 @@ impl App for BorrowChecker {
                     model.session.screen = Screen::GroupDetail;
                     // Only now is the partial model safe to merge and persist.
                     // Keep the destination even if this session-only write fails.
-                    persist_selection(model, group_id)
+                    let command = persist_selection(model, group_id);
+                    // The overview may need daily FX tables for foreign
+                    // currencies (lazy first-need fetch, design D9).
+                    command.then(render_with_fx(model))
                 } else {
                     // A newer switch superseded this response.
                     render::render()
@@ -3240,6 +3439,48 @@ impl App for BorrowChecker {
                     vec![DomainEvent::GroupRenamed {
                         display_name: name.clone(),
                     }],
+                    Some(DeferredAction::Management(continuation)),
+                )
+                .0
+            }
+            Event::SetHomeCurrency {
+                group_id,
+                home_currency,
+            } => {
+                let Some(group) = model.groups.iter().find(|g| g.id == group_id) else {
+                    model.session.error = Some(
+                        "This group is no longer available. Choose another group.".to_string(),
+                    );
+                    return render::render();
+                };
+                if group.home_currency() == home_currency.trim() {
+                    return render::render();
+                }
+                let home_currency = match validation::validate_home_currency(&home_currency) {
+                    Ok(currency) => currency,
+                    Err(error) => {
+                        model.session.error = Some(error);
+                        return render::render();
+                    }
+                };
+                let by = match require_actor(model, group_id) {
+                    Ok(by) => by,
+                    Err(command) => return command,
+                };
+                let continuation = ManagementContinuation {
+                    change_id: Uuid::new_v4(),
+                    kind: ManagementOperationKind::SetHomeCurrency,
+                    target_id: group_id,
+                    member_id: None,
+                    created_member_ids: Vec::new(),
+                    name: home_currency.clone(),
+                    draft_revision: model.session.management_revision,
+                };
+                domain_change_batch(
+                    model,
+                    group_id,
+                    by,
+                    vec![DomainEvent::GroupHomeCurrencySet { home_currency }],
                     Some(DeferredAction::Management(continuation)),
                 )
                 .0
@@ -3513,6 +3754,29 @@ impl App for BorrowChecker {
             }
             Event::SetDraftCurrency(currency) => {
                 model.session.draft.currency = currency;
+                // A rate is specific to its currency pair: changing the
+                // expense currency clears any conversion input.
+                model.session.draft.convert_currency.clear();
+                model.session.draft.rate_text.clear();
+                bump_draft_revision(model);
+                render::render()
+            }
+            Event::SetDraftRate(text) => {
+                // The optional fixed rate is always to the group's home
+                // currency (fx design: no target chooser). Entering a rate
+                // targets home; clearing the text clears the conversion.
+                model.session.draft.rate_text = text.clone();
+                if text.trim().is_empty() {
+                    model.session.draft.convert_currency.clear();
+                } else {
+                    let home = model
+                        .session
+                        .draft_group
+                        .or(model.session.current_group)
+                        .map(|group_id| validation::group_currency(model, group_id))
+                        .unwrap_or_else(|| "EUR".to_string());
+                    model.session.draft.convert_currency = home;
+                }
                 bump_draft_revision(model);
                 render::render()
             }
@@ -4184,6 +4448,13 @@ impl App for BorrowChecker {
                     description: expense.description.clone(),
                     amount_text: expense.money.amount.to_string(),
                     currency: expense.currency.clone(),
+                    convert_currency: expense.money.converted_currency.clone().unwrap_or_default(),
+                    rate_text: expense
+                        .money
+                        .exchange_rate
+                        .as_ref()
+                        .and_then(validation::ratio_to_decimal_text)
+                        .unwrap_or_default(),
                     datetime_text: expense.datetime.to_rfc3339(),
                     paid_by: Some(expense.paid_by),
                     split_mode: expense.money.split_mode,
@@ -4416,14 +4687,14 @@ mod tests {
 
     /// Test shell that acknowledges successful persists immediately, like the
     /// real shell. Failure/ack tests use process_event_raw to control timing.
-    struct TestCore(Core<BorrowChecker>);
+    pub(crate) struct TestCore(Core<BorrowChecker>);
 
     impl TestCore {
-        fn view(&self) -> ViewModel {
+        pub(crate) fn view(&self) -> ViewModel {
             self.0.view()
         }
 
-        fn process_event(&self, event: Event) -> Vec<Effect> {
+        pub(crate) fn process_event(&self, event: Event) -> Vec<Effect> {
             let effects = self.0.process_event(event);
             let successes: Vec<(Uuid, u64, u64)> = effects
                 .iter()
@@ -4467,7 +4738,7 @@ mod tests {
         assert_eq!(actual.staging, expected.staging);
     }
 
-    fn save_succeeded(core: &TestCore, operation: &PersistOperation) -> Event {
+    pub(crate) fn save_succeeded(core: &TestCore, operation: &PersistOperation) -> Event {
         Event::SaveSucceeded {
             change_id: operation.change_id,
             version: operation.model.version,
@@ -4525,7 +4796,7 @@ mod tests {
         )
     }
 
-    fn entity_id(core: &TestCore, name: &str) -> Uuid {
+    pub(crate) fn entity_id(core: &TestCore, name: &str) -> Uuid {
         core.view()
             .members
             .iter()
@@ -4535,7 +4806,7 @@ mod tests {
     }
 
     /// Select the local identity in the current group (test plumbing).
-    fn select(core: &TestCore, member_id: Uuid) -> Event {
+    pub(crate) fn select(core: &TestCore, member_id: Uuid) -> Event {
         let vm = core.view();
         let group_id = vm
             .groups
@@ -4572,7 +4843,7 @@ mod tests {
     }
 
     /// Set up Ana (creator) + Bo in one group, returning the core.
-    fn setup_two_members() -> TestCore {
+    pub(crate) fn setup_two_members() -> TestCore {
         let core = core();
         core.process_event(Event::SetNewGroupName("Trip".to_string()));
         core.process_event(Event::SetCreatorName("Ana".to_string()));
@@ -4616,11 +4887,13 @@ mod tests {
     /// Rebuild raw draft input from the editor VM. This is test/setup plumbing,
     /// not a frontend path: frontends send raw edit events and never parse
     /// formatted preview text back into values.
-    fn draft_from_vm(vm: &EditorVm) -> ExpenseDraft {
+    pub(crate) fn draft_from_vm(vm: &EditorVm) -> ExpenseDraft {
         ExpenseDraft {
             description: vm.description.clone(),
             amount_text: vm.amount_text.clone(),
             currency: vm.currency.clone(),
+            convert_currency: String::new(),
+            rate_text: String::new(),
             datetime_text: vm.datetime_text.clone(),
             paid_by: vm.paid_by,
             split_mode: vm.split_mode,
@@ -4642,7 +4915,7 @@ mod tests {
         }
     }
 
-    fn persist_effects(core: &TestCore, event: Event) -> Vec<PersistOperation> {
+    pub(crate) fn persist_effects(core: &TestCore, event: Event) -> Vec<PersistOperation> {
         core.process_event(event)
             .into_iter()
             .filter_map(|effect| match effect {
@@ -4697,7 +4970,7 @@ mod tests {
         });
     }
 
-    fn raw_persist_effects(core: &TestCore, event: Event) -> Vec<PersistOperation> {
+    pub(crate) fn raw_persist_effects(core: &TestCore, event: Event) -> Vec<PersistOperation> {
         persist_operations(core.process_event_raw(event))
     }
 
@@ -4846,7 +5119,12 @@ mod tests {
         let balances: Vec<(&str, &str)> = group
             .balances
             .iter()
-            .map(|balance| (balance.name.as_str(), balance.amount_text.as_str()))
+            .flat_map(|balance| {
+                balance
+                    .amounts
+                    .iter()
+                    .map(move |amount| (balance.name.as_str(), amount.amount_text.as_str()))
+            })
             .collect();
         assert!(balances.contains(&("Ana", "+6.00 EUR")));
         assert!(balances.contains(&("Bo", "-6.00 EUR")));
@@ -4961,6 +5239,9 @@ mod tests {
                     kind: SplitKind::Ratio(domain::Ratio::equal_share(1).unwrap()),
                 }],
                 split_mode: SplitMode::Equal,
+                exchange_rate: None,
+                converted_amount: None,
+                converted_currency: None,
             },
         };
         let effects = core.process_event(Event::GroupLoaded {
@@ -6549,12 +6830,12 @@ mod tests {
         assert_eq!(persists[0].events[0].previous.len(), 1);
         let group = core.view().group.unwrap();
         assert!(group.expenses.is_empty());
-        assert!(
-            group
-                .balances
+        assert!(group.balances.iter().all(|balance| {
+            balance
+                .amounts
                 .iter()
-                .all(|balance| balance.amount_text == "0.00 EUR")
-        );
+                .all(|amount| amount.amount_text == "0.00 EUR")
+        }));
         assert_eq!(persists[0].model.record_heads.len(), 4);
     }
 
@@ -6571,14 +6852,12 @@ mod tests {
         let persists = persist_effects(&core, Event::RecordSettlement);
         assert_eq!(persists[0].events[0].event_type, "settlement.recorded");
         assert_eq!(persists[0].model.settlements[0].currency, "EUR");
-        assert!(
-            core.view()
-                .group
-                .unwrap()
-                .balances
+        assert!(core.view().group.unwrap().balances.iter().all(|balance| {
+            balance
+                .amounts
                 .iter()
-                .all(|balance| balance.amount_text == "0.00 EUR")
-        );
+                .all(|amount| amount.amount_text == "0.00 EUR")
+        }));
     }
 
     #[test]
@@ -6672,15 +6951,11 @@ mod tests {
         // After recording, balances should be zero.
         let operation = &persists[0];
         let core2 = TestCore(Core::new_with(BorrowChecker, operation.model.clone()));
-        assert!(
-            core2
-                .view()
-                .group
-                .unwrap()
-                .balances
+        assert!(core2.view().group.unwrap().balances.iter().all(|b| {
+            b.amounts
                 .iter()
-                .all(|b| b.amount_text == "0.00 EUR")
-        );
+                .all(|amount| amount.amount_text == "0.00 EUR")
+        }));
     }
 
     #[test]
@@ -6790,6 +7065,9 @@ mod tests {
                     },
                 ],
                 split_mode: SplitMode::Equal,
+                exchange_rate: None,
+                converted_amount: None,
+                converted_currency: None,
             },
         });
 
@@ -6969,6 +7247,9 @@ mod tests {
                     kind: SplitKind::Ratio(domain::Ratio::one()),
                 }],
                 split_mode: SplitMode::Custom,
+                exchange_rate: None,
+                converted_amount: None,
+                converted_currency: None,
             },
         });
 
@@ -7336,6 +7617,7 @@ mod tests {
             groups: vec![domain::Group {
                 id: Uuid::new_v4(),
                 display_name: "New".into(),
+                home_currency: None,
                 members: vec![domain::Member {
                     id: Uuid::new_v4(),
                     display_name: "New".into(),
@@ -7483,6 +7765,7 @@ mod tests {
         reloaded.groups.push(domain::Group {
             id: Uuid::new_v4(),
             display_name: "Remote".into(),
+            home_currency: None,
             members: vec![],
         });
         core.process_event(Event::Synced {
@@ -7549,6 +7832,7 @@ mod tests {
         reloaded.groups.push(domain::Group {
             id: Uuid::new_v4(),
             display_name: "Remote".into(),
+            home_currency: None,
             members: vec![],
         });
         let effects = core.process_event(Event::Synced {
@@ -8253,6 +8537,50 @@ mod tests {
     }
 
     #[test]
+    fn header_shows_foreign_balance_instead_of_false_settled_message() {
+        // Regression (fx merge): the header only looked at the home-currency
+        // leg, so a viewer with a zero home leg but a nonzero foreign balance
+        // saw "Your balance is settled" (D11).
+        let core = setup_three_members();
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        let cleo = entity_id(&core, "Cleo");
+        core.process_event(select(&core, bo));
+        // EUR 12 paid by Ana, split Ana/Cleo only — Bo has no EUR balance.
+        core.process_event(Event::OpenExpenseForm(None));
+        core.process_event(Event::SetDraftAmount("12".into()));
+        core.process_event(Event::SetDraftPayer(Some(ana)));
+        core.process_event(Event::ToggleDraftParticipant {
+            id: bo,
+            checked: false,
+        });
+        persist_effects(&core, Event::SubmitExpense);
+        // USD 20 paid by Cleo, split Cleo/Bo — Bo owes 10 USD.
+        core.process_event(Event::OpenExpenseForm(None));
+        core.process_event(Event::SetDraftAmount("20".into()));
+        core.process_event(Event::SetDraftCurrency("USD".into()));
+        core.process_event(Event::SetDraftPayer(Some(cleo)));
+        core.process_event(Event::ToggleDraftParticipant {
+            id: ana,
+            checked: false,
+        });
+        persist_effects(&core, Event::SubmitExpense);
+
+        let group = core.view().group.unwrap();
+        // Home derives from the first expense (EUR); Bo's EUR leg is zero but
+        // the USD leg must render as its own line, not a settled message.
+        assert_eq!(group.header.kind, HeaderKind::Owe);
+        assert_eq!(group.header.text, "You owe 10.00 USD");
+        let texts: Vec<&str> = group
+            .header
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect();
+        assert_eq!(texts, vec!["You owe 10.00 USD"]);
+    }
+
+    #[test]
     fn payer_outside_split_lends_the_full_total() {
         let core = setup_two_members();
         let ana = entity_id(&core, "Ana");
@@ -8879,6 +9207,9 @@ mod tests {
                     },
                 ],
                 split_mode: SplitMode::Equal,
+                exchange_rate: None,
+                converted_amount: None,
+                converted_currency: None,
             },
         };
         let effects = core.process_event(Event::GroupLoaded {
@@ -9462,5 +9793,353 @@ mod tests {
         assert_eq!(outcome.kind, ManagementOperationKind::RenameGroup);
         assert_eq!(outcome.outcome, ManagementOutcome::Cancelled);
         assert_eq!(core.view().group.unwrap().display_name, "Renamed");
+    }
+}
+
+#[cfg(test)]
+mod fx_tests {
+    use super::*;
+    use crate::domain::{Group, Member, Ratio, Split, SplitKind, SplitMode};
+    use crate::tests::{
+        draft_from_vm, entity_id, persist_effects, raw_persist_effects, save_succeeded, select,
+        setup_two_members,
+    };
+    use std::str::FromStr;
+
+    fn model_with_foreign_expense() -> (Model, Uuid, Uuid, Uuid) {
+        let ana = Uuid::new_v4();
+        let bo = Uuid::new_v4();
+        let group_id = Uuid::new_v4();
+        let group = Group {
+            id: group_id,
+            display_name: "Trip".to_string(),
+            members: vec![
+                Member {
+                    id: ana,
+                    display_name: "Ana".to_string(),
+                    removed: false,
+                },
+                Member {
+                    id: bo,
+                    display_name: "Bo".to_string(),
+                    removed: false,
+                },
+            ],
+            home_currency: None,
+        };
+        // CHF 100 paid by Ana for both equally, rated to EUR 95.20.
+        let expense = Expense {
+            id: Uuid::new_v4(),
+            group_id,
+            description: "Dinner".to_string(),
+            paid_by: ana,
+            currency: "CHF".to_string(),
+            datetime: Utc::now(),
+            money: domain::MoneySplit {
+                amount: BigDecimal::from_str("100").unwrap(),
+                splits: vec![
+                    Split {
+                        member_id: ana,
+                        kind: SplitKind::Ratio(Ratio::equal_share(2).unwrap()),
+                    },
+                    Split {
+                        member_id: bo,
+                        kind: SplitKind::Ratio(Ratio::equal_share(2).unwrap()),
+                    },
+                ],
+                split_mode: SplitMode::Equal,
+                exchange_rate: Some(Ratio::new(BigInt::from(119), BigInt::from(125)).unwrap()),
+                converted_amount: Some(BigDecimal::from_str("95.2").unwrap()),
+                converted_currency: Some("EUR".to_string()),
+            },
+        };
+        // An unrated USD expense keeps its own currency.
+        let mut usd = expense.clone();
+        usd.id = Uuid::new_v4();
+        usd.currency = "USD".to_string();
+        usd.money.amount = BigDecimal::from_str("40").unwrap();
+        usd.money.exchange_rate = None;
+        usd.money.converted_amount = None;
+        usd.money.converted_currency = None;
+        let mut model = Model::default();
+        model.groups.push(group);
+        model.expenses.push(expense);
+        model.expenses.push(usd);
+        model.session.current_group = Some(group_id);
+        model.session.screen = Screen::GroupDetail;
+        model.session.identities.insert(group_id, ana);
+        (model, group_id, ana, bo)
+    }
+
+    #[test]
+    fn fx_bases_needed_lists_foreign_currencies_with_nonzero_balances() {
+        let (model, group_id, _, _) = model_with_foreign_expense();
+        // The rated CHF expense is tracked in EUR (the home currency), so
+        // only the unrated USD expense needs a table.
+        assert_eq!(fx_bases_needed(&model, group_id), vec!["USD".to_string()]);
+    }
+
+    #[test]
+    fn apply_fx_rates_loaded_caches_success_and_marks_failure() {
+        let (mut model, _, _, _) = model_with_foreign_expense();
+        model.session.fx_rates_pending.insert("USD".to_string());
+        apply_fx_rates_loaded(
+            &mut model,
+            "USD".to_string(),
+            "2026-12-28".to_string(),
+            vec![("EUR".to_string(), "0.92".to_string())],
+            None,
+        );
+        assert!(model.session.fx_rates_pending.is_empty());
+        assert!(model.session.fx_rates_failed.is_empty());
+        let table = model.session.fx_rates.get("USD").expect("cached");
+        assert_eq!(table.date, "2026-12-28");
+        assert_eq!(
+            model.session.fx_rate("USD", "EUR"),
+            Some(BigDecimal::from_str("0.92").unwrap())
+        );
+        // Same-currency converts at exactly 1; unknown bases are None.
+        assert_eq!(
+            model.session.fx_rate("EUR", "EUR"),
+            Some(BigDecimal::from(1))
+        );
+        assert_eq!(model.session.fx_rate("CHF", "EUR"), None);
+
+        // A failure caches nothing and marks the base failed.
+        model.session.fx_rates_pending.insert("CHF".to_string());
+        apply_fx_rates_loaded(
+            &mut model,
+            "CHF".to_string(),
+            String::new(),
+            Vec::new(),
+            Some("offline".to_string()),
+        );
+        assert!(!model.session.fx_rates.contains_key("CHF"));
+        assert!(model.session.fx_rates_failed.contains("CHF"));
+        assert!(model.session.fx_rates_pending.is_empty());
+    }
+
+    #[test]
+    fn editor_flow_saves_a_rated_expense_with_frozen_conversion() {
+        let core = setup_two_members();
+        let ana = entity_id(&core, "Ana");
+        core.process_event(select(&core, ana));
+        core.process_event(Event::OpenExpenseForm(None));
+        let mut draft = draft_from_vm(&core.view().editor);
+        draft.amount_text = "100".to_string();
+        draft.currency = "CHF".to_string();
+        draft.convert_currency = "EUR".to_string();
+        draft.rate_text = "0.952".to_string();
+        core.process_event(Event::UpdateDraft(draft));
+        // The live preview shows the frozen converted amount.
+        assert_eq!(
+            core.view().editor.converted_preview.as_str(),
+            "→ tracked as 95.20 EUR"
+        );
+        let operation = persist_effects(&core, Event::SubmitExpense)
+            .into_iter()
+            .next()
+            .expect("rated expense persists");
+        let expense = operation.model.expenses.last().expect("expense");
+        // Original data preserved; debt tracked in the converted currency.
+        assert_eq!(expense.currency, "CHF");
+        assert_eq!(expense.money.amount.to_string(), "100");
+        assert_eq!(expense.money.converted_currency.as_deref(), Some("EUR"));
+        assert_eq!(
+            expense
+                .money
+                .converted_amount
+                .as_ref()
+                .map(|a| a.to_string()),
+            Some("95.2".to_string())
+        );
+        assert_eq!(
+            expense.money.exchange_rate,
+            Some(Ratio::new(BigInt::from(119), BigInt::from(125)).unwrap())
+        );
+        // Balances land in the converted currency bucket only.
+        let balances = accounting::exact_balances(
+            expense.group_id,
+            &operation.model.expenses,
+            &operation.model.settlements,
+        );
+        assert!(!balances.is_empty());
+        assert!(balances.keys().all(|(_, currency)| currency == "EUR"));
+    }
+
+    #[test]
+    fn fixed_rate_targets_home_and_clears_on_currency_or_home_change() {
+        let core = setup_two_members();
+        let ana = entity_id(&core, "Ana");
+        let group_id = core.view().groups[0].id;
+        core.process_event(select(&core, ana));
+        core.process_event(Event::OpenExpenseForm(None));
+        core.process_event(Event::SetDraftAmount("100".to_string()));
+        core.process_event(Event::SetDraftCurrency("CHF".to_string()));
+        // Entering a rate targets the home currency (EUR); no chooser.
+        core.process_event(Event::SetDraftRate("0.952".to_string()));
+        {
+            let model = &raw_persist_effects(&core, Event::DismissError)
+                .first()
+                .map(|op| op.model.clone());
+            let _ = model;
+        }
+        assert_eq!(core.view().editor.rate_text, "0.952");
+        assert_eq!(core.view().editor.home_currency, "EUR");
+        assert_eq!(
+            core.view().editor.converted_preview,
+            "→ tracked as 95.20 EUR"
+        );
+
+        // Changing the expense currency clears the rate (pair-specific).
+        core.process_event(Event::SetDraftCurrency("USD".to_string()));
+        assert_eq!(core.view().editor.rate_text, "");
+        assert_eq!(core.view().editor.converted_preview, "");
+
+        // Re-enter a rate, then change the HOME currency: the acknowledged
+        // setting change clears the draft's conversion input.
+        core.process_event(Event::SetDraftRate("0.9".to_string()));
+        assert_eq!(core.view().editor.rate_text, "0.9");
+        let published = raw_persist_effects(
+            &core,
+            Event::SetHomeCurrency {
+                group_id,
+                home_currency: "CHF".to_string(),
+            },
+        )
+        .remove(0);
+        core.process_event(save_succeeded(&core, &published));
+        assert_eq!(core.view().group_settings.home_currency, "CHF");
+        assert_eq!(core.view().editor.rate_text, "");
+        assert_eq!(core.view().editor.converted_preview, "");
+    }
+
+    #[test]
+    fn render_with_fx_requests_only_missing_bases() {
+        let (mut model, _, _, _) = model_with_foreign_expense();
+        // First render on the group detail: one lazy fetch for USD.
+        let mut command = render_with_fx(&mut model);
+        let fetches: Vec<String> = command
+            .effects()
+            .filter_map(|effect| match effect {
+                Effect::FetchFxRates(request) => Some(request.operation.base),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fetches, vec!["USD".to_string()]);
+        assert!(model.session.fx_rates_pending.contains("USD"));
+
+        // A second render does not double-request the in-flight base.
+        let fetches = render_with_fx(&mut model)
+            .effects()
+            .filter(|effect| matches!(effect, Effect::FetchFxRates(_)))
+            .count();
+        assert_eq!(fetches, 0);
+
+        // Once cached, nothing is requested either.
+        apply_fx_rates_loaded(
+            &mut model,
+            "USD".to_string(),
+            "2026-12-28".to_string(),
+            vec![("EUR".to_string(), "0.92".to_string())],
+            None,
+        );
+        let fetches = render_with_fx(&mut model)
+            .effects()
+            .filter(|effect| matches!(effect, Effect::FetchFxRates(_)))
+            .count();
+        assert_eq!(fetches, 0);
+    }
+
+    #[test]
+    fn group_vm_notes_loading_then_shows_estimates_once_rates_arrive() {
+        let (mut model, _, _, _) = model_with_foreign_expense();
+        // Rates not yet loaded: the balances tab explains why no ~ totals show.
+        let group = view::build(&model).group.expect("group vm");
+        assert_eq!(
+            group.fx_rates_note.as_deref(),
+            Some("Loading exchange rates…")
+        );
+        assert!(!group.fx_rates_note_error);
+        assert!(group.fx_rates_date.is_none());
+        assert!(
+            group
+                .balances
+                .iter()
+                .all(|row| row.estimated_total.is_none())
+        );
+
+        // Rates arrive: estimates appear and the note clears.
+        apply_fx_rates_loaded(
+            &mut model,
+            "USD".to_string(),
+            "2026-12-28".to_string(),
+            vec![("EUR".to_string(), "0.92".to_string())],
+            None,
+        );
+        let group = view::build(&model).group.expect("group vm");
+        assert_eq!(group.fx_rates_note, None);
+        assert!(!group.fx_rates_note_error);
+        assert_eq!(group.fx_rates_date.as_deref(), Some("2026-12-28"));
+        assert!(
+            group
+                .balances
+                .iter()
+                .any(|row| row.estimated_total.is_some())
+        );
+    }
+
+    #[test]
+    fn group_vm_notes_failure_when_rate_fetch_failed() {
+        let (mut model, _, _, _) = model_with_foreign_expense();
+        model.session.fx_rates_failed.insert("USD".to_string());
+        let group = view::build(&model).group.expect("group vm");
+        assert_eq!(
+            group.fx_rates_note.as_deref(),
+            Some("Estimated totals unavailable — exchange rates could not be loaded.")
+        );
+        assert!(group.fx_rates_note_error);
+        assert!(
+            group
+                .balances
+                .iter()
+                .all(|row| row.estimated_total.is_none())
+        );
+    }
+
+    #[test]
+    fn model_loaded_resets_transient_management_screens_to_group_detail() {
+        let core = setup_two_members();
+        let ana = entity_id(&core, "Ana");
+        let current = persist_effects(&core, select(&core, ana)).remove(0);
+        for screen in [Screen::GroupSettings, Screen::GroupNew] {
+            let mut loaded = current.model.clone();
+            loaded.session.screen = screen;
+            assert!(loaded.session.current_group.is_some());
+            core.process_event(Event::ModelLoaded(Box::new(loaded)));
+            assert_eq!(core.view().screen, Screen::GroupDetail);
+        }
+    }
+
+    #[test]
+    fn load_history_boot_signal_resets_screen_and_requests_fx() {
+        use crux_core::Core;
+        // Boot path: the shell constructs the core directly on the loaded
+        // model and dispatches LoadHistory — ModelLoaded never runs.
+        let (mut model, _, _, _) = model_with_foreign_expense();
+        model.session.screen = Screen::GroupSettings;
+        let core = Core::new_with(BorrowChecker, model);
+        let effects = core.process_event(Event::LoadHistory);
+        // Startup lands on the group's expenses view…
+        assert_eq!(core.view().screen, Screen::GroupDetail);
+        // …and lazily requests the missing daily table (USD here).
+        let bases: Vec<String> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::FetchFxRates(request) => Some(request.operation.base.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bases, vec!["USD".to_string()]);
     }
 }

@@ -230,14 +230,13 @@ sequenceDiagram
 1. Open **Settle** in a group (the settle sheet) to find the
    [fewest payments](features.md#settlement-optimization)
    per currency (`ProposeSettlementPlan`). Resolve any disputed expenses first.
-2. Choose all or part of a debt. **Target, not implemented:** paying in
-   another currency — [conversion](accounting.md#converted-payments),
-   confirming the debt cleared, payment and rate, and fallback-rate approval.
-   No FX effect exists; `SUPPORTED_CURRENCIES` is `["EUR"]` and
-   `Settlement::same_currency` (core/src/domain.rs) is the only shape the UI
-   emits. Choosing part of a debt manually (`SetSettleFrom`/`SetSettleTo`/
-   `SetSettleAmount` + `RecordSettlement`) exists in the core but has no
-   shipped UI; the settle sheet is plan-based.
+   **Target, not implemented:** settle all in one currency (default: the group's
+   home currency) — [settle-all payments](accounting.md#settle-all-payments).
+2. Choose all or part of a debt in that currency. Payment-time conversion remains
+   target behavior (settle-all above); expense-time conversion is implemented
+   ([converted expenses](accounting.md#converted-expenses)). Choosing part of a
+   debt manually (`SetSettleFrom`/`SetSettleTo`/`SetSettleAmount` + `RecordSettlement`)
+   exists in the core but has no shipped UI; the settle sheet is plan-based.
 3. Confirm payment. Recheck for disputes and refresh if one appeared. Otherwise
    validate the [settlement](domain-model.md#settlement), save `settlement.recorded`
    and update balances. Invalid payments leave the group unchanged.

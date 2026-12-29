@@ -3,6 +3,7 @@
   "form-amount": "12",
   "form-description": "Lunch",
   "form-currency": "EUR",
+    "form-currencies": ["EUR", "USD", "GBP", "CHF", "JPY"],
   "form-payer": "Ana",
   "form-payer-id": "20000000-0000-0000-0000-000000000001",
   "payer-options": [

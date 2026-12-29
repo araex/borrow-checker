@@ -14,7 +14,8 @@ use borrowchecker_core::domain::Screen;
 use borrowchecker_core::{ChoiceVm, DisputeVm, Event, HeaderKind, Model, SaveState};
 use borrowchecker_slint::testing;
 use borrowchecker_slint::{
-    AppWindow, DisputeItem, FormContext, SettlementTransferItem, SharedCore, SharedStorage,
+    AppWindow, DisputeItem, FormContext, HeaderLineItem, SettlementTransferItem, SharedCore,
+    SharedStorage,
 };
 use fixture_support::{fixture, model};
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
@@ -58,6 +59,61 @@ fn bump(counter: &Rc<Cell<usize>>) -> impl FnMut() + 'static {
 // ---------------------------------------------------------------------------
 // Fixture-driven tests (properties set directly; no core involved)
 // ---------------------------------------------------------------------------
+
+#[test]
+fn editor_currency_dropdown_selects_every_allowed_currency() {
+    i_slint_backend_testing::init_no_event_loop();
+    let app = fixture("editor.json");
+    // The currency is the teal prefix string in the amount field...
+    assert_label(&app, "Currency: EUR");
+    assert_eq!(app.get_sheet(), "", "dropdown is not a sheet/screen");
+    // ...tapping it opens an inline dropdown listing every allowed currency.
+    click(&button(&app, "Currency: EUR"));
+    for code in ["EUR", "USD", "GBP", "CHF", "JPY"] {
+        assert_label(&app, &format!("Currency {code}"));
+    }
+    // Every currency is selectable — cycle through all five (the dropdown
+    // previously appeared to offer only CHF).
+    let weak = app.as_weak();
+    app.on_currency_picked(move |currency| {
+        // Simulate the shell/core roundtrip: the picked currency becomes the
+        // draft currency and the view re-renders with it.
+        if let Some(app) = weak.upgrade() {
+            app.set_form_currency(currency);
+        }
+    });
+    for code in ["USD", "GBP", "CHF", "JPY", "EUR"] {
+        click(&button(&app, &format!("Currency {code}")));
+        assert_eq!(app.get_form_currency(), code, "picking {code}");
+        assert_eq!(app.get_sheet(), "", "dropdown is not a sheet");
+        if code != "EUR" {
+            // Reopen the dropdown from the updated prefix for the next pick.
+            click(&button(&app, &format!("Currency: {code}")));
+        }
+    }
+}
+
+#[test]
+fn home_fx_balances_show_one_entry_per_person_with_estimated_totals() {
+    i_slint_backend_testing::init_no_event_loop();
+    let app = fixture("home_fx.json");
+    click(&button(&app, "Balances"));
+    assert_eq!(app.get_tab(), 1);
+    // One entry per person, listing every non-zero currency...
+    assert_label(&app, "Ana");
+    assert_label(&app, "+47.60 EUR");
+    assert_label(&app, "+20.00 USD");
+    assert_label(&app, "Bo");
+    assert_label(&app, "-47.60 EUR");
+    assert_label(&app, "-20.00 USD");
+    // ...plus the estimated home-currency total line per person...
+    assert_label(&app, "~ 66.00 EUR");
+    assert_label(&app, "~ -66.00 EUR");
+    // ...and the rate-date caption once.
+    assert_label(&app, "Estimated totals use daily rates as of 2026-12-28");
+    // Exactly two balance entries (one per person), not per currency.
+    assert_eq!(app.get_balances().row_count(), 2);
+}
 
 #[test]
 fn home_fixture_tabs_sync_ledger_and_debug_hook() {
@@ -148,21 +204,14 @@ fn editor_fixture_labels_save_payer_and_inline_splits() {
     i_slint_backend_testing::init_no_event_loop();
     let app = fixture("editor.json");
     assert_eq!(app.get_sheet(), "");
-    assert_label(&app, "Amount in EUR");
-    assert_label(&app, "EUR");
+    assert_label(&app, "Amount");
     assert_label(&app, "Description");
-    assert!(
-        ElementHandle::find_by_accessible_label(&app, "Currency")
-            .next()
-            .is_none()
-    );
+    // The currency stays the teal prefix string in the amount field; tapping
+    // it opens an inline dropdown (not a sheet/screen).
+    assert_eq!(app.get_sheet(), "");
+    assert_label(&app, "Currency: EUR");
     assert!(
         ElementHandle::find_by_accessible_label(&app, "Time")
-            .next()
-            .is_none()
-    );
-    assert!(
-        ElementHandle::find_by_accessible_label(&app, "Choose currency")
             .next()
             .is_none()
     );
@@ -562,6 +611,45 @@ fn home_header_height_is_fixed_when_dispute_appears() {
 }
 
 #[test]
+fn home_header_currency_lines_cap_at_two_and_toggle_expands() {
+    i_slint_backend_testing::init_no_event_loop();
+    let app = fixture("home.json");
+    app.set_balance_lines(model(vec![
+        HeaderLineItem {
+            text: "You are owed 47.60 EUR".into(),
+            direction: 1,
+        },
+        HeaderLineItem {
+            text: "You are owed 20.00 USD".into(),
+            direction: 1,
+        },
+        HeaderLineItem {
+            text: "You owe 5.00 JPY".into(),
+            direction: -1,
+        },
+    ]));
+    // Collapsed: the first two lines render, the third waits behind the toggle.
+    assert_label(&app, "You are owed 47.60 EUR");
+    assert_label(&app, "You are owed 20.00 USD");
+    assert!(
+        ElementHandle::find_by_accessible_label(&app, "You owe 5.00 JPY")
+            .next()
+            .is_none(),
+        "third currency line must stay hidden while collapsed"
+    );
+    // The down-arrow toggle expands to all lines, the up-arrow collapses back.
+    click(&button(&app, "Show all balance lines"));
+    assert_label(&app, "You owe 5.00 JPY");
+    click(&button(&app, "Collapse balance lines"));
+    assert!(
+        ElementHandle::find_by_accessible_label(&app, "You owe 5.00 JPY")
+            .next()
+            .is_none(),
+        "third currency line must hide again after collapsing"
+    );
+}
+
+#[test]
 fn toast_is_below_navigation_and_hidden_during_sheets() {
     i_slint_backend_testing::init_no_event_loop();
     let app = fixture("home.json");
@@ -904,6 +992,33 @@ fn participant_checked(app: &AppWindow, member_id: &str) -> bool {
         .find(|participant| participant.id == member_id)
         .map(|participant| participant.checked)
         .unwrap()
+}
+
+#[test]
+fn shell_currency_and_rate_roundtrip_through_core_updates_the_prefix() {
+    i_slint_backend_testing::init_no_event_loop();
+    let fixture = ShellFixture::new("fx-roundtrip");
+    fixture.wire();
+    fixture.open_editor();
+    // The user's exact scenario: the core processes SetDraftCurrency and
+    // emits Render — the teal prefix must follow, without any form-context
+    // change (regression: the FX setters lived in the form-changed-only
+    // path, so the prefix stayed stale).
+    fixture.dispatch(Event::SetDraftCurrency("JPY".to_string()));
+    assert_eq!(fixture.app.get_form_currency(), "JPY");
+    // Rate roundtrip: typing a rate updates the field and the live preview.
+    fixture.dispatch(Event::SetDraftRate("0.5".to_string()));
+    assert_eq!(fixture.app.get_form_rate(), "0.5");
+    // 12 JPY at 0.5 to home EUR → tracked as EUR 6.00.
+    assert_eq!(
+        fixture.app.get_form_converted_preview(),
+        "→ tracked as 6.00 EUR"
+    );
+    // Changing the currency clears the rate in the UI as well.
+    fixture.dispatch(Event::SetDraftCurrency("USD".to_string()));
+    assert_eq!(fixture.app.get_form_currency(), "USD");
+    assert_eq!(fixture.app.get_form_rate(), "");
+    assert_eq!(fixture.app.get_form_converted_preview(), "");
 }
 
 #[test]

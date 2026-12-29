@@ -176,6 +176,9 @@ fn expense(group_id: Uuid, payer: Uuid, split_ids: &[Uuid]) -> Expense {
                 })
                 .collect(),
             split_mode: SplitMode::Equal,
+            exchange_rate: None,
+            converted_amount: None,
+            converted_currency: None,
         },
     }
 }
@@ -203,6 +206,7 @@ fn pure_model() -> (Model, Uuid, Uuid, Uuid, Uuid, Uuid) {
             Group {
                 id: group_id,
                 display_name: "Lisbon".to_string(),
+                home_currency: None,
                 members: vec![
                     Member {
                         id: ana,
@@ -219,6 +223,7 @@ fn pure_model() -> (Model, Uuid, Uuid, Uuid, Uuid, Uuid) {
             Group {
                 id: other_group_id,
                 display_name: "Other".to_string(),
+                home_currency: None,
                 members: vec![Member {
                     id: cy,
                     display_name: "Cy".to_string(),

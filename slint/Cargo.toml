@@ -34,6 +34,11 @@ qrcode = { version = "0.15", default-features = false, features = ["std"] }
 # QR decoder for the storage-invitation import (scan.rs). Default features
 # off: frames arrive as raw grayscale buffers, no image-crate integration.
 rqrr = { version = "0.11", default-features = false }
+# FX rates: first non-git network call. Pure-Rust TLS (rustls, ring-free via
+# ureq's default rustls provider) keeps the 100% FOSS / F-Droid constraint
+# (technology-decisions.md R6). Blocking calls run on the dispatch path like
+# the existing git sync; async fetch is follow-up work.
+ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
 
 # Desktop: winit + femtovg. Android: the android-activity backend with the
 # SOFTWARE renderer — the skia renderer's bindgen build is broken with the

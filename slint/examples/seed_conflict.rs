@@ -133,6 +133,9 @@ fn main() {
                 })
                 .collect(),
             split_mode: SplitMode::Equal,
+            exchange_rate: None,
+            converted_amount: None,
+            converted_currency: None,
         },
     };
     let cid2 = Uuid::new_v4();

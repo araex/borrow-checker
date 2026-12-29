@@ -27,6 +27,11 @@ settlements and balances. Several groups can live in one dataset.
   the storage.
 - `display_name`: string — non-empty, unique within the dataset
 - `members`: list of `Member` — the people in this group
+- `home_currency`: currency — the group's home currency, an explicit setting saved
+  in the backend and synced to all devices. Optional on the wire; absent means
+  EUR (existing groups validate unchanged). Target of the approximate overview
+  total and the default settle-all currency. See
+  [working/fx-multi-currency-design.md](working/fx-multi-currency-design.md).
 
 ## Member
 
@@ -59,13 +64,24 @@ One entry in a group.
     entered. Equal fixed amounts entered by hand remain a custom split.
     Remainder deducts entered fixed amounts from the total and splits the
     remainder equally among the participants left blank.
+  - `exchange_rate`, `converted_amount`, `converted_currency`: optional, all present
+    or all absent together. When present, the expense carries a manual exact rate and
+    is **tracked** in the converted currency: the original amount, currency and rate
+    are preserved as data, but balances and settlement use `converted_amount` in
+    `converted_currency`. The rate is quoted payment-first ("1 CHF = 0.952 EUR") and
+    is converted currency per unit of original currency:
+    `converted_amount = round_half_even(amount × exchange_rate)`, rounded once to the
+    converted currency's payment unit. Original and converted currencies must differ.
+    The trio lives in the money unit because splits must cover the converted amount.
+    See [converted expenses](accounting.md#converted-expenses).
 
 ## Split
 
 - `member_id`: Member ID — must be a member of the containing group
-- `kind`: either a **fixed amount** (positive decimal in the expense currency)
-  or a **ratio** (positive rational number such as 1/3) of the amount remaining
-  after all fixed allocations.
+- `kind`: either a **fixed amount** (positive decimal in the expense's tracking
+  currency — the converted currency when the expense is rated, otherwise the
+  expense currency) or a **ratio** (positive rational number such as 1/3) of the
+  amount remaining after all fixed allocations.
 
 Validate [share coverage](accounting.md#allocating-shares) exactly before rounding.
 
@@ -80,14 +96,17 @@ it settles together in one immutable history entry.
 - `to`: Member ID — who receives
 - `amount`, `currency`: decimal and currency actually transferred
 - `obligation_amount`, `obligation_currency`: decimal and original currency cleared
-- `exchange_rate`: exact positive rational, in payment currency per unit of
-  obligation currency (for example 1.05 EUR per CHF)
+- `exchange_rate`: exact positive rational, in **obligation currency per unit of
+  payment currency**, quoted payment-first (for example "1 EUR = 0.952 CHF", stored
+  as the reduced rational 20/21). The code validates
+  `obligation_amount == amount × exchange_rate` exactly; this field's direction
+  matches the code (an earlier revision of this document described the inverse).
 - `datetime`: datetime — when the pay-up happened (or was recorded)
 
 Both `from` and `to` must be members of the group. Both amounts must be positive
 whole multiples of their respective payable units. For a same-currency payment the
 amounts match and the rate is one. Validate
-[converted amounts](accounting.md#converted-payments) before saving.
+[converted amounts](accounting.md#settle-all-payments) before saving.
 
 ## Event envelope
 

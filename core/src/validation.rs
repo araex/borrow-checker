@@ -34,9 +34,11 @@ pub enum RemoveBlockReason {
     SettlementReference,
 }
 
-/// Currencies selectable in this milestone (no FX entry yet; replay accepts
-/// converted multi-currency histories).
-pub const SUPPORTED_CURRENCIES: &[&str] = &["EUR"];
+/// Currencies selectable in this software version (fx-multi-currency design
+/// D7). Hardcoded per version and only ever growing: older versions refuse
+/// events using currencies they do not know rather than mis-validating them.
+/// Replay accepts any well-formed currency string in synced history.
+pub const SUPPORTED_CURRENCIES: &[&str] = &["EUR", "USD", "GBP", "CHF", "JPY"];
 /// Largest accepted expense/settlement amount in currency units.
 pub const MAX_AMOUNT: &str = "1000000000000.00";
 
@@ -54,6 +56,16 @@ pub(crate) fn is_whole_payment_unit(amount: &BigDecimal) -> bool {
 fn payment_unit_error(currency: &str) -> String {
     // Interim copy choice for the whole-cent rule in docs/spec/accounting.md.
     format!("The amount must be a whole number of {currency} cents.")
+}
+
+/// Validate a home currency choice against the allowed list
+/// (fx-multi-currency design D6/D7).
+pub fn validate_home_currency(currency: &str) -> Result<String, String> {
+    let currency = currency.trim().to_string();
+    if !SUPPORTED_CURRENCIES.contains(&currency.as_str()) {
+        return Err(format!("Unsupported currency '{currency}'"));
+    }
+    Ok(currency)
 }
 
 /// Member display names are non-empty after trimming. Duplicate names are
@@ -458,7 +470,50 @@ pub fn build_expense(
         return Err("The amount is too large.".to_string());
     }
 
-    let (splits, split_mode) = build_splits(draft, &members, &amount)?;
+    // Optional manual conversion (fx-multi-currency design D2/D3): the
+    // original amount, currency and rate are preserved, but the debt is
+    // tracked in the converted currency at the frozen converted amount.
+    let convert_currency = draft.convert_currency.trim().to_string();
+    let (exchange_rate, converted_amount, converted_currency, tracking_amount) = if convert_currency
+        .is_empty()
+    {
+        (None, None, None, amount.clone())
+    } else {
+        if !SUPPORTED_CURRENCIES.contains(&convert_currency.as_str()) {
+            return Err(format!("Unsupported currency '{convert_currency}'"));
+        }
+        if convert_currency == currency {
+            return Err(
+                "The conversion currency must differ from the expense currency.".to_string(),
+            );
+        }
+        let rate_text = draft.rate_text.trim();
+        let rate_decimal = BigDecimal::from_str(rate_text)
+            .map_err(|_| "Enter the rate as a positive number, for example 0.952".to_string())?;
+        if rate_decimal <= 0 {
+            return Err("The rate must be a positive number.".to_string());
+        }
+        let rate_exact = crate::accounting::exact_decimal(&rate_decimal);
+        let rate = Ratio::new(rate_exact.numer().clone(), rate_exact.denom().clone())?;
+        let converted = crate::accounting::round_to_payment_unit(
+            &(crate::accounting::exact_decimal(&amount) * rate.rational()),
+        )
+        .normalized();
+        if converted <= 0 {
+            return Err("The converted amount must be positive.".to_string());
+        }
+        if amount_too_large(&converted) {
+            return Err("The converted amount is too large.".to_string());
+        }
+        (
+            Some(rate),
+            Some(converted.clone()),
+            Some(convert_currency),
+            converted,
+        )
+    };
+
+    let (splits, split_mode) = build_splits(draft, &members, &tracking_amount)?;
 
     // Time: the draft's RFC 3339 when valid, else now; an edit without a
     // changed time keeps the original timestamp.
@@ -481,6 +536,9 @@ pub fn build_expense(
             amount,
             split_mode,
             splits,
+            exchange_rate,
+            converted_amount,
+            converted_currency,
         },
     })
 }
@@ -629,6 +687,13 @@ pub fn validate_expense(model: &Model, expense: &Expense) -> Result<(), String> 
         description: expense.description.clone(),
         amount_text: expense.money.amount.to_string(),
         currency: expense.currency.clone(),
+        convert_currency: expense.money.converted_currency.clone().unwrap_or_default(),
+        rate_text: expense
+            .money
+            .exchange_rate
+            .as_ref()
+            .and_then(ratio_to_decimal_text)
+            .unwrap_or_default(),
         datetime_text: expense.datetime.to_rfc3339(),
         paid_by: Some(expense.paid_by),
         split_mode: expense.money.split_mode,
@@ -648,19 +713,67 @@ pub fn validate_expense(model: &Model, expense: &Expense) -> Result<(), String> 
         &draft,
         Some(expense.datetime),
     )?;
-    if rebuilt.money.splits != expense.money.splits {
+    if rebuilt.money.splits != expense.money.splits
+        || rebuilt.money.exchange_rate != expense.money.exchange_rate
+        || rebuilt.money.converted_amount != expense.money.converted_amount
+        || rebuilt.money.converted_currency != expense.money.converted_currency
+    {
         return Err("That conflict version is no longer valid.".to_string());
     }
     Ok(())
 }
 
-/// The group's currency: the first expense's currency, else EUR.
+/// Format a ratio as exact decimal text when its denominator is a product of
+/// 2s and 5s — user-entered rates always are, since they are parsed from
+/// decimal text. Returns None for non-terminating expansions.
+pub fn ratio_to_decimal_text(ratio: &Ratio) -> Option<String> {
+    let zero = BigInt::from(0);
+    let two = BigInt::from(2);
+    let five = BigInt::from(5);
+    let mut denom = ratio.denominator.clone();
+    let mut twos = 0i64;
+    let mut fives = 0i64;
+    while &denom % &two == zero {
+        denom /= &two;
+        twos += 1;
+    }
+    while &denom % &five == zero {
+        denom /= &five;
+        fives += 1;
+    }
+    if denom != BigInt::from(1) {
+        return None;
+    }
+    let scale = twos.max(fives);
+    let mut numer = ratio.numerator.clone();
+    for _ in 0..(scale - twos) {
+        numer *= &two;
+    }
+    for _ in 0..(scale - fives) {
+        numer *= &five;
+    }
+    Some(BigDecimal::new(numer, scale).normalized().to_string())
+}
+
+/// The group's effective home currency: the explicit group setting when set,
+/// otherwise derived from the first expense's tracking currency (EUR when the
+/// group has no expenses yet) — fx-multi-currency design D6 as revised by D11.
+/// Deriving (rather than defaulting to EUR) keeps existing non-EUR groups on
+/// their own currency; the derivation is deterministic across devices because
+/// every device replays the same event log.
 pub fn group_currency(model: &Model, group_id: Uuid) -> String {
     model
-        .expenses
-        .iter()
-        .find(|e| e.group_id == group_id)
-        .map(|e| e.currency.clone())
+        .group(group_id)
+        .map(|group| {
+            group.home_currency.clone().unwrap_or_else(|| {
+                model
+                    .expenses
+                    .iter()
+                    .find(|expense| expense.group_id == group_id)
+                    .map(|expense| expense.tracking_currency().to_string())
+                    .unwrap_or_else(|| "EUR".to_string())
+            })
+        })
         .unwrap_or_else(|| "EUR".to_string())
 }
 
@@ -678,6 +791,7 @@ mod tests {
             groups: vec![Group {
                 id: group_id,
                 display_name: "Lisbon".to_string(),
+                home_currency: None,
                 members: vec![
                     Member {
                         id: ana,
@@ -725,6 +839,8 @@ mod tests {
             description: "Dinner".to_string(),
             amount_text: "12.50".to_string(),
             currency: "EUR".to_string(),
+            convert_currency: String::new(),
+            rate_text: String::new(),
             datetime_text: String::new(),
             paid_by: Some(ana),
             split_mode: SplitMode::Equal,
@@ -818,6 +934,8 @@ mod tests {
             description: "Dinner".to_string(),
             amount_text: amount.to_string(),
             currency: "EUR".to_string(),
+            convert_currency: String::new(),
+            rate_text: String::new(),
             datetime_text: String::new(),
             paid_by: Some(ana),
             split_mode: SplitMode::Remainder,
@@ -832,6 +950,22 @@ mod tests {
                     input: bo_input.to_string(),
                 },
             ],
+            error: None,
+        }
+    }
+
+    fn rated_draft(ana: Uuid, bo: Uuid, convert_currency: &str, rate_text: &str) -> ExpenseDraft {
+        ExpenseDraft {
+            description: "Dinner".to_string(),
+            amount_text: "12.50".to_string(),
+            currency: "EUR".to_string(),
+            convert_currency: convert_currency.to_string(),
+            rate_text: rate_text.to_string(),
+            datetime_text: String::new(),
+            paid_by: Some(ana),
+            split_mode: SplitMode::Equal,
+            split_among: vec![ana, bo],
+            custom: Vec::new(),
             error: None,
         }
     }
@@ -968,5 +1102,153 @@ mod tests {
         // Rebuilding the draft from the stored splits must keep Bo excluded
         // (a blank row would enroll Bo in the remainder).
         validate_expense(&model, &expense).expect("excluded member stays excluded");
+    }
+
+    #[test]
+    fn rated_expense_freezes_the_converted_amount() {
+        let (model, ana, bo, group_id) = model_with_group();
+        let draft = rated_draft(ana, bo, "CHF", "0.952");
+        let expense =
+            build_expense(&model, group_id, Uuid::new_v4(), &draft, None).expect("valid draft");
+        // 12.50 EUR at "1 EUR = 0.952 CHF" → tracked as CHF 11.90.
+        assert_eq!(expense.money.converted_currency.as_deref(), Some("CHF"));
+        assert_eq!(
+            expense
+                .money
+                .converted_amount
+                .as_ref()
+                .map(|a| a.to_string()),
+            Some("11.9".to_string())
+        );
+        assert_eq!(
+            expense.money.exchange_rate,
+            Some(Ratio::new(BigInt::from(119), BigInt::from(125)).unwrap())
+        );
+        assert_eq!(expense.tracking_currency(), "CHF");
+        assert_eq!(expense.tracking_amount().to_string(), "11.9");
+        assert!(expense.is_rated());
+        // The original data is preserved.
+        assert_eq!(expense.currency, "EUR");
+        assert_eq!(expense.money.amount.to_string(), "12.5");
+        // The emitted payload round-trips through the strict wire parse.
+        let payload = wire::payload_to_wire(&DomainEvent::ExpenseCreated {
+            expense: expense.clone(),
+        });
+        wire::payload_from_wire("expense.created", &payload).expect("canonical emission parses");
+    }
+
+    #[test]
+    fn rated_expense_rejects_invalid_conversions() {
+        let (model, ana, bo, group_id) = model_with_group();
+        // Same-currency conversion.
+        assert!(
+            build_expense(
+                &model,
+                group_id,
+                Uuid::new_v4(),
+                &rated_draft(ana, bo, "EUR", "0.952"),
+                None
+            )
+            .is_err()
+        );
+        // Unsupported conversion currency.
+        assert!(
+            build_expense(
+                &model,
+                group_id,
+                Uuid::new_v4(),
+                &rated_draft(ana, bo, "THB", "0.952"),
+                None
+            )
+            .is_err()
+        );
+        // Unparseable and non-positive rates.
+        assert!(
+            build_expense(
+                &model,
+                group_id,
+                Uuid::new_v4(),
+                &rated_draft(ana, bo, "CHF", "abc"),
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            build_expense(
+                &model,
+                group_id,
+                Uuid::new_v4(),
+                &rated_draft(ana, bo, "CHF", "0"),
+                None
+            )
+            .is_err()
+        );
+        // Rate text without a conversion target is ignored (unrated expense).
+        let mut draft = rated_draft(ana, bo, "", "0.952");
+        draft.rate_text = "0.952".to_string();
+        let expense =
+            build_expense(&model, group_id, Uuid::new_v4(), &draft, None).expect("unrated");
+        assert!(!expense.is_rated());
+    }
+
+    #[test]
+    fn ratio_to_decimal_text_terminates_only_for_decimal_denominators() {
+        assert_eq!(
+            ratio_to_decimal_text(&Ratio::new(BigInt::from(119), BigInt::from(125)).unwrap()),
+            Some("0.952".to_string())
+        );
+        assert_eq!(
+            ratio_to_decimal_text(&Ratio::new(BigInt::from(1), BigInt::from(2)).unwrap()),
+            Some("0.5".to_string())
+        );
+        assert_eq!(
+            ratio_to_decimal_text(&Ratio::new(BigInt::from(1), BigInt::from(3)).unwrap()),
+            None
+        );
+    }
+
+    #[test]
+    fn home_currency_defaults_to_eur_and_validates_against_the_allowed_list() {
+        let (model, _ana, _bo, group_id) = model_with_group();
+        assert_eq!(group_currency(&model, group_id), "EUR");
+        assert_eq!(validate_home_currency(" CHF ").expect("valid"), "CHF");
+        assert!(validate_home_currency("THB").is_err());
+        assert!(validate_home_currency("").is_err());
+    }
+
+    #[test]
+    fn unset_home_currency_derives_from_the_first_expense_tracking_currency() {
+        let (mut model, ana, _bo, group_id) = model_with_group();
+        let expense = |currency: &str, converted: Option<&str>| Expense {
+            id: Uuid::new_v4(),
+            group_id,
+            description: "x".to_string(),
+            paid_by: ana,
+            currency: currency.to_string(),
+            datetime: Utc::now(),
+            money: MoneySplit {
+                amount: BigDecimal::from_str("10").unwrap(),
+                splits: vec![Split {
+                    member_id: ana,
+                    kind: SplitKind::Ratio(Ratio::equal_share(1).unwrap()),
+                }],
+                split_mode: SplitMode::Equal,
+                exchange_rate: converted
+                    .map(|_| Ratio::new(BigInt::from(1), BigInt::from(2)).unwrap()),
+                converted_amount: converted.map(|_| BigDecimal::from_str("5").unwrap()),
+                converted_currency: converted.map(|c| c.to_string()),
+            },
+        };
+        // Unset + first expense unrated in CHF: home derives CHF (D6 revised
+        // by D11 — existing non-EUR groups keep their currency).
+        model.expenses.push(expense("CHF", None));
+        assert_eq!(group_currency(&model, group_id), "CHF");
+        // A rated expense derives its tracking (converted) currency, not the
+        // original one.
+        model.expenses.insert(0, expense("USD", Some("GBP")));
+        assert_eq!(group_currency(&model, group_id), "GBP");
+        // The explicit setting always wins over derivation.
+        model.groups[0].home_currency = Some("EUR".to_string());
+        assert_eq!(group_currency(&model, group_id), "EUR");
     }
 }

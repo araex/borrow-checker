@@ -6,6 +6,8 @@
 
 use bigdecimal::BigDecimal;
 use chrono::{DateTime, Utc};
+use num_bigint::BigInt;
+use std::str::FromStr;
 use uuid::Uuid;
 
 use crate::Model;
@@ -134,6 +136,9 @@ fn equal_expense(group_id: Uuid, payer: Uuid, members: &[Uuid], amount: i64) -> 
                 })
                 .collect(),
             split_mode: SplitMode::Equal,
+            exchange_rate: None,
+            converted_amount: None,
+            converted_currency: None,
         },
     }
 }
@@ -1737,4 +1742,134 @@ fn model_replay_matches_validate_candidate() {
     assert_eq!(via_validator.expenses, via_model.expenses);
     assert_eq!(via_validator.record_heads, via_model.record_heads);
     assert_eq!(via_validator.heads, via_model.heads);
+}
+
+/// Append one expense event to a group history with a fresh change ID.
+fn push_expense(events: &mut Vec<EventEnvelope>, group_id: Uuid, by: Uuid, expense: Expense) {
+    let basis = heads_of(events);
+    events.push(envelope(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        group_id,
+        DomainEvent::ExpenseCreated { expense },
+        by,
+        vec![],
+        basis,
+        1,
+    ));
+}
+
+fn rated_expense(
+    group_id: Uuid,
+    payer: Uuid,
+    members: &[Uuid],
+    rate: (i64, i64),
+    converted: &str,
+    converted_currency: &str,
+) -> Expense {
+    let mut expense = equal_expense(group_id, payer, members, 100);
+    expense.money.exchange_rate =
+        Some(Ratio::new(BigInt::from(rate.0), BigInt::from(rate.1)).unwrap());
+    expense.money.converted_amount = Some(BigDecimal::from_str(converted).unwrap());
+    expense.money.converted_currency = Some(converted_currency.to_string());
+    expense
+}
+
+#[test]
+fn rated_expense_replays_when_the_frozen_conversion_is_exact() {
+    let (group_id, ana, bo, mut events) = two_member_group();
+    // CHF 100 at "1 CHF = 0.952 EUR" (119/125) → tracked as EUR 95.20.
+    let mut expense = rated_expense(group_id, ana, &[ana, bo], (119, 125), "95.2", "EUR");
+    expense_currency_to_chf(&mut expense);
+    push_expense(&mut events, group_id, ana, expense);
+    let model = validate_candidate(&events).expect("exact conversion replays");
+    let stored = model
+        .expenses
+        .iter()
+        .find(|e| e.group_id == group_id)
+        .unwrap();
+    assert_eq!(stored.tracking_currency(), "EUR");
+    assert_eq!(stored.tracking_amount().to_string(), "95.2");
+}
+
+fn expense_currency_to_chf(expense: &mut Expense) {
+    expense.currency = "CHF".to_string();
+}
+
+#[test]
+fn rated_expense_replay_rejects_mismatched_or_malformed_conversions() {
+    let (group_id, ana, bo, events) = two_member_group();
+
+    // Converted amount that does not match amount × rate.
+    let mut bad = events.clone();
+    let mut expense = rated_expense(group_id, ana, &[ana, bo], (119, 125), "95.3", "EUR");
+    expense_currency_to_chf(&mut expense);
+    push_expense(&mut bad, group_id, ana, expense);
+    assert!(
+        validate_candidate(&bad)
+            .expect_err("mismatched converted amount")
+            .contains("converted")
+    );
+
+    // Same-currency conversion.
+    let mut bad = events.clone();
+    let mut expense = rated_expense(group_id, ana, &[ana, bo], (1, 1), "100", "CHF");
+    expense_currency_to_chf(&mut expense);
+    push_expense(&mut bad, group_id, ana, expense);
+    assert!(
+        validate_candidate(&bad)
+            .expect_err("same-currency conversion")
+            .contains("differ")
+    );
+
+    // Unreduced rate (constructed directly; Ratio::new would reduce it).
+    let mut bad = events.clone();
+    let mut expense = rated_expense(group_id, ana, &[ana, bo], (119, 125), "95.2", "EUR");
+    expense.money.exchange_rate = Some(Ratio {
+        numerator: BigInt::from(238),
+        denominator: BigInt::from(250),
+    });
+    expense_currency_to_chf(&mut expense);
+    push_expense(&mut bad, group_id, ana, expense);
+    assert!(
+        validate_candidate(&bad)
+            .expect_err("unreduced rate")
+            .contains("reduced")
+    );
+
+    // Only some of the trio present.
+    let mut bad = events.clone();
+    let mut expense = equal_expense(group_id, ana, &[ana, bo], 100);
+    expense_currency_to_chf(&mut expense);
+    expense.money.converted_currency = Some("EUR".to_string());
+    push_expense(&mut bad, group_id, ana, expense);
+    assert!(
+        validate_candidate(&bad)
+            .expect_err("partial trio")
+            .contains("all present or all absent")
+    );
+}
+
+#[test]
+fn home_currency_set_replays_and_defaults_to_eur() {
+    let (group_id, ana, _bo, mut events) = two_member_group();
+    // Never set: defaults to EUR.
+    let model = validate_candidate(&events).expect("valid creation");
+    assert_eq!(model.group(group_id).unwrap().home_currency(), "EUR");
+
+    let basis = heads_of(&events);
+    events.push(envelope(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        group_id,
+        DomainEvent::GroupHomeCurrencySet {
+            home_currency: "CHF".to_string(),
+        },
+        ana,
+        vec![],
+        basis,
+        1,
+    ));
+    let model = validate_candidate(&events).expect("home currency set replays");
+    assert_eq!(model.group(group_id).unwrap().home_currency(), "CHF");
 }
