@@ -59,11 +59,24 @@ nokhwa = { version = "0.10.11", default-features = false, features = [
 # freedesktop Secret Service over D-Bus, pure-Rust zbus (no C libdbus).
 # crypto-rust: pure-Rust session crypto (no OpenSSL C dependency).
 zbus-secret-service-keyring-store = { version = "2", features = ["crypto-rust"] }
-# Desktop camera capture for QR import (scan/camera_desktop.rs): hand-rolled
-# V4L2 ioctls over libc — the v4l crate is deliberately NOT used: its bindgen
-# build needs libclang and kernel UAPI headers, which the flatpak SDK does not
-# provide (see scan/camera_desktop/linux.rs docs).
-libc = "0.2"
+# Desktop camera capture for QR import (scan/camera_desktop.rs). Linux: XDG
+# Camera portal for permission (zbus → PipeWire fd), then GStreamer
+# pipewiresrc for capture — the same approach GNOME Snapshot uses. GStreamer
+# handles all PipeWire buffer negotiation in C; pipewire-rs was abandoned
+# after buffer negotiation consistently failed with EINVAL. No --device=all
+# needed in the manifest.
+# XDG Camera portal D-Bus call (AccessCamera/OpenPipeWireRemote). zbus 5.x
+# is already in the tree via accesskit_unix; the blocking API keeps the
+# scan worker thread synchronous like the macOS and Android backends.
+zbus = { version = "5", default-features = false, features = ["blocking-api"] }
+# GStreamer for camera capture. pipewiresrc connects to the portal-provided
+# fd (or the session daemon directly); appsink extracts grayscale frames.
+# gstreamer-sys uses system-deps (pkg-config), not bindgen — pregenerated
+# bindings, no libclang needed. GStreamer dev files ship in the freedesktop
+# SDK and the pipewire plugin ships in the Platform runtime.
+gstreamer = "0.25"
+gstreamer-app = "0.25"
+gstreamer-video = "0.25"
 
 # Desktop: winit + femtovg. Android: the android-activity backend with the
 # SOFTWARE renderer — the skia renderer's bindgen build is broken with the
