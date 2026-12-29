@@ -4,21 +4,61 @@ on:
   push:
     branches: [main, rewrite, poc/slint-crux, mvp/slint-crux]
   pull_request:
+    # Docs-only PRs skip CI entirely (main has no required status checks, so
+    # merging stays unblocked); the merge push to main still runs full CI.
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+
+# Cancel superseded pull_request runs (frequent pushes to the same PR), but
+# never cancel push runs: each push gets its own group via the sha, so main's
+# cache-saving runs are never interrupted mid-save.
+concurrency:
+  group: "${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}"
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# The token defaults to contents:read only; paths-filter needs pull-requests:read
+# to list changed files on pull_request events. Caches (actions/cache,
+# rust-cache, sccache) use the separate ACTIONS_RUNTIME_TOKEN, unaffected here.
+permissions:
+  contents: read
+  pull-requests: read
+  packages: read
 
 jobs:
   # Linux desktop: fmt, clippy, tests, build, and a smoke run under xvfb.
   linux:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # lld links the ~15 test binaries and the app faster than GNU ld.
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+      # Content-addressed compile cache: workspace crates recompile every run
+      # (fresh checkout mtimes), sccache serves unchanged ones from cache.
+      # PR runs are READ_ONLY: they restore main's cache (base-branch fallback)
+      # but never write PR-scope copies, protecting the 10 GB repo cache budget.
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      SCCACHE_GHA_RW_MODE: "${{ github.event_name == 'pull_request' && 'READ_ONLY' || 'READ_WRITE' }}"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+        with:
+          # Pinned: skips the latest-release API call (the token is scoped to
+          # this repo) and downloads the checksum-verified release asset.
+          version: v0.23.0
       - name: install system dependencies
         run: |
-          sudo apt-get update
+          sudo apt-get -o Acquire::Retries=3 update
           # fontconfig.pc is required at build time by yeslogic-fontconfig-sys
           # (pulled in via fontique -> i-slint-common on linux targets only).
-          sudo apt-get install -y libfontconfig1-dev
+          # lld is the linker selected via RUSTFLAGS above; xvfb and
+          # libxkbcommon-x11-0 are for the smoke run below — installed here so
+          # the job pays a single apt-get update.
+          sudo apt-get -o Acquire::Retries=3 install -y libfontconfig1-dev lld xvfb libxkbcommon-x11-0
       - name: fmt
         run: cargo fmt --check
       - name: clippy
@@ -29,20 +69,21 @@ jobs:
         run: cargo build --workspace
       - name: smoke-run desktop app (xvfb)
         run: |
-          sudo apt-get update
           # libxkbcommon-x11.so is dlopen'd at startup (xkbcommon-dl via
           # winit/slint X11 keyboard handling); the app panics without it.
-          sudo apt-get install -y xvfb libxkbcommon-x11-0
           # The app runs until killed; exit code 124 from timeout means it stayed alive.
           xvfb-run -a sh -c 'timeout 10 cargo run; test $? -eq 124'
+      - name: sccache stats
+        run: sccache --show-stats
 
   # macOS: compile + test only (a human/araex runs the app locally).
   # Push-only: macos runners queue for a long time, so PRs skip this job.
   macos:
     if: github.event_name == 'push'
     runs-on: macos-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: test
@@ -56,17 +97,18 @@ jobs:
   android:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android, x86_64-linux-android
       - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "17"
-      - uses: android-actions/setup-android@v3
+      - uses: android-actions/setup-android@v4
         with:
           # The action's default `packages` is "tools platform-tools", but the
           # legacy `tools` package no longer exists in Google's SDK repository,
@@ -95,8 +137,9 @@ jobs:
   # Validate + build only — nothing is published or submitted to Flathub.
   flatpak:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           # Full history: the "manifest source pin exists" step runs
           # `git cat-file -e <pinned sha>` against an older commit; the default
@@ -106,11 +149,31 @@ jobs:
         id: runtime
         run: |
           echo "version=$(sed -n 's/^runtime-version: "\(.*\)"/\1/p' flathub/io.github.araex.BorrowChecker.yml)" >> "$GITHUB_OUTPUT"
+      # Full packaging build runs on every push (main is the release line) and
+      # on PRs that touch packaging inputs. Code-only PRs skip it and keep only
+      # the cheap validations below; the linux job still compiles the same code
+      # (dev/test profiles), but release-profile-only breakage would surface
+      # only at the merge push to main. Steps guarded by this condition:
+      # if: github.event_name == 'push' || steps.packaging.outputs.packaging == 'true'
+      - name: detect packaging-relevant changes
+        id: packaging
+        uses: dorny/paths-filter@v4
+        with:
+          filters: |
+            packaging:
+              - 'flathub/**'
+              - 'Cargo.lock'
+              - 'Cargo.toml'
+              - '**/Cargo.toml'
+              - 'vendor/**'
+              - 'rust-toolchain.toml'
+              - '.github/workflows/ci.yml'
       # The Freedesktop runtime/SDK is a ~1 GB download, immutable per runtime
       # version: cache the user installation so the install step below becomes
       # a no-op on warm runs. Keyed on the runtime version only, so manifest
       # edits (e.g. source-pin refreshes) do not invalidate it.
       - name: cache Freedesktop SDK/runtime
+        if: github.event_name == 'push' || steps.packaging.outputs.packaging == 'true'
         uses: actions/cache@v6
         with:
           path: ~/.local/share/flatpak
@@ -126,6 +189,7 @@ jobs:
       # the SDK's Rust (runtime version). Salt "v1": bump if the layout ever
       # changes incompatibly.
       - name: cache flatpak-builder state (incl. cargo target dir)
+        if: github.event_name == 'push' || steps.packaging.outputs.packaging == 'true'
         uses: actions/cache@v6
         with:
           path: .flatpak-builder
@@ -134,9 +198,10 @@ jobs:
             flatpak-state-v1-${{ runner.os }}-${{ steps.runtime.outputs.version }}-
       - name: install tools
         run: |
-          sudo apt-get update
-          sudo apt-get install -y flatpak-builder appstream desktop-file-utils python3-venv
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y flatpak-builder appstream desktop-file-utils python3-venv
       - name: user flathub remote + runtime/sdk
+        if: github.event_name == 'push' || steps.packaging.outputs.packaging == 'true'
         run: |
           flatpak remotes --user | grep -qx flathub || flatpak remote-add --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo
           flatpak install --user -y flathub org.freedesktop.Sdk//26.08 org.freedesktop.Platform//26.08 org.freedesktop.Sdk.Extension.rust-stable//26.08
@@ -160,6 +225,7 @@ jobs:
           sha=$(sed -n 's/^        commit: \([0-9a-f]\{40\}\)/\1/p' flathub/io.github.araex.BorrowChecker.yml)
           git cat-file -e "$sha^{commit}"
       - name: flatpak-builder build (committed manifest against file:// at HEAD)
+        if: github.event_name == 'push' || steps.packaging.outputs.packaging == 'true'
         run: |
           # The ccache dir must exist on the host for flatpak-builder to
           # bind-mount it at /run/ccache inside module builds (it mounts it

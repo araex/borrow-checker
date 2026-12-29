@@ -6,6 +6,13 @@ members = ["core", "slint", "storage", "storage-json", "storage-git"]
 edition = "2024"
 publish = false
 
+# Lean debuginfo for the dev/test profiles: line tables only (debug = 1).
+# Cuts compile+link time and shrinks CI cache payloads (the rust-cache
+# restore was ~1.5 GB); backtraces still carry file/line info. The release
+# profile (flatpak build) is unaffected.
+[profile.dev]
+debug = 1
+
 [workspace.dependencies]
 bigdecimal = { version = "0.4", features = ["serde"] }
 chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
