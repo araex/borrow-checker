@@ -119,6 +119,17 @@ pub fn write_app_state(config: &BackendConfig) -> Result<(), StorageError> {
     write_app_state_to(&app_state_path(), config)
 }
 
+/// Delete the app-state file, unconfiguring the device (first-run setup on
+/// the next launch). A missing file is already unconfigured: `Ok(())`.
+pub fn remove_app_state() -> Result<(), StorageError> {
+    let path = app_state_path();
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(StorageError::Io(e)),
+    }
+}
+
 pub fn write_app_state_to(
     path: &std::path::Path,
     config: &BackendConfig,

@@ -752,6 +752,8 @@ pub(super) fn fixture(name: &str) -> AppWindow {
     }
     string_property!("setup-backend", set_setup_backend);
     string_property!("setup-remote-url", set_setup_remote_url);
+    bool_property!("has-storage", set_has_storage);
+    bool_property!("remove-storage-armed", set_remove_storage_armed);
     if value.get("window-width").is_some() || value.get("window-height").is_some() {
         let width = float(&value, "window-width");
         let height = float(&value, "window-height");
