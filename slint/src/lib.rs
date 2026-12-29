@@ -1405,6 +1405,11 @@ fn open_parsed_backend(
 /// touched; re-adding the same remote later re-downloads its data as an
 /// explicit user action.
 ///
+/// When no backend handle exists — the backend failed to open, e.g. on data
+/// the current build cannot parse — the local data is located from the saved
+/// app-state and deleted directly; otherwise a stale clone would survive the
+/// removal and be reused by the next onboarding of the same remote.
+///
 /// Order matters: the app-state is deleted BEFORE the local data, so a failed
 /// clear can never leave a configured backend pointing at deleted data (the
 /// next sync would resurrect everything). A clear failure rolls the app-state
@@ -1441,9 +1446,14 @@ fn remove_storage(
         );
         return;
     }
-    if let Some(backend) = storage.borrow().clone()
-        && let Err(error) = backend.clear()
-    {
+    // Wipe the local data through the live handle when one exists; without a
+    // handle (the backend failed to open), locate it from the saved app-state
+    // so a stale clone cannot survive and be reused on the next onboarding.
+    let cleared = match storage.borrow().clone() {
+        Some(backend) => backend.clear(),
+        None => previous.as_ref().map_or(Ok(()), config::clear_local_data),
+    };
+    if let Err(error) = cleared {
         tracing::error!("failed to clear the storage: {error}");
         // Roll the config back so the device keeps a working backend.
         if let Some(config) = &previous {

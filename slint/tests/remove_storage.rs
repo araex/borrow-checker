@@ -6,6 +6,8 @@
 //! so all of them go. The remote is never touched: a git remote keeps its
 //! files byte-for-byte while the local clone is deleted. A clear failure
 //! rolls the app-state back; an unresolved save blocks removal entirely.
+//! With no open handle — the backend failed to open — the local data is
+//! still wiped, located from the saved app-state rather than a live adapter.
 //!
 //! These tests point the app-state and data home at per-test directories via
 //! process environment, so they serialize on a file-local lock.
@@ -285,10 +287,15 @@ fn remove_storage_without_open_handle_still_unconfigures() {
     let env = EnvGuard::new("no-handle");
 
     // A configured app-state whose backend failed to open at startup: no
-    // handle exists, but removal must still unconfigure the device.
+    // handle exists, but removal must still unconfigure the device and wipe
+    // the local data left on disk.
     let app_state = config::backend_config_from_setup("json", &serde_json::json!({})).unwrap();
     config::write_app_state(&app_state).unwrap();
     assert!(env.dir.join("config.json").exists());
+    let state_path = json_state_path(&env.dir);
+    std::fs::create_dir_all(state_path.parent().unwrap()).unwrap();
+    std::fs::write(&state_path, b"{}").unwrap();
+    assert!(state_path.exists(), "local data exists before removal");
 
     let app = AppWindow::new().unwrap();
     app.show().unwrap();
@@ -301,6 +308,57 @@ fn remove_storage_without_open_handle_still_unconfigures() {
         !env.dir.join("config.json").exists(),
         "app-state deleted without a handle"
     );
+    assert!(
+        !state_path.exists(),
+        "JSON state file deleted without a handle"
+    );
     assert_eq!(app.get_page(), "backend-setup");
     assert!(!app.get_has_storage());
+}
+
+#[test]
+fn remove_storage_without_open_handle_deletes_git_clone() {
+    init_no_event_loop();
+    let _lock = ENV_LOCK.lock().unwrap();
+    let env = EnvGuard::new("no-handle-git");
+    let remote = env.dir.join("remote.git");
+    init_bare(&remote).unwrap();
+    let drive = RemoveApp::new();
+
+    // A previously working session left a configured app-state and a local
+    // clone on disk…
+    drive.open_git_backend(&remote);
+    drive.create_group("Trip");
+    let remote_url = remote.to_string_lossy().to_string();
+    let repo_dir = config::default_repo_dir(&remote_url);
+    assert!(repo_dir.exists(), "local clone exists before removal");
+    let remote_files = count_files(&remote);
+
+    // …but the backend failed to open at the next startup (e.g. on data the
+    // current build cannot parse): no handle holds the store. Removal must
+    // still wipe the clone — otherwise the next onboarding of the same remote
+    // reuses the stale data instead of a fresh checkout.
+    *drive.storage.borrow_mut() = None;
+    testing::remove_storage(
+        &drive.app,
+        &drive.core,
+        &drive.storage,
+        drive.context.as_ref(),
+    );
+
+    assert!(!repo_dir.exists(), "local clone deleted without a handle");
+    assert!(!env.dir.join("config.json").exists(), "app-state deleted");
+    assert_eq!(
+        count_files(&remote),
+        remote_files,
+        "remote directory untouched"
+    );
+    assert!(drive.storage.borrow().is_none());
+    assert_eq!(drive.app.get_page(), "backend-setup");
+    assert!(!drive.app.get_has_storage());
+    assert_eq!(drive.app.get_setup_error(), "");
+
+    // Re-onboarding the same remote now gets a full fresh checkout.
+    drive.open_git_backend(&remote);
+    assert!(repo_dir.exists(), "fresh clone re-downloaded");
 }
