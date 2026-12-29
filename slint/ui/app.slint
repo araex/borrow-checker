@@ -3193,7 +3193,7 @@ export component AppWindow inherits Window {
                         Btn {
                             text: "Import Splitwise CSV…";
                             enabled: root.settings-group-id != "" && !root.write-locked;
-                            accessible-label: "Import Splitwise CSV";
+                            accessible-label: "Import a Splitwise CSV export";
                             clicked => { root.import-csv-opened(); }
                         }
                     }

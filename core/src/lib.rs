@@ -1917,32 +1917,36 @@ fn import_splitwise_csv(model: &mut Model, group_id: Uuid, csv: String) -> Comma
         model.session.import_error = Some(message);
         render::render()
     };
-    if !model.groups.iter().any(|group| group.id == group_id) {
-        return fail(
-            model,
-            "This group is no longer available. Choose another group.".to_string(),
-        );
-    }
-    let by = match require_actor(model, group_id) {
-        Ok(by) => by,
-        Err(command) => return command,
+    // Positional mapping: person column i ↔ i-th active member of the group.
+    let members = model.group(group_id).map(|group| group.active_member_ids());
+    let members = match members {
+        Some(members) => members,
+        None => {
+            return fail(
+                model,
+                "This group is no longer available. Choose another group.".to_string(),
+            );
+        }
+    };
+    // Like require_actor, but the failure is an inline import error (the
+    // general banner would not point at the import sheet).
+    let by = match model.selected_identity(group_id) {
+        Some(by) => by,
+        None => return fail(model, NO_IDENTITY.to_string()),
     };
     let export = match splitwise::parse(&csv) {
         Ok(export) => export,
         Err(error) => return fail(model, error),
     };
-    // Positional mapping: person column i ↔ i-th active member of the group.
-    let members = model
-        .group(group_id)
-        .expect("group existence checked above")
-        .active_member_ids();
     if export.people.len() != members.len() {
+        let people = export.people.len();
+        let active = members.len();
         return fail(
             model,
             format!(
-                "The export lists {} people, but this group has {} members. The numbers must match.",
-                export.people.len(),
-                members.len()
+                "The export lists {people} {}, but this group has {active} active {}. The numbers must match.",
+                if people == 1 { "person" } else { "people" },
+                if active == 1 { "member" } else { "members" },
             ),
         );
     }
@@ -1951,6 +1955,19 @@ fn import_splitwise_csv(model: &mut Model, group_id: Uuid, csv: String) -> Comma
         Err(error) => return fail(model, error),
     };
     let count = expenses.len();
+    if count == 0 {
+        // An empty change has no events; storage rejects those, so fail here
+        // with a clear message instead.
+        return fail(
+            model,
+            "The export contains no expense rows to import.".to_string(),
+        );
+    }
+    let what = if count == 1 {
+        "1 expense".to_string()
+    } else {
+        format!("{count} expenses")
+    };
 
     bump_management_revision(model);
     let continuation = ManagementContinuation {
@@ -1959,7 +1976,7 @@ fn import_splitwise_csv(model: &mut Model, group_id: Uuid, csv: String) -> Comma
         target_id: group_id,
         member_id: None,
         created_member_ids: Vec::new(),
-        name: format!("{count} expenses"),
+        name: what,
         draft_revision: model.session.management_revision,
     };
     domain_change_batch(

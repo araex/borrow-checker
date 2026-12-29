@@ -1164,12 +1164,15 @@ fn complete_management_ui(ui: &AppWindow, completion: &ManagementOutcomeVm) -> O
             ui.set_new_group_person_match_label(ss(""));
             Some("group-chooser".to_string())
         }
-        ManagementOperationKind::ImportSplitwise => {
-            // The import landed: close the sheet and clear its inputs.
+        ManagementOperationKind::ImportSplitwise if ui.get_sheet() == "import" => {
+            // The import landed: close the import sheet and clear its inputs.
+            // No navigation and no focus change — the settings page stays
+            // put. Guarded on the sheet so a sheet opened after the submit
+            // (e.g. a member sheet) is not closed by this ack.
             ui.set_sheet(ss(""));
             ui.set_import_csv_path(ss(""));
             ui.set_import_error(ss(""));
-            Some("group-chooser".to_string())
+            None
         }
         ManagementOperationKind::RenameGroup if settings_target => {
             ui.set_rename_editor_open(false);
@@ -1228,6 +1231,7 @@ fn complete_management_ui(ui: &AppWindow, completion: &ManagementOutcomeVm) -> O
             Some(next)
         }
         ManagementOperationKind::SelectIdentity
+        | ManagementOperationKind::ImportSplitwise
         | ManagementOperationKind::RenameGroup
         | ManagementOperationKind::SetHomeCurrency
         | ManagementOperationKind::AddMember
@@ -2879,43 +2883,38 @@ fn wire_callbacks(
     // Splitwise CSV import: the sheet asks for the export file's path. The
     // shell reads the file (like the SSH key file in backend setup) and hands
     // the raw CSV text to the core, which imports it into the current group.
-    {
+    // Opening the sheet or editing the path clears any previous import error.
+    let clear_import_error = {
         let ui_handle = ui.as_weak();
         let core = core.clone();
         let storage = storage.clone();
         let last_form_context = last_form_context.clone();
-        ui.on_import_csv_opened(move || {
+        move || {
             if let Some(ui) = ui_handle.upgrade() {
                 last_form_context.borrow_mut().import_file_error = None;
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::DismissImportError,
+                    last_form_context.as_ref(),
+                );
+            }
+        }
+    };
+    ui.on_import_csv_opened({
+        let ui_handle = ui.as_weak();
+        let clear_import_error = clear_import_error.clone();
+        move || {
+            if let Some(ui) = ui_handle.upgrade() {
                 ui.set_sheet(ss("import"));
-                dispatch(
-                    &ui,
-                    &core,
-                    &storage,
-                    Event::DismissImportError,
-                    last_form_context.as_ref(),
-                );
+                // Start each import attempt with a clean slate.
+                ui.set_import_csv_path(ss(""));
             }
-        });
-    }
-    {
-        let ui_handle = ui.as_weak();
-        let core = core.clone();
-        let storage = storage.clone();
-        let last_form_context = last_form_context.clone();
-        ui.on_import_csv_path_changed(move |_text| {
-            if let Some(ui) = ui_handle.upgrade() {
-                last_form_context.borrow_mut().import_file_error = None;
-                dispatch(
-                    &ui,
-                    &core,
-                    &storage,
-                    Event::DismissImportError,
-                    last_form_context.as_ref(),
-                );
-            }
-        });
-    }
+            clear_import_error();
+        }
+    });
+    ui.on_import_csv_path_changed(move |_text| clear_import_error());
     {
         let ui_handle = ui.as_weak();
         let core = core.clone();
@@ -2931,6 +2930,12 @@ fn wire_callbacks(
                     last_form_context.borrow_mut().import_file_error = None;
                     // The import targets the currently open group.
                     let Some(group_id) = current_group_id(&core.borrow().view()) else {
+                        // Shell-side failure (no group open): repaint with an
+                        // inline error instead of dropping the import silently.
+                        last_form_context.borrow_mut().import_file_error =
+                            Some("Open a group before importing.".to_string());
+                        let vm = core.borrow().view();
+                        push_view(&ui, &vm, last_form_context.as_ref());
                         return;
                     };
                     dispatch(

@@ -5,15 +5,16 @@
 //! or English `Date,Description,Category,Cost,Currency` — followed by one
 //! column per group member. Each expense row carries the total cost and, per
 //! member, the *net balance change* of that expense (positive = paid more
-//! than their share, negative = owes). Rows with an empty cost (the
-//! `Gesamtbilanz`/total row) are skipped.
+//! than their share, negative = owes). Rows without a positive cost (the
+//! `Gesamtbilanz`/total row, zero-cost payment rows) are skipped.
 //!
 //! The import maps each row to one [`Expense`]: the single member with a
 //! positive net is the payer, and every member's share is reconstructed as
 //! `paid - net` (fixed amounts, so the split sums to the cost exactly). When
 //! all shares are equal the expense is stored as an equal split, otherwise as
 //! a custom fixed split. Parsing and mapping are pure; `lib.rs` turns the
-//! result into one atomic creation change (group + members + expenses).
+//! result into one atomic batch of `expense.created` events in the existing
+//! group.
 
 use std::str::FromStr;
 
@@ -22,12 +23,14 @@ use chrono::NaiveDate;
 use uuid::Uuid;
 
 use crate::domain::{Expense, MoneySplit, Ratio, Split, SplitKind, SplitMode};
-use crate::validation::{SUPPORTED_CURRENCIES, is_whole_payment_unit};
+use crate::validation::{SUPPORTED_CURRENCIES, amount_too_large, is_whole_payment_unit};
 
 /// One expense row of the export.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SplitwiseRow {
-    /// Row number in the file (1-based, header = 1) for error messages.
+    /// Record number in the file (1-based, header = 1) for error messages.
+    /// Quoted fields may span physical lines, so this can differ from the
+    /// physical line number.
     pub line: usize,
     pub date: NaiveDate,
     pub description: String,
@@ -54,8 +57,8 @@ const HEADERS: [&[&str]; 2] = [
 
 /// Split `text` into CSV records, honoring `"…"` quoting (`""` escapes a
 /// quote; newlines inside quotes stay in the field). A leading UTF-8 BOM is
-/// stripped.
-fn parse_records(text: &str) -> Vec<Vec<String>> {
+/// stripped. An unterminated quote is an error, not a silently swallowed file.
+fn parse_records(text: &str) -> Result<Vec<Vec<String>>, String> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut records: Vec<Vec<String>> = Vec::new();
     let mut field = String::new();
@@ -88,22 +91,49 @@ fn parse_records(text: &str) -> Vec<Vec<String>> {
             field.push(c);
         }
     }
+    if in_quotes {
+        return Err("The file ends inside a quoted field (unterminated '\"').".to_string());
+    }
     if !field.is_empty() || !record.is_empty() {
         record.push(field);
         records.push(record);
     }
-    records
+    Ok(records)
+}
+
+/// Accept only plain decimal numbers (`-12.50`) — no exponents, separators or
+/// signs beyond a leading minus — so a financial import never silently
+/// reinterprets surprising input.
+fn is_plain_decimal(field: &str) -> bool {
+    let digits = field.strip_prefix('-').unwrap_or(field);
+    let mut parts = digits.splitn(2, '.');
+    let int = parts.next().unwrap_or("");
+    match parts.next() {
+        Some(frac) => {
+            !int.is_empty()
+                && int.bytes().all(|b| b.is_ascii_digit())
+                && !frac.is_empty()
+                && frac.bytes().all(|b| b.is_ascii_digit())
+        }
+        None => !int.is_empty() && int.bytes().all(|b| b.is_ascii_digit()),
+    }
 }
 
 fn parse_amount(field: &str, line: usize, what: &str) -> Result<BigDecimal, String> {
-    BigDecimal::from_str(field.trim())
+    let trimmed = field.trim();
+    if !is_plain_decimal(trimmed) {
+        return Err(format!(
+            "Row {line}: the {what} '{field}' is not a valid number."
+        ));
+    }
+    BigDecimal::from_str(trimmed)
         .map_err(|_| format!("Row {line}: the {what} '{field}' is not a valid number."))
 }
 
 /// Parse a Splitwise group export. Rows with an empty cost (the total row)
 /// and blank lines are skipped; everything else is validated.
 pub fn parse(text: &str) -> Result<SplitwiseExport, String> {
-    let records = parse_records(text);
+    let records = parse_records(text)?;
     let Some(header) = records.first() else {
         return Err("The file is empty.".to_string());
     };
@@ -128,7 +158,6 @@ pub fn parse(text: &str) -> Result<SplitwiseExport, String> {
     }
 
     let mut rows: Vec<SplitwiseRow> = Vec::new();
-    let mut currency: Option<String> = None;
     for (offset, record) in records.iter().enumerate().skip(1) {
         let line = offset + 1;
         if record.iter().all(|f| f.trim().is_empty()) {
@@ -143,30 +172,30 @@ pub fn parse(text: &str) -> Result<SplitwiseExport, String> {
         }
         let cost_field = record[3].trim();
         if cost_field.is_empty() {
-            // Total row ("Gesamtbilanz") or a payment row: not an expense.
+            // Total row ("Gesamtbilanz"): not an expense.
             continue;
         }
         let date = NaiveDate::parse_from_str(record[0].trim(), "%Y-%m-%d")
             .map_err(|_| format!("Row {line}: the date must look like 2026-12-26."))?;
         let cost = parse_amount(cost_field, line, "cost")?;
-        if cost <= 0 {
+        if cost == 0 {
+            // Zero-cost row (e.g. a recorded payment): not an expense.
+            continue;
+        }
+        if cost < 0 {
             return Err(format!("Row {line}: the cost must be a positive number."));
         }
+        if amount_too_large(&cost) {
+            return Err(format!("Row {line}: the cost is too large."));
+        }
+        // The per-row support check also enforces one currency per export:
+        // today only EUR is supported, so any other currency fails here.
         let row_currency = record[4].trim().to_string();
         if !SUPPORTED_CURRENCIES.contains(&row_currency.as_str()) {
             return Err(format!(
                 "Row {line}: unsupported currency '{row_currency}'. Only {} is supported.",
                 SUPPORTED_CURRENCIES.join(", ")
             ));
-        }
-        if let Some(currency) = &currency {
-            if *currency != row_currency {
-                return Err(format!(
-                    "Row {line}: the export mixes currencies ({currency} and {row_currency}); one currency per group is supported."
-                ));
-            }
-        } else {
-            currency = Some(row_currency.clone());
         }
         let mut nets = Vec::with_capacity(people.len());
         for (index, field) in record[5..].iter().enumerate() {
@@ -190,9 +219,16 @@ pub fn parse(text: &str) -> Result<SplitwiseExport, String> {
 
 impl SplitwiseExport {
     /// Build one expense per row. `column_member[c]` is the member ID for
-    /// people column `c` (columns with equal names share one member).
+    /// people column `c` — a purely positional mapping (column 1 →
+    /// `column_member[0]`, …), regardless of the column names.
     pub fn expenses(&self, group_id: Uuid, column_member: &[Uuid]) -> Result<Vec<Expense>, String> {
-        debug_assert_eq!(column_member.len(), self.people.len());
+        if column_member.len() != self.people.len() {
+            return Err(format!(
+                "The export lists {} people, but {} members were provided.",
+                self.people.len(),
+                column_member.len()
+            ));
+        }
         let mut expenses = Vec::with_capacity(self.rows.len());
         for row in &self.rows {
             expenses.push(self.expense(group_id, column_member, row)?);
@@ -241,10 +277,20 @@ impl SplitwiseExport {
             .map(|(i, net)| if i == payer { &row.cost - net } else { -net })
             .collect();
         // Splitwise nets sum to zero per row; absorb any rounding residual
-        // into the payer's share so the fixed shares sum to the cost exactly.
+        // into the payer's share so the shares sum to the cost exactly.
         let sum: BigDecimal = shares.iter().fold(BigDecimal::from(0), |a, b| a + b);
         let residual = &row.cost - sum;
         shares[payer] += &residual;
+        // A negative share means the row is inconsistent (nets don't match the
+        // cost): dropping it would make the stored splits sum to more than
+        // the cost, which replay validation would reject later.
+        if let Some((i, _)) = shares.iter().enumerate().find(|(_, s)| **s < 0) {
+            return Err(format!(
+                "{label}: the amount for {} is negative, so the row doesn't add up to the cost of {}.",
+                self.people[i],
+                row.cost.normalized()
+            ));
+        }
         // The payer may end up outside the split (share 0): the payer and
         // the split membership are independent in the domain model.
         let participants: Vec<usize> = shares
@@ -491,6 +537,74 @@ mod tests {
         assert_eq!(e.money.splits.len(), 1);
         assert_eq!(e.money.splits[0].member_id, members[4]);
         assert_eq!(e.money.split_mode, SplitMode::Equal);
+    }
+
+    #[test]
+    fn rejects_rows_whose_nets_do_not_add_up_to_the_cost() {
+        // Nets sum to zero, but not against the cost: the payer's share would
+        // go negative and the splits would no longer sum to the cost.
+        let csv = "Datum,Beschreibung,Kategorie,Kosten,Währung,Ana,Bo,Cy\n\
+                   2026-01-02,Dinner,Allgemein,10.00,EUR,15.00,-10.00,-5.00\n";
+        let export = parse(csv).unwrap();
+        let members = member_ids(&export);
+        let err = export
+            .expenses(Uuid::new_v4(), &members)
+            .expect_err("inconsistent row");
+        assert!(err.contains("doesn't add up to the cost"), "{err}");
+        assert!(err.contains("Ana"), "{err}");
+    }
+
+    #[test]
+    fn rejects_too_large_costs() {
+        let csv = "Datum,Beschreibung,Kategorie,Kosten,Währung,Ana,Bo\n\
+                   2026-01-02,Dinner,Allgemein,1000000000001.00,EUR,500000000000.50,-500000000000.50\n";
+        let err = parse(csv).expect_err("too large");
+        assert!(err.contains("Row 2") && err.contains("too large"), "{err}");
+    }
+
+    #[test]
+    fn skips_zero_cost_rows_like_the_total_row() {
+        let csv = "Datum,Beschreibung,Kategorie,Kosten,Währung,Ana,Bo\n\
+                   2026-01-02,payment,Allgemein,0.00,EUR,5.00,-5.00\n\
+                   2026-01-02,Dinner,Allgemein,10.00,EUR,5.00,-5.00\n";
+        let export = parse(csv).expect("parses");
+        assert_eq!(export.rows.len(), 1);
+        assert_eq!(export.rows[0].description, "Dinner");
+    }
+
+    #[test]
+    fn rejects_surprising_amount_grammar() {
+        for bad in ["1e2", "1_000", "+5", ".5", "5.", "0x10", "NaN"] {
+            let csv = format!(
+                "Datum,Beschreibung,Kategorie,Kosten,Währung,Ana,Bo\n2026-01-02,D,Allgemein,{bad},EUR,5.00,-5.00\n"
+            );
+            let err = parse(&csv).expect_err("grammar should be rejected");
+            assert!(err.contains("not a valid number"), "{bad}: {err}");
+        }
+        // Plain decimals, including negative nets, stay accepted.
+        let csv = "Datum,Beschreibung,Kategorie,Kosten,Währung,Ana,Bo\n\
+                   2026-01-02,D,Allgemein,10.00,EUR,-5.00,5.00\n";
+        parse(csv).expect("plain decimals parse");
+    }
+
+    #[test]
+    fn rejects_an_unterminated_quote() {
+        let csv = "Datum,Beschreibung,Kategorie,Kosten,Währung,Ana,Bo\n\
+                   2026-01-02,\"unterminated,Allgemein,10.00,EUR,5.00,-5.00\n";
+        let err = parse(csv).expect_err("unterminated quote");
+        assert!(err.contains("unterminated"), "{err}");
+    }
+
+    #[test]
+    fn expenses_rejects_a_mismatched_member_slice() {
+        let export = sample_export();
+        let err = export
+            .expenses(Uuid::new_v4(), &[Uuid::new_v4()])
+            .expect_err("too few members");
+        assert!(
+            err.contains("5 people, but 1 members were provided"),
+            "{err}"
+        );
     }
 
     #[test]

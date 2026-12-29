@@ -154,7 +154,7 @@ fn splitwise_csv_import_through_the_real_ui_adds_expenses_to_the_current_group()
     assert_eq!(app.get_sheet(), "ledger");
     click_button(&app, "Group settings");
     assert_eq!(app.get_page(), "group-settings");
-    click_button(&app, "Import Splitwise CSV");
+    click_button(&app, "Import a Splitwise CSV export");
     assert_eq!(app.get_sheet(), "import");
     assert!(labels(&app).iter().any(|l| l == "Import Splitwise CSV"));
 
@@ -176,6 +176,12 @@ fn splitwise_csv_import_through_the_real_ui_adds_expenses_to_the_current_group()
             .any(|l| l.contains("Imported 2 expenses into Base")),
         "import announcement toast: {ls:?}"
     );
+
+    // Reopening the sheet starts with a cleared path and no stale error.
+    click_button(&app, "Import a Splitwise CSV export");
+    assert_eq!(app.get_sheet(), "import");
+    assert_eq!(app.get_import_csv_path(), "");
+    assert_eq!(app.get_import_error(), "");
 
     // The expenses render on home, and survive a cold start from storage.
     dispatch(
@@ -220,7 +226,7 @@ fn splitwise_import_shows_inline_error_for_a_bad_file() {
     let chooser = app.get_group_chooser_label();
     click_button(&app, &chooser);
     click_button(&app, "Group settings");
-    click_button(&app, "Import Splitwise CSV");
+    click_button(&app, "Import a Splitwise CSV export");
     assert_eq!(app.get_sheet(), "import");
 
     // A missing file: the shell-side read error shows inline in the sheet and
@@ -257,7 +263,7 @@ fn splitwise_import_shows_inline_error_for_a_bad_file() {
     click_button(&app, "Import");
     let err = app.get_import_error();
     assert!(
-        err.contains("The export lists 3 people, but this group has 2 members"),
+        err.contains("The export lists 3 people, but this group has 2 active members"),
         "unexpected error: {err}"
     );
     assert_eq!(core.borrow().view().group.unwrap().expenses.len(), 0);

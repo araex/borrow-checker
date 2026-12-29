@@ -2137,6 +2137,24 @@ fn splitwise_import_rejects_invalid_csv_without_persisting() {
 }
 
 #[test]
+fn splitwise_import_rejects_an_export_without_expense_rows() {
+    let (harness, _creation) = setup_group_with_sample_people();
+    // Header and total row only — no expense rows.
+    let csv = "Datum,Beschreibung,Kategorie,Kosten,Währung,serafin,Nicholas Wright,Thomas Fitze,lukas.beyeler,Colin Berner\n\
+               \n\
+               2026-12-28,Gesamtbilanz, , ,EUR,315.80,-339.55,307.95,-288.80,4.60\n";
+    let effects = harness.raw(import_event(&harness, csv));
+    assert!(
+        persist_operations(effects).is_empty(),
+        "an empty import must not persist a change"
+    );
+    assert_eq!(
+        harness.view().import_error.as_deref(),
+        Some("The export contains no expense rows to import.")
+    );
+}
+
+#[test]
 fn splitwise_import_requires_matching_people_count() {
     let (harness, _creation) = setup_group_with_sample_people();
     // Two people in the export, five members in the group.
@@ -2146,6 +2164,24 @@ fn splitwise_import_requires_matching_people_count() {
     assert!(persist_operations(effects).is_empty());
     assert_eq!(
         harness.view().import_error.as_deref(),
-        Some("The export lists 2 people, but this group has 5 members. The numbers must match.")
+        Some(
+            "The export lists 2 people, but this group has 5 active members. The numbers must match."
+        )
+    );
+}
+
+#[test]
+fn splitwise_import_count_mismatch_names_active_members_with_singular() {
+    let (harness, _creation) = setup_group_with_sample_people();
+    // One person in the export, five active members in the group.
+    let csv = "Datum,Beschreibung,Kategorie,Kosten,Währung,Ana\n\
+               2026-01-02,Dinner,Allgemein,10.00,EUR,10.00\n";
+    let effects = harness.raw(import_event(&harness, csv));
+    assert!(persist_operations(effects).is_empty());
+    assert_eq!(
+        harness.view().import_error.as_deref(),
+        Some(
+            "The export lists 1 person, but this group has 5 active members. The numbers must match."
+        )
     );
 }
