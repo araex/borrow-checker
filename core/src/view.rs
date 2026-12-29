@@ -482,6 +482,10 @@ pub struct ViewModel {
     /// True while open expense conflicts block pushing (resolve-before-push).
     #[serde(default)]
     pub sync_blocked: bool,
+    /// True while a sync attempt is computing (between `Event::Sync` and its
+    /// `Event::Synced` report); the sync button's arrow spins.
+    #[serde(default)]
+    pub syncing: bool,
     pub error: Option<String>,
     /// Inline Splitwise CSV import error shown in the import sheet.
     #[serde(default)]
@@ -2201,6 +2205,7 @@ pub fn build(model: &Model) -> ViewModel {
             .pending_sync
             .max(if model.session.unsynced_local { 1 } else { 0 }),
         sync_blocked: !model.disputes.is_empty(),
+        syncing: model.session.syncing,
         setup: BackendSetupVm {
             backend: model.session.setup_backend.clone(),
             remote_url: model.session.setup_remote_url.clone(),

@@ -56,6 +56,7 @@ sign), and tabs Expenses / Balances / Activity.
 |---|---|
 | Loading | Spinner. On failure: keep the last good view and show Retry. Empty is not the same as failed. |
 | Unsynced changes | Attention dot on the sync button (count in its accessibility label); "Pending" tag on history rows |
+| Sync in progress | The sync button's arrow spins while the sync is computing |
 | Error | Banner with the message; dismissible; screen still works |
 | Dispute open | Header shows "balances hidden" note instead of the amount; banner above the list; Balances tab shows a warning card with Review conflict. Other groups still work; settle-up is blocked for this group |
 | All settled | "All settled" |

@@ -8263,6 +8263,46 @@ mod tests {
     }
 
     #[test]
+    fn syncing_is_projected_while_a_sync_attempt_is_in_flight() {
+        let core = setup_two_members();
+        assert!(!core.view().syncing);
+
+        // The Sync event flips the flag before the shell runs storage.sync().
+        let effects = core.process_event(Event::Sync);
+        let attempt_id = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Sync(op) => Some(op.operation.attempt_id),
+                _ => None,
+            })
+            .expect("sync emits one Sync effect");
+        assert!(core.view().syncing);
+
+        // A second Sync while one is in flight is ignored.
+        let effects = core.process_event(Event::Sync);
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Sync(_))),
+            "a sync already in flight is not restarted"
+        );
+        assert!(core.view().syncing);
+
+        // The report clears it, success or failure alike.
+        core.process_event(Event::Synced {
+            attempt_id,
+            integrated: 0,
+            pushed: true,
+            pending: Vec::new(),
+            version: 1,
+            model: None,
+            conflicts: 0,
+            error: None,
+        });
+        assert!(!core.view().syncing);
+    }
+
+    #[test]
     fn backend_setup_roundtrip() {
         let core = core();
         let effects = core.process_event(Event::EnterBackendSetup);

@@ -828,6 +828,7 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
     }
     ui.set_page(ss(page));
     ui.set_pending(i32::try_from(vm.pending).unwrap_or(i32::MAX));
+    ui.set_syncing(vm.syncing);
     ui.set_setup_backend(ss(if vm.setup.backend.is_empty() {
         "git"
     } else {
@@ -1843,9 +1844,10 @@ fn dispatch_backend(
     if screen_before != screen_after {
         tracing::debug!(from = ?screen_before, to = ?screen_after, "screen changed");
     }
-    // Emit an in-flight group read before executing its effect. Storage is
-    // synchronous in this MVP, but the UI still receives the loading state
-    // rather than only the completed success/failure state.
+    // Emit an in-flight read (group load, save, sync) before executing its
+    // effect. Storage is synchronous in this MVP, but the UI still receives
+    // the in-progress state — e.g. the spinning sync arrow — rather than
+    // only the completed success/failure state.
     let in_flight = core.borrow().view();
     if projects_in_flight_view(&in_flight) {
         push_view(ui, &in_flight, last_form_context);
@@ -2418,7 +2420,7 @@ fn update_add_person_search(ui: &AppWindow, text: &str) {
 }
 
 fn projects_in_flight_view(vm: &ViewModel) -> bool {
-    vm.loading_group || matches!(vm.save_state, SaveState::Saving { .. })
+    vm.loading_group || vm.syncing || matches!(vm.save_state, SaveState::Saving { .. })
 }
 
 fn recovery_matches_ui(ui: &AppWindow, vm: &ViewModel) -> bool {
@@ -4291,5 +4293,58 @@ mod tests {
         vm.save_state = SaveState::Idle;
         vm.loading_group = true;
         assert!(projects_in_flight_view(&vm));
+    }
+
+    #[test]
+    fn syncing_is_projected_before_sync_effects() {
+        let core = Core::new_with(BorrowChecker, borrowchecker_core::Model::default());
+        let mut vm = core.view();
+        assert!(!vm.syncing);
+        assert!(!projects_in_flight_view(&vm));
+        vm.syncing = true;
+        assert!(projects_in_flight_view(&vm));
+    }
+
+    #[test]
+    fn sync_event_sets_the_ui_syncing_flag_until_the_report_arrives() {
+        use i_slint_backend_testing::init_no_event_loop;
+        init_no_event_loop();
+        let app = AppWindow::new().unwrap();
+        let core = testing::core_with(borrowchecker_core::Model::default());
+        // No backend open: the core still tracks the sync attempt, and the
+        // shell repaints the in-flight (syncing) view like the with-backend
+        // path does before running the blocking storage sync.
+        let storage: SharedStorage = Rc::new(RefCell::new(None));
+        let context = testing::form_context();
+        // Capture the attempt id the core assigns to the Sync event.
+        let effects = core.borrow().process_event(Event::Sync);
+        let attempt_id = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Sync(op) => Some(op.operation.attempt_id),
+                _ => None,
+            })
+            .expect("sync emits one Sync effect");
+        // A second Sync while one is in flight is ignored by the core, but
+        // the dispatch path still repaints the in-flight view.
+        testing::dispatch(&app, &core, &storage, Event::Sync, context.as_ref());
+        assert!(app.get_syncing());
+        testing::dispatch(
+            &app,
+            &core,
+            &storage,
+            Event::Synced {
+                attempt_id,
+                integrated: 0,
+                pushed: false,
+                pending: Vec::new(),
+                version: 0,
+                model: None,
+                conflicts: 0,
+                error: None,
+            },
+            context.as_ref(),
+        );
+        assert!(!app.get_syncing());
     }
 }
