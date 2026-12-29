@@ -138,10 +138,20 @@ fn scan_button_follows_capture_availability() {
     let _source = SourceGuard;
     init_no_event_loop();
 
-    // No capture backend on the host without an installed frame source.
+    // Desktop test hosts (macOS/Linux) compile in a capture backend, so the
+    // button shows without any installed frame source: capture_available()
+    // is a compile-time platform property, and hardware presence is checked
+    // when a session starts (failing fast with a clear error when no camera
+    // exists), not when the button is rendered.
     let app = ScanApp::new();
-    assert!(!app.app.get_scan_available());
+    assert!(
+        scan::capture_available(),
+        "desktop hosts have a capture backend"
+    );
+    assert!(app.app.get_scan_available());
 
+    // An installed frame source drives sessions; it does not change button
+    // visibility on hosts that already have a backend.
     scan::install_test_frame_source(Box::new(FakeSource {
         frames: VecDeque::new(),
         delay: Duration::from_millis(10),

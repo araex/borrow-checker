@@ -309,6 +309,11 @@ pub(super) fn fixture(name: &str) -> AppWindow {
     let value: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     let initial_sheet = text(&value, "sheet");
     let app = AppWindow::new().unwrap();
+    // The scan button's visibility comes from the real capture gate, so
+    // captures show what the app actually renders on this host (a desktop
+    // capture backend exists on macOS/Linux; none on other platforms)
+    // instead of a fixture-forced value.
+    app.set_scan_available(borrowchecker_slint::scan::capture_available());
 
     macro_rules! string_property {
         ($key:literal, $setter:ident) => {
@@ -752,7 +757,6 @@ pub(super) fn fixture(name: &str) -> AppWindow {
         let payload = borrowchecker_slint::invitation::encode_invitation(&app_state)
             .expect("fixture scan payload");
         let frame = borrowchecker_slint::scan::render_qr_gray_for_test(&payload, 6);
-        app.set_scan_available(true);
         app.set_scan_status(text(scan, "status"));
         if boolean(scan, "active") {
             app.set_scan_frame(borrowchecker_slint::testing::scan_frame_image(&frame));

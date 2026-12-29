@@ -5,8 +5,8 @@
 //! camera frames, [`decode_qr_payload`] finds a QR code in a frame, and
 //! [`run_scan_loop`] drives the capture→decode loop on a worker thread,
 //! reporting [`ScanEvent`]s through a sink. The platform camera lives behind
-//! the [`FrameSource`] trait (`scan/camera_android.rs` on Android; desktop
-//! capture is a follow-up). The decoded payload bytes go to
+//! the [`FrameSource`] trait (`scan/camera_android.rs` on Android,
+//! `scan/camera_desktop.rs` on macOS and Linux). The decoded payload bytes go to
 //! [`crate::invitation::decode_invitation`], which returns the same
 //! `BackendConfig` the setup form produces.
 //!
@@ -19,6 +19,8 @@ use std::time::{Duration, Instant};
 
 #[cfg(target_os = "android")]
 mod camera_android;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod camera_desktop;
 
 /// How often a frame is run through the QR decoder. Capture runs faster;
 /// decoding is the expensive step.
@@ -231,29 +233,47 @@ fn platform_frame_source(
 
 #[cfg(not(target_os = "android"))]
 fn platform_frame_source(
-    _sink: &dyn Fn(ScanEvent),
-    _stop: &AtomicBool,
+    sink: &dyn Fn(ScanEvent),
+    stop: &AtomicBool,
 ) -> Result<Option<Box<dyn FrameSource>>, String> {
     #[cfg(debug_assertions)]
     if let Some(source) = test_frame_source() {
         return Ok(Some(source));
     }
-    Err("QR scanning is not available on this platform yet.".to_string())
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        camera_desktop::open_with_permission(sink, stop)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (sink, stop);
+        Err("QR scanning is not available on this platform yet.".to_string())
+    }
 }
 
 /// Would a scan session have a camera to use right now? Drives the scan
-/// button's visibility: true on Android, and on debug builds also when a test
-/// frame source is installed (so host UI tests can exercise the scan flow).
+/// button's visibility: true where a capture backend is compiled in
+/// (Android, macOS, Linux), and on debug builds of other platforms also
+/// when a test frame source is installed (so host UI tests can exercise the
+/// scan flow). Hardware presence is checked when a session starts, not
+/// here — the button stays visible on camera-less machines and the session
+/// fails fast with a clear error, like on Android.
 pub fn capture_available() -> bool {
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "macos", target_os = "linux"))]
     {
         true
     }
-    #[cfg(all(not(target_os = "android"), debug_assertions))]
+    #[cfg(all(
+        not(any(target_os = "android", target_os = "macos", target_os = "linux")),
+        debug_assertions
+    ))]
     {
         TEST_SOURCE.lock().unwrap().is_some()
     }
-    #[cfg(all(not(target_os = "android"), not(debug_assertions)))]
+    #[cfg(all(
+        not(any(target_os = "android", target_os = "macos", target_os = "linux")),
+        not(debug_assertions)
+    ))]
     {
         false
     }
