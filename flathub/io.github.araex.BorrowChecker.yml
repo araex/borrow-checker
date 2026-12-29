@@ -22,6 +22,7 @@ finish-args:
   - --socket=fallback-x11
   - --share=ipc
   - --share=network         # git sync: pull/push over HTTPS or SSH to any git server
+  - --talk-name=org.freedesktop.secrets  # OS secret store (Secret Service) for git credentials
   - --device=dri            # femtovg renders via OpenGL
   # Reserved for git-over-SSH sync via the host ssh-agent. The app does not use
   # the agent yet (key-file auth today); HTTPS-token remotes need no extra access.

@@ -39,6 +39,21 @@ rqrr = { version = "0.11", default-features = false }
 # (technology-decisions.md R6). Blocking calls run on the dispatch path like
 # the existing git sync; async fetch is follow-up work.
 ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
+# OS secret store for git credentials (secret_store.rs). keyring-core is pure
+# Rust and compiles on every target; the platform store crates are target-gated
+# below so Android never sees the desktop ones (and vice versa). All are from
+# the keyring-rs ecosystem's stable store crates (the 5.0 umbrella crate is
+# still alpha, so the stores are depended on directly).
+keyring-core = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# macOS Keychain (login keychain) credential store.
+apple-native-keyring-store = { version = "1", features = ["keychain"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# freedesktop Secret Service over D-Bus, pure-Rust zbus (no C libdbus).
+# crypto-rust: pure-Rust session crypto (no OpenSSL C dependency).
+zbus-secret-service-keyring-store = { version = "2", features = ["crypto-rust"] }
 
 # Desktop: winit + femtovg. Android: the android-activity backend with the
 # SOFTWARE renderer — the skia renderer's bindgen build is broken with the
@@ -69,6 +84,11 @@ slint = { version = "=1.19.1", default-features = false, features = [
 ndk-sys = "0.6"
 # JNI for the runtime camera-permission check/request on the NativeActivity.
 jni = "0.21"
+# Android Keystore-backed credential store (SharedPreferences ciphertext +
+# Keystore key, via framework JNI calls — no app Java code needed).
+# Constructed from an owned AndroidContext built on the NativeActivity, so
+# ndk-context initialization is not required (secret_store.rs).
+android-native-keyring-store = "2"
 
 [dev-dependencies]
 # Internal Slint crate, pinned to the exact runtime/compiler version so

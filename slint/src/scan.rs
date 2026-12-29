@@ -208,12 +208,12 @@ pub fn start_platform_scan(
     })
 }
 
-/// Capture the app's VM and activity pointers for the camera's JNI calls.
-/// Android only; called from `android_main` before the Slint backend init
-/// consumes the app handle.
+/// Capture the app's VM and activity pointers for JNI calls (camera
+/// permission, Android Keystore secret store). Android only; called from
+/// `android_main` before the Slint backend init consumes the app handle.
 #[cfg(target_os = "android")]
 pub fn init_android(app: &slint::android::AndroidApp) {
-    camera_android::init_app(app.vm_as_ptr(), app.activity_as_ptr());
+    crate::android_jni::init_app(app.vm_as_ptr(), app.activity_as_ptr());
 }
 
 #[cfg(target_os = "android")]

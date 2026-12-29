@@ -11,6 +11,10 @@ pub mod invitation;
 mod logging;
 mod persist;
 pub mod scan;
+pub mod secret_store;
+
+#[cfg(target_os = "android")]
+mod android_jni;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -623,6 +627,23 @@ fn sync_management_form_context(ui: &AppWindow, vm: &ViewModel, context: &RefCel
         ui.set_add_person_search(ss(""));
         update_add_person_name(ui, vm, "");
     }
+}
+
+/// Show the file-fallback warning banner when git credentials rest in the
+/// app-state file because no OS secret store is available. Hidden when an
+/// OS store is in use or no git credentials are stored at all.
+fn refresh_secret_store_warning(ui: &AppWindow) {
+    let warning = match secret_store::global().warning() {
+        Some(warning) => {
+            let has_file_credentials = match config::read_app_state() {
+                Some(config::BackendConfig::Git(git)) => !git.credentials.is_empty(),
+                _ => false,
+            };
+            if has_file_credentials { warning } else { "" }
+        }
+        None => "",
+    };
+    ui.set_secret_store_warning(ss(warning));
 }
 
 /// Refresh the storage-settings invite card from the saved app-state:
@@ -1373,6 +1394,7 @@ fn open_parsed_backend(
             seed_pending_indication(&mut model, &pending);
             *core.borrow_mut() = Core::new_with(BorrowChecker, model);
             *last_form_context.borrow_mut() = FormContext::initial();
+            refresh_secret_store_warning(ui);
             dispatch(ui, core, shared, Event::LoadHistory, last_form_context);
         }
         Err(error) => {
@@ -3415,6 +3437,11 @@ pub fn run() {
     if let Err(error) = config::initialize_credential_home() {
         tracing::error!("failed to initialize the credential home: {error}");
     }
+    // Once at startup, before the first app-state read: move any legacy
+    // inline (plaintext) git credentials into the OS secret store.
+    if let Err(error) = config::migrate_app_state() {
+        tracing::warn!("credential migration failed: {error}");
+    }
     let ui = AppWindow::new().expect("failed to create the Slint window");
     ui.set_initial_loading(true);
     // The invite card on the storage-settings page reflects the saved
@@ -3467,6 +3494,7 @@ pub fn run() {
     };
     let core: SharedCore = Rc::new(RefCell::new(Core::new_with(BorrowChecker, model)));
     let last_form_context = Rc::new(RefCell::new(FormContext::initial()));
+    refresh_secret_store_warning(&ui);
 
     if needs_setup {
         dispatch(
