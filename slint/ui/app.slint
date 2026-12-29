@@ -1833,6 +1833,9 @@ export component AppWindow inherits Window {
     in-out property <string> editor-split-custom-label: "Paid by Ana and split custom";
     in-out property <string> editor-split-remainder-label: "Paid by Ana and split remainder";
     in-out property <string> form-payer-id: "";
+    in-out property <string> selected-member-id: "";
+    // "You" only when the payer is the selected identity of this group.
+    out property <string> payer-display: root.form-payer-id != "" && root.form-payer-id == root.selected-member-id ? "You" : root.form-payer;
     in-out property <[ParticipantItem]> payer-options: [];
     in-out property <string> editing-version: "";
     in-out property <bool> editing: false;
@@ -3252,35 +3255,41 @@ export component AppWindow inherits Window {
                             spacing: Metrics.s2;
                             accessible-role: groupbox;
                             accessible-label: root.editor-split-accessible-label;
-                            HorizontalLayout {
-                                spacing: Metrics.s2;
-                                Body { text: "Paid by"; horizontal-stretch: 0; vertical-alignment: center; }
-                                payer-button := Btn {
-                                    text: root.form-payer;
-                                    trailing-icon: "caret";
-                                    chip: true;
+                            FlexboxLayout {
+                                flex-wrap: wrap;
+                                spacing-horizontal: Metrics.s2;
+                                spacing-vertical: Metrics.s2;
+                                HorizontalLayout {
                                     horizontal-stretch: 0;
-                                    accessible-label: root.payer-button-label;
-                                    focus-id: "payer";
-                                    requested-focus-id: root.focus-target;
-                                    focus-generation: root.focus-generation;
-                                    clicked => { root.record-event("open_payer"); root.show-sheet("payer", "payer"); root.open-payer(); }
+                                    spacing: Metrics.s2;
+                                    Body { text: "Paid by"; horizontal-stretch: 0; vertical-alignment: center; }
+                                    payer-button := Btn {
+                                        text: root.payer-display;
+                                        trailing-icon: "caret";
+                                        chip: true;
+                                        horizontal-stretch: 0;
+                                        accessible-label: root.payer-button-label;
+                                        focus-id: "payer";
+                                        requested-focus-id: root.focus-target;
+                                        focus-generation: root.focus-generation;
+                                        clicked => { root.record-event("open_payer"); root.show-sheet("payer", "payer"); root.open-payer(); }
+                                    }
                                 }
-                            }
-                            HorizontalLayout {
-                                alignment: start;
-                                spacing: Metrics.s2;
-                                Body { text: "and split"; horizontal-stretch: 0; vertical-alignment: center; }
-                                mode-button := Btn {
-                                    text: root.split-mode == "equal" ? "equally" : root.split-mode == "remainder" ? "remainder" : "custom";
-                                    trailing-icon: "caret";
-                                    chip: true;
+                                HorizontalLayout {
                                     horizontal-stretch: 0;
-                                    accessible-label: root.split-mode-button-label;
-                                    focus-id: "mode";
-                                    requested-focus-id: root.focus-target;
-                                    focus-generation: root.focus-generation;
-                                    clicked => { root.record-event("open_mode"); root.show-sheet("mode", "mode"); root.open-mode(); }
+                                    spacing: Metrics.s2;
+                                    Body { text: "and split"; horizontal-stretch: 0; vertical-alignment: center; }
+                                    mode-button := Btn {
+                                        text: root.split-mode == "equal" ? "equally" : root.split-mode == "remainder" ? "remainder" : "custom";
+                                        trailing-icon: "caret";
+                                        chip: true;
+                                        horizontal-stretch: 0;
+                                        accessible-label: root.split-mode-button-label;
+                                        focus-id: "mode";
+                                        requested-focus-id: root.focus-target;
+                                        focus-generation: root.focus-generation;
+                                        clicked => { root.record-event("open_mode"); root.show-sheet("mode", "mode"); root.open-mode(); }
+                                    }
                                 }
                             }
                         }
