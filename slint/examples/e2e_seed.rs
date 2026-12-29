@@ -200,14 +200,16 @@ fn build_seed(storage: &JsonFile) -> Result<(), String> {
             "group_id": TRIP,
             "description": "Lunch",
             "paid_by": ANA,
-            "amount": "12",
             "currency": "EUR",
             "datetime": "2026-12-25T12:53:00Z",
-            "splits": [
-                {"fraction": {"numerator": "1", "denominator": "2"}, "kind": "ratio", "member_id": ANA},
-                {"fraction": {"numerator": "1", "denominator": "2"}, "kind": "ratio", "member_id": BO},
-            ],
-            "split_mode": "equal",
+            "money": {
+                "amount": "12",
+                "split_mode": "equal",
+                "splits": [
+                    {"fraction": {"numerator": "1", "denominator": "2"}, "kind": "ratio", "member_id": ANA},
+                    {"fraction": {"numerator": "1", "denominator": "2"}, "kind": "ratio", "member_id": BO},
+                ],
+            },
         }
     });
     let change_lunch = Change {
