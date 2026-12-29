@@ -674,6 +674,118 @@ fn refresh_has_storage(ui: &AppWindow) {
     ui.set_has_storage(config::read_app_state().is_some());
 }
 
+/// Project a staged Splitwise import into the sheet: the mapping rows, the
+/// member-picker options, the heading and the confirm label. When a staged
+/// export appears while the sheet is on the path step, move it to the
+/// mapping step.
+fn push_import_preview(ui: &AppWindow, vm: &ViewModel) {
+    let sheet = ui.get_sheet().to_string();
+    let preview = vm.import_preview.as_ref();
+    let active_members: Vec<&MemberVm> =
+        vm.members.iter().filter(|member| !member.removed).collect();
+
+    // Heading depends on which import step the sheet is on. A freshly staged
+    // export moves the sheet from the path step to the mapping step below, so
+    // compute the title from the step the sheet will be on.
+    let target_sheet = if sheet == "import" && preview.is_some() {
+        "import-map"
+    } else {
+        sheet.as_str()
+    };
+    let pick_title = preview
+        .and_then(|p| p.editing_row)
+        .and_then(|row| preview.and_then(|p| p.rows.get(row)))
+        .map(|row| format!("\"{}\" is…", row.csv_name))
+        .unwrap_or_default();
+    ui.set_import_pick_title(ss(pick_title.clone()));
+    ui.set_import_title(ss(match target_sheet {
+        "import-map" => "Match people".to_string(),
+        "import-pick" => pick_title,
+        _ => "Import Splitwise CSV".to_string(),
+    }));
+
+    match preview {
+        Some(preview) => {
+            ui.set_import_count_label(ss(format!(
+                "Import {} expense{}",
+                preview.expense_count,
+                if preview.expense_count == 1 { "" } else { "s" }
+            )));
+            ui.set_import_all_assigned(preview.rows.iter().all(|row| row.assigned));
+            ui.set_import_map_rows(mrc(preview
+                .rows
+                .iter()
+                .map(|row| {
+                    let member = row.member_id.and_then(|id| {
+                        active_members
+                            .iter()
+                            .find(|member| member.id == id)
+                            .copied()
+                    });
+                    let member_name = member
+                        .map(|member| member.display_name.clone())
+                        .unwrap_or_default();
+                    ImportMapRow {
+                        index: i32::try_from(row.column.saturating_sub(1)).unwrap_or(0),
+                        column: ss(format!("#{}", row.column)),
+                        csv_name: ss(row.csv_name.clone()),
+                        member_name: ss(member_name.clone()),
+                        initial: ss(initial(&member_name)),
+                        avatar_color: member
+                            .map(|member| avatar_color(member.color_index))
+                            .unwrap_or_else(|| avatar_color(0)),
+                        assigned: row.assigned,
+                        accessible_label: ss(if row.assigned {
+                            format!("Column {}: {} is {}", row.column, row.csv_name, member_name)
+                        } else {
+                            format!("Column {}: {} — choose member", row.column, row.csv_name)
+                        }),
+                    }
+                })
+                .collect()));
+            let editing = preview.editing_row;
+            ui.set_import_pick_options(mrc(active_members
+                .iter()
+                .map(|member| {
+                    let taken = preview
+                        .rows
+                        .iter()
+                        .enumerate()
+                        .any(|(i, row)| Some(i) != editing && row.member_id == Some(member.id));
+                    let selected = editing.is_some_and(|row| {
+                        preview.rows.get(row).and_then(|row| row.member_id) == Some(member.id)
+                    });
+                    let csv_name = editing
+                        .and_then(|row| preview.rows.get(row))
+                        .map(|row| row.csv_name.clone())
+                        .unwrap_or_default();
+                    let mut item = participant_item(
+                        member.id,
+                        &member.display_name,
+                        selected,
+                        member.color_index,
+                    );
+                    item.valid = !taken;
+                    item.accessible_label =
+                        ss(format!("Match {} to {}", csv_name, member.display_name));
+                    item
+                })
+                .collect()));
+            // A freshly staged export moves the sheet from the path step to
+            // the mapping step.
+            if sheet == "import" {
+                ui.set_sheet(ss("import-map"));
+            }
+        }
+        None => {
+            ui.set_import_map_rows(mrc(Vec::new()));
+            ui.set_import_pick_options(mrc(Vec::new()));
+            ui.set_import_all_assigned(false);
+            ui.set_import_count_label(ss("Import"));
+        }
+    }
+}
+
 fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormContext>) {
     let verified_group_id = vm
         .group
@@ -730,6 +842,7 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
         .clone()
         .or_else(|| vm.import_error.clone());
     ui.set_import_error(ss(import_error.unwrap_or_default()));
+    push_import_preview(ui, vm);
     ui.set_error_retry_visible(vm.recovery_action.is_some());
     ui.set_save_pending(matches!(vm.save_state, SaveState::Saving { .. }));
     ui.set_write_locked(vm.save_state != SaveState::Idle || vm.loading_group);
@@ -1164,7 +1277,12 @@ fn complete_management_ui(ui: &AppWindow, completion: &ManagementOutcomeVm) -> O
             ui.set_new_group_person_match_label(ss(""));
             Some("group-chooser".to_string())
         }
-        ManagementOperationKind::ImportSplitwise if ui.get_sheet() == "import" => {
+        ManagementOperationKind::ImportSplitwise
+            if matches!(
+                ui.get_sheet().as_str(),
+                "import" | "import-map" | "import-pick"
+            ) =>
+        {
             // The import landed: close the import sheet and clear its inputs.
             // No navigation and no focus change — the settings page stays
             // put. Guarded on the sheet so a sheet opened after the submit
@@ -1172,6 +1290,8 @@ fn complete_management_ui(ui: &AppWindow, completion: &ManagementOutcomeVm) -> O
             ui.set_sheet(ss(""));
             ui.set_import_csv_path(ss(""));
             ui.set_import_error(ss(""));
+            ui.set_import_map_rows(mrc(Vec::new()));
+            ui.set_import_pick_options(mrc(Vec::new()));
             None
         }
         ManagementOperationKind::RenameGroup if settings_target => {
@@ -2942,7 +3062,7 @@ fn wire_callbacks(
                         &ui,
                         &core,
                         &storage,
-                        Event::ImportSplitwiseCsv { group_id, csv },
+                        Event::PrepareSplitwiseImport { group_id, csv },
                         last_form_context.as_ref(),
                     );
                 }
@@ -2952,6 +3072,77 @@ fn wire_callbacks(
                     last_form_context.borrow_mut().import_file_error = Some(error);
                     let vm = core.borrow().view();
                     push_view(&ui, &vm, last_form_context.as_ref());
+                }
+            }
+        });
+    }
+    {
+        // Tapping a mapping row opens the member picker for that column.
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_import_map_row_tapped(move |index| {
+            if let Some(ui) = ui_handle.upgrade() {
+                ui.set_sheet(ss("import-pick"));
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::ImportMapRowTapped {
+                        row: usize::try_from(index).unwrap_or(0),
+                    },
+                    last_form_context.as_ref(),
+                );
+            }
+        });
+    }
+    {
+        // Picking a member assigns it to the column being mapped and returns
+        // to the mapping list.
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_import_pick_selected(move |id| {
+            let Some(ui) = ui_handle.upgrade() else {
+                return;
+            };
+            let Ok(member_id) = Uuid::parse_str(&id) else {
+                return;
+            };
+            ui.set_sheet(ss("import-map"));
+            dispatch(
+                &ui,
+                &core,
+                &storage,
+                Event::ImportMappingSelected { member_id },
+                last_form_context.as_ref(),
+            );
+        });
+    }
+    {
+        // Confirming the mapping lands the import in the current group.
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_import_confirmed(move || {
+            if let Some(ui) = ui_handle.upgrade() {
+                let group_id = core
+                    .borrow()
+                    .view()
+                    .import_preview
+                    .as_ref()
+                    .map(|preview| preview.group_id);
+                if let Some(group_id) = group_id {
+                    dispatch(
+                        &ui,
+                        &core,
+                        &storage,
+                        Event::ImportSplitwiseCsv { group_id },
+                        last_form_context.as_ref(),
+                    );
                 }
             }
         });
@@ -3368,6 +3559,16 @@ fn wire_callbacks(
                         &core,
                         &storage,
                         Event::DismissSettlementPlan,
+                        last_form_context.as_ref(),
+                    );
+                }
+                // Closing any import sheet discards the staged export/mapping.
+                if ui.get_sheet().as_str().starts_with("import") {
+                    dispatch(
+                        &ui,
+                        &core,
+                        &storage,
+                        Event::DismissImportError,
                         last_form_context.as_ref(),
                     );
                 }

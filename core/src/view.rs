@@ -447,6 +447,29 @@ pub struct BackendSetupVm {
     pub busy: bool,
 }
 
+/// One row of the Splitwise import mapping list: an export person column and
+/// the member currently assigned to it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImportMapRowVm {
+    /// 1-based column number in the export.
+    pub column: usize,
+    pub csv_name: String,
+    pub member_id: Option<Uuid>,
+    pub member_name: String,
+    pub assigned: bool,
+}
+
+/// The staged Splitwise import shown in the mapping sheet.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImportPreviewVm {
+    pub group_id: Uuid,
+    pub expense_count: usize,
+    pub currency: String,
+    /// The column currently being mapped in the picker, if any.
+    pub editing_row: Option<usize>,
+    pub rows: Vec<ImportMapRowVm>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ViewModel {
     pub screen: Screen,
@@ -460,6 +483,10 @@ pub struct ViewModel {
     /// Inline Splitwise CSV import error shown in the import sheet.
     #[serde(default)]
     pub import_error: Option<String>,
+    /// A Splitwise export staged for the name-mapping step, projected for
+    /// the import sheet (None when no import is being prepared).
+    #[serde(default)]
+    pub import_preview: Option<ImportPreviewVm>,
     pub load_error: Option<String>,
     #[serde(default)]
     pub sync_error: Option<String>,
@@ -2181,6 +2208,39 @@ pub fn build(model: &Model) -> ViewModel {
         },
         error: model.session.error.clone(),
         import_error: model.session.import_error.clone(),
+        import_preview: model.session.pending_import.as_ref().map(|pending| {
+            let rows = pending
+                .export
+                .people
+                .iter()
+                .enumerate()
+                .map(|(i, csv_name)| {
+                    let member_id = pending.mapping.get(i).copied().flatten();
+                    let member_name = member_id
+                        .map(|id| model.member_name(id))
+                        .unwrap_or_default();
+                    ImportMapRowVm {
+                        column: i + 1,
+                        csv_name: csv_name.clone(),
+                        member_id,
+                        assigned: member_id.is_some(),
+                        member_name,
+                    }
+                })
+                .collect();
+            ImportPreviewVm {
+                group_id: pending.group_id,
+                expense_count: pending.export.rows.len(),
+                currency: pending
+                    .export
+                    .rows
+                    .first()
+                    .map(|row| row.currency.clone())
+                    .unwrap_or_default(),
+                editing_row: pending.editing_row,
+                rows,
+            }
+        }),
         load_error: model.session.load_error.clone(),
         sync_error: model.session.sync_error.clone(),
         group_load_error: model.session.failed_group.map(|group_id| {

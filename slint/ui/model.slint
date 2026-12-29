@@ -69,6 +69,17 @@ export struct DisputeItem {
     selected_is_deleted: bool,
 }
 
+export struct ImportMapRow {
+    index: int,
+    column: string,
+    csv-name: string,
+    member-name: string,
+    initial: string,
+    avatar-color: color,
+    assigned: bool,
+    accessible-label: string,
+}
+
 export struct ParticipantItem {
     id: string,
     name: string,

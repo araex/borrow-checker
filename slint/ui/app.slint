@@ -1,8 +1,9 @@
 import { Colors, Metrics } from "theme.slint";
 import {
     ActivityItem, BalanceItem, ChoiceItem, CustomShareItem, DisputeItem,
-    EntityItem, ExpenseItem, HeaderLineItem, LedgerItem, NewGroupParticipantItem, ParticipantItem,
-    SettlementPlanErrorItem, SettlementTransferItem, SettingsMemberItem, StagedPersonItem
+    EntityItem, ExpenseItem, HeaderLineItem, ImportMapRow, LedgerItem, NewGroupParticipantItem,
+    ParticipantItem, SettlementPlanErrorItem, SettlementTransferItem, SettingsMemberItem,
+    StagedPersonItem
 } from "model.slint";
 
 // Focus rings are a keyboard affordance: they appear once the user navigates or
@@ -1214,6 +1215,12 @@ component BottomSheet inherits Rectangle {
     in property <bool> settlement-plan-proven: false;
     in-out property <string> import-csv-path: "";
     in property <string> import-error: "";
+    in property <string> import-title: "Import Splitwise CSV";
+    in property <string> import-pick-title: "";
+    in property <[ImportMapRow]> import-map-rows: [];
+    in property <[ParticipantItem]> import-pick-options: [];
+    in property <string> import-count-label: "Import";
+    in property <bool> import-all-assigned: false;
     out property <bool> management-sheet: root.kind == "ledger" || root.kind == "member" || root.kind == "add-member";
     out property <bool> recovery-matches: root.kind == "member" ? root.recovery-operation-kind == "RemoveMember" && root.recovery-target-id == root.group-id && root.recovery-entity-id == root.member.id : root.kind == "add-member" ? root.recovery-target-id == root.group-id && (root.recovery-operation-kind == "AddMember" || (root.recovery-operation-kind == "AddPersonToGroup" && root.add-person-group-id == root.group-id)) : false;
     in property <length> safe-left;
@@ -1245,9 +1252,12 @@ component BottomSheet inherits Rectangle {
     callback dismiss-settlement-plan();
     callback import-csv-path-changed(text: string);
     callback import-csv-submitted(path: string);
+    callback import-map-row-tapped(index: int);
+    callback import-pick-selected(id: string);
+    callback import-confirmed();
     background: Colors.scrim;
     accessible-role: groupbox;
-    accessible-label: root.kind == "payer" ? "Choose payer" : root.kind == "mode" ? "Choose split mode" : root.kind == "settle" ? "Settle up" : root.kind == "member" ? root.member.label : root.kind == "add-member" ? "Add member" : root.kind == "import" ? "Import Splitwise CSV" : root.groups-title;
+    accessible-label: root.kind == "payer" ? "Choose payer" : root.kind == "mode" ? "Choose split mode" : root.kind == "settle" ? "Settle up" : root.kind == "member" ? root.member.label : root.kind == "add-member" ? "Add member" : (root.kind == "import" || root.kind == "import-map" || root.kind == "import-pick") ? root.import-title : root.groups-title;
     accessible-description: root.kind == "member" && root.member.is_self ? root.member.label : "";
     TouchArea { clicked => { root.dismiss(); } }
     sheet-focus := FocusScope {
@@ -1257,7 +1267,7 @@ component BottomSheet inherits Rectangle {
             x: root.safe-left;
             y: root.height - max(root.safe-bottom, root.keyboard-height) - self.height;
             width: root.width - root.safe-left - root.safe-right;
-            height: min(root.kind == "add-member" ? 640px : root.kind == "member" ? 440px : root.kind == "ledger" ? 440px : root.kind == "settle" ? 440px : root.kind == "import" ? 360px : 320px, max(0px, root.height - root.safe-top - max(root.safe-bottom, root.keyboard-height) - Metrics.s4));
+            height: min(root.kind == "add-member" ? 640px : root.kind == "member" ? 440px : root.kind == "ledger" ? 440px : root.kind == "settle" ? 440px : root.kind == "import-map" ? 560px : root.kind == "import-pick" ? 480px : root.kind == "import" ? 360px : 320px, max(0px, root.height - root.safe-top - max(root.safe-bottom, root.keyboard-height) - Metrics.s4));
             background: Colors.sheet;
             border-color: Colors.outline;
             border-width: 1px;
@@ -1271,10 +1281,10 @@ component BottomSheet inherits Rectangle {
                     height: sheet-heading-text.preferred-height;
                     vertical-stretch: 0;
                     accessible-role: groupbox;
-                    accessible-label: root.kind == "payer" ? "Choose payer" : root.kind == "mode" ? "Choose split mode" : root.kind == "settle" ? "Settle up" : root.kind == "member" ? root.member.label : root.kind == "add-member" ? "Add member" : root.kind == "import" ? "Import Splitwise CSV" : root.groups-title;
+                    accessible-label: root.kind == "payer" ? "Choose payer" : root.kind == "mode" ? "Choose split mode" : root.kind == "settle" ? "Settle up" : root.kind == "member" ? root.member.label : root.kind == "add-member" ? "Add member" : (root.kind == "import" || root.kind == "import-map" || root.kind == "import-pick") ? root.import-title : root.groups-title;
                     init => { self.focus(); }
                     sheet-heading-text := Heading {
-                        text: root.kind == "payer" ? "Choose payer" : root.kind == "mode" ? "Choose split mode" : root.kind == "settle" ? "Settle up" : root.kind == "member" ? root.member.label : root.kind == "add-member" ? "Add member" : root.kind == "import" ? "Import Splitwise CSV" : root.groups-title;
+                        text: root.kind == "payer" ? "Choose payer" : root.kind == "mode" ? "Choose split mode" : root.kind == "settle" ? "Settle up" : root.kind == "member" ? root.member.label : root.kind == "add-member" ? "Add member" : (root.kind == "import" || root.kind == "import-map" || root.kind == "import-pick") ? root.import-title : root.groups-title;
                         accessible-label: self.text;
                     }
                 }
@@ -1395,8 +1405,8 @@ component BottomSheet inherits Rectangle {
                         if root.kind == "import": VerticalLayout {
                             spacing: Metrics.s2;
                             Small {
-                                text: "Add the expenses of a Splitwise group export (in Splitwise: open the group, then Download CSV) to this group. People are matched to the members in order. Enter the export file's path.";
-                                accessible-label: "Add the expenses of a Splitwise group export to this group. People are matched to the members in order. Enter the export file's path.";
+                                text: "Add the expenses of a Splitwise group export (in Splitwise: open the group, then Download CSV) to this group. You'll match the export's people to the members of this group next. Enter the export file's path.";
+                                accessible-label: "Add the expenses of a Splitwise group export to this group. You'll match the export's people to the members of this group next. Enter the export file's path.";
                                 wrap: word-wrap;
                             }
                             TextField {
@@ -1428,8 +1438,117 @@ component BottomSheet inherits Rectangle {
                                 text: "Import";
                                 filled: true;
                                 enabled: root.import-csv-path != "" && !root.write-locked;
-                                accessible-label: "Import";
+                                accessible-label: "Import file";
                                 clicked => { root.import-csv-submitted(root.import-csv-path); }
+                            }
+                        }
+                        if root.kind == "import-map": VerticalLayout {
+                            spacing: Metrics.s2;
+                            Small {
+                                text: "The export lists these people (in column order). Check which member of the group each one is — tap a row to change it.";
+                                accessible-label: "The export lists these people in column order. Check which member of the group each one is. Tap a row to change it.";
+                                wrap: word-wrap;
+                            }
+                            for row in root.import-map-rows: Target {
+                                background: Colors.card;
+                                border-color: Colors.outline;
+                                border-width: 1px;
+                                border-radius: Metrics.radius-card;
+                                enabled: !root.write-locked;
+                                accessible-label: row.accessible-label;
+                                clicked => { root.import-map-row-tapped(row.index); }
+                                HorizontalLayout {
+                                    padding: Metrics.s3;
+                                    spacing: Metrics.s3;
+                                    Small {
+                                        text: row.column;
+                                        color: Colors.muted;
+                                        width: 24px;
+                                    }
+                                    VerticalLayout {
+                                        spacing: 0;
+                                        horizontal-stretch: 1;
+                                        Body { text: row.csv-name; overflow: elide; }
+                                        if !row.assigned: Small {
+                                            text: "Choose member…";
+                                            color: Colors.warning-ink;
+                                            accessible-label: "Choose member";
+                                        }
+                                    }
+                                    if row.assigned: HorizontalLayout {
+                                        spacing: Metrics.s2;
+                                        Avatar {
+                                            name: row.member-name;
+                                            initial: row.initial;
+                                            avatar-color: row.avatar-color;
+                                        }
+                                        Body { text: row.member-name; }
+                                    }
+                                    Icon {
+                                        kind: "chevron-down";
+                                        color: Colors.muted;
+                                        width: 16px;
+                                        height: 16px;
+                                        horizontal-stretch: 0;
+                                    }
+                                }
+                            }
+                            if root.import-error != "": Small {
+                                text: root.import-error;
+                                color: Colors.warning-ink;
+                                accessible-label: root.import-error;
+                                accessible-live-region: AccessibleLiveness.polite;
+                                wrap: word-wrap;
+                            }
+                            Btn {
+                                text: root.import-count-label;
+                                filled: true;
+                                enabled: root.import-all-assigned && !root.write-locked;
+                                accessible-label: root.import-count-label;
+                                clicked => { root.import-confirmed(); }
+                            }
+                        }
+                        if root.kind == "import-pick": VerticalLayout {
+                            spacing: Metrics.s2;
+                            Small {
+                                text: "Members matched to another export column move when you pick them.";
+                                accessible-label: "Members matched to another export column move when you pick them.";
+                                wrap: word-wrap;
+                            }
+                            for opt in root.import-pick-options: Target {
+                                // Taken members stay tappable: picking one moves it
+                                // here and frees its previous column.
+                                enabled: !root.write-locked;
+                                background: Colors.card;
+                                border-color: Colors.outline;
+                                border-width: 1px;
+                                border-radius: Metrics.radius-card;
+                                accessible-label: opt.accessible_label;
+                                clicked => { root.import-pick-selected(opt.id); }
+                                HorizontalLayout {
+                                    padding: Metrics.s3;
+                                    spacing: Metrics.s3;
+                                    Avatar {
+                                        name: opt.name;
+                                        initial: opt.initial;
+                                        avatar-color: opt.avatar_color;
+                                        opacity: opt.valid ? 1 : 0.4;
+                                    }
+                                    Body {
+                                        text: opt.name + (opt.valid ? "" : "  (matched)");
+                                        color: opt.valid ? Colors.ink : Colors.disabled;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                    }
+                                    Icon {
+                                        kind: "check";
+                                        color: Colors.positive;
+                                        visible: opt.checked;
+                                        width: 14px;
+                                        height: 14px;
+                                        horizontal-stretch: 0;
+                                    }
+                                }
                             }
                         }
                         if root.kind == "member": VerticalLayout {
@@ -1856,6 +1975,12 @@ export component AppWindow inherits Window {
     in-out property <SettingsMemberItem> selected-member;
     in-out property <string> import-csv-path: "";
     in property <string> import-error: "";
+    in property <string> import-title: "Import Splitwise CSV";
+    in property <string> import-pick-title: "";
+    in property <[ImportMapRow]> import-map-rows: [];
+    in property <[ParticipantItem]> import-pick-options: [];
+    in property <string> import-count-label: "Import";
+    in property <bool> import-all-assigned: false;
 
     in-out property <string> form-description: "";
     in-out property <string> form-amount: "";
@@ -1962,6 +2087,9 @@ export component AppWindow inherits Window {
     callback import-csv-opened();
     callback import-csv-path-changed(text: string);
     callback import-csv-submitted(path: string);
+    callback import-map-row-tapped(index: int);
+    callback import-pick-selected(id: string);
+    callback import-confirmed();
     callback new-group-name-changed(text: string);
     callback new-group-creator-name-changed(text: string);
     callback new-group-participant-toggled(id: string, checked: bool);
@@ -3569,6 +3697,12 @@ export component AppWindow inherits Window {
             settlement-plan-proven: root.settlement-plan-proven;
             import-csv-path <=> root.import-csv-path;
             import-error: root.import-error;
+            import-title: root.import-title;
+            import-pick-title: root.import-pick-title;
+            import-map-rows: root.import-map-rows;
+            import-pick-options: root.import-pick-options;
+            import-count-label: root.import-count-label;
+            import-all-assigned: root.import-all-assigned;
             write-locked: root.write-locked;
             save-pending: root.save-pending;
             error-text: root.error-text;
@@ -3652,6 +3786,9 @@ export component AppWindow inherits Window {
             }
             import-csv-path-changed(text) => { root.record-event("import_csv_path"); root.import-csv-path-changed(text); }
             import-csv-submitted(path) => { root.record-event("import_csv_submit"); root.import-csv-submitted(path); }
+            import-map-row-tapped(index) => { root.record-event("import_map_row"); root.import-map-row-tapped(index); }
+            import-pick-selected(id) => { root.record-event("import_pick"); root.import-pick-selected(id); }
+            import-confirmed() => { root.record-event("import_confirm"); root.import-confirmed(); }
         }
     }
 

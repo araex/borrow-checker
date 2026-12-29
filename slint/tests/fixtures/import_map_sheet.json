@@ -1,0 +1,57 @@
+{
+  "page": "group-settings",
+  "sheet": "import-map",
+  "has-group": true,
+  "has-groups": true,
+  "group-title": "40c3",
+  "import-title": "Match people",
+  "import-count-label": "Import 13 expenses",
+  "import-all-assigned": false,
+  "import-map-rows": [
+    {
+      "index": 0,
+      "column": "#1",
+      "csv-name": "serafin",
+      "member-name": "Serafin",
+      "initial": "S",
+      "color_index": 3,
+      "assigned": true
+    },
+    {
+      "index": 1,
+      "column": "#2",
+      "csv-name": "N. Wright",
+      "member-name": "",
+      "initial": "",
+      "color_index": 0,
+      "assigned": false
+    },
+    {
+      "index": 2,
+      "column": "#3",
+      "csv-name": "Thomas Fitze",
+      "member-name": "Thomas",
+      "initial": "T",
+      "color_index": 0,
+      "assigned": true
+    },
+    {
+      "index": 3,
+      "column": "#4",
+      "csv-name": "lukas.beyeler",
+      "member-name": "Lukas",
+      "initial": "L",
+      "color_index": 1,
+      "assigned": true
+    },
+    {
+      "index": 4,
+      "column": "#5",
+      "csv-name": "Colin Berner",
+      "member-name": "Colin",
+      "initial": "C",
+      "color_index": 4,
+      "assigned": true
+    }
+  ]
+}

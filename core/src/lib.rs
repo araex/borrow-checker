@@ -330,6 +330,17 @@ pub enum ManagementOperationKind {
 /// Core-owned outcome continuation. It is keyed to the original target and
 /// editable revision, retained across sheet navigation, and consumed once by
 /// the matching acknowledgment.
+/// A Splitwise export staged for the mapping step, with the live
+/// column→member mapping (one entry per person column, `None` = unassigned)
+/// and the column currently being edited in the picker.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingImport {
+    pub group_id: Uuid,
+    pub export: splitwise::SplitwiseExport,
+    pub mapping: Vec<Option<Uuid>>,
+    pub editing_row: Option<usize>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ManagementContinuation {
     pub change_id: Uuid,
@@ -514,6 +525,10 @@ pub struct Session {
     /// sheet (transient; cleared on the next import attempt).
     #[serde(skip)]
     pub import_error: Option<String>,
+    /// A parsed Splitwise export staged for the name-mapping step, plus the
+    /// current column→member mapping. Session-only: never persisted.
+    #[serde(skip)]
+    pub pending_import: Option<PendingImport>,
     /// Recovery copy is projected from typed save state, not generic errors.
     #[serde(skip)]
     pub(crate) recovery_error: Option<String>,
@@ -767,14 +782,30 @@ pub enum Event {
     ResumeGroupDraft,
     /// Atomically create the group and register its creator (self-authored).
     CreateGroup,
-    /// Import a Splitwise CSV export into an existing group: one atomic change
-    /// of `expense.created` events. Person columns map to the group's active
-    /// members in order (first commit; name matching is follow-up work).
-    ImportSplitwiseCsv {
+    /// Parse and stage a Splitwise CSV export for the name-mapping step.
+    /// Nothing is persisted; the parsed export stays in the session until
+    /// `ImportSplitwiseCsv` or `DismissImportError`.
+    PrepareSplitwiseImport {
         group_id: Uuid,
         csv: String,
     },
-    /// Clear the inline Splitwise import error (sheet opened / input edited).
+    /// Import the prepared Splitwise export into an existing group: one atomic
+    /// change of `expense.created` events, person columns mapped to members
+    /// per the staged mapping.
+    ImportSplitwiseCsv {
+        group_id: Uuid,
+    },
+    /// Mark an export column as being mapped (the sheet opens the member picker).
+    ImportMapRowTapped {
+        row: usize,
+    },
+    /// Assign a member to the column currently being mapped. Assigning a
+    /// member that another column already uses moves it (bijection).
+    ImportMappingSelected {
+        member_id: Uuid,
+    },
+    /// Clear the inline Splitwise import error and discard any prepared import
+    /// (sheet opened / input edited / sheet dismissed).
     DismissImportError,
     RenameGroup {
         group_id: Uuid,
@@ -1906,23 +1937,123 @@ fn create_group(model: &mut Model) -> Command<Effect, Event> {
     .0
 }
 
-/// Import a Splitwise CSV export into an existing group as one atomic change
-/// of `expense.created` events (see `splitwise`). First-commit mapping: the
-/// export's person columns map to the group's active members **in order**
-/// (column 1 → first member, …); name-based assignment is follow-up work.
-/// The change is authored by the current local identity in the group.
-fn import_splitwise_csv(model: &mut Model, group_id: Uuid, csv: String) -> Command<Effect, Event> {
+/// Shared failure path for the Splitwise import: an inline error in the
+/// import sheet plus a re-render, never a persisted change.
+fn import_fail(model: &mut Model, message: String) -> Command<Effect, Event> {
+    model.session.import_error = Some(message);
+    render::render()
+}
+
+/// Parse and validate a Splitwise CSV export and stage it for the name-mapping
+/// step. Nothing is persisted here; the mapping defaults to name-similarity
+/// suggestions (`splitwise::suggest_mapping`) and the user adjusts it in the
+/// sheet before `ImportSplitwiseCsv`.
+fn prepare_splitwise_import(
+    model: &mut Model,
+    group_id: Uuid,
+    csv: String,
+) -> Command<Effect, Event> {
     model.session.import_error = None;
-    let fail = |model: &mut Model, message: String| -> Command<Effect, Event> {
-        model.session.import_error = Some(message);
-        render::render()
-    };
-    // Positional mapping: person column i ↔ i-th active member of the group.
+    model.session.pending_import = None;
     let members = model.group(group_id).map(|group| group.active_member_ids());
     let members = match members {
         Some(members) => members,
         None => {
-            return fail(
+            return import_fail(
+                model,
+                "This group is no longer available. Choose another group.".to_string(),
+            );
+        }
+    };
+    let export = match splitwise::parse(&csv) {
+        Ok(export) => export,
+        Err(error) => return import_fail(model, error),
+    };
+    if export.rows.is_empty() {
+        return import_fail(
+            model,
+            "The export contains no expense rows to import.".to_string(),
+        );
+    }
+    if export.people.len() != members.len() {
+        let people = export.people.len();
+        let active = members.len();
+        return import_fail(
+            model,
+            format!(
+                "The export lists {people} {}, but this group has {active} active {}. The numbers must match.",
+                if people == 1 { "person" } else { "people" },
+                if active == 1 { "member" } else { "members" },
+            ),
+        );
+    }
+    let member_names: Vec<String> = members.iter().map(|id| model.member_name(*id)).collect();
+    let mapping: Vec<Option<Uuid>> = splitwise::suggest_mapping(&export.people, &member_names)
+        .into_iter()
+        .map(|suggestion| suggestion.map(|member_index| members[member_index]))
+        .collect();
+    model.session.pending_import = Some(PendingImport {
+        group_id,
+        export,
+        mapping,
+        editing_row: None,
+    });
+    render::render()
+}
+
+/// Mark an export column as being mapped (the sheet switches to the picker).
+fn import_map_row_tapped(model: &mut Model, row: usize) -> Command<Effect, Event> {
+    if let Some(pending) = &mut model.session.pending_import
+        && row < pending.mapping.len()
+    {
+        pending.editing_row = Some(row);
+    }
+    render::render()
+}
+
+/// Assign a member to the column currently being mapped. The mapping stays a
+/// bijection: a member already used by another column moves to this one.
+fn import_mapping_selected(model: &mut Model, member_id: Uuid) -> Command<Effect, Event> {
+    if let Some(pending) = &mut model.session.pending_import
+        && let Some(row) = pending.editing_row
+    {
+        for (i, slot) in pending.mapping.iter_mut().enumerate() {
+            if i != row && *slot == Some(member_id) {
+                *slot = None;
+            }
+        }
+        pending.mapping[row] = Some(member_id);
+        pending.editing_row = None;
+    }
+    render::render()
+}
+
+/// Import the prepared Splitwise export into an existing group as one atomic
+/// change of `expense.created` events (see `splitwise`). The export's person
+/// columns map to members per the staged mapping (column i → mapping[i]).
+/// The change is authored by the current local identity in the group.
+fn import_splitwise_csv(model: &mut Model, group_id: Uuid) -> Command<Effect, Event> {
+    model.session.import_error = None;
+    let pending = match model.session.pending_import.take() {
+        Some(pending) => pending,
+        None => {
+            return import_fail(
+                model,
+                "The export is no longer loaded. Choose the file again.".to_string(),
+            );
+        }
+    };
+    if pending.group_id != group_id {
+        return import_fail(
+            model,
+            "The export was prepared for another group. Choose the file again.".to_string(),
+        );
+    }
+    let members = model.group(group_id).map(|group| group.active_member_ids());
+    let members = match members {
+        Some(members) => members,
+        None => {
+            return import_fail(
                 model,
                 "This group is no longer available. Choose another group.".to_string(),
             );
@@ -1932,16 +2063,13 @@ fn import_splitwise_csv(model: &mut Model, group_id: Uuid, csv: String) -> Comma
     // general banner would not point at the import sheet).
     let by = match model.selected_identity(group_id) {
         Some(by) => by,
-        None => return fail(model, NO_IDENTITY.to_string()),
+        None => return import_fail(model, NO_IDENTITY.to_string()),
     };
-    let export = match splitwise::parse(&csv) {
-        Ok(export) => export,
-        Err(error) => return fail(model, error),
-    };
+    let export = &pending.export;
     if export.people.len() != members.len() {
         let people = export.people.len();
         let active = members.len();
-        return fail(
+        return import_fail(
             model,
             format!(
                 "The export lists {people} {}, but this group has {active} active {}. The numbers must match.",
@@ -1950,15 +2078,36 @@ fn import_splitwise_csv(model: &mut Model, group_id: Uuid, csv: String) -> Comma
             ),
         );
     }
-    let expenses = match export.expenses(group_id, &members) {
+    // Column i maps to mapping[i]; every column must be assigned and the
+    // mapping must be a bijection onto the group's active members.
+    let mut column_member: Vec<Uuid> = Vec::with_capacity(members.len());
+    for slot in &pending.mapping {
+        match slot {
+            Some(id) if members.contains(id) => column_member.push(*id),
+            _ => {
+                return import_fail(
+                    model,
+                    "Match every person in the export to a member first.".to_string(),
+                );
+            }
+        }
+    }
+    let distinct: std::collections::BTreeSet<Uuid> = column_member.iter().copied().collect();
+    if distinct.len() != column_member.len() {
+        return import_fail(
+            model,
+            "Match every person in the export to a member first.".to_string(),
+        );
+    }
+    let expenses = match export.expenses(group_id, &column_member) {
         Ok(expenses) => expenses,
-        Err(error) => return fail(model, error),
+        Err(error) => return import_fail(model, error),
     };
     let count = expenses.len();
     if count == 0 {
         // An empty change has no events; storage rejects those, so fail here
         // with a clear message instead.
-        return fail(
+        return import_fail(
             model,
             "The export contains no expense rows to import.".to_string(),
         );
@@ -3505,11 +3654,15 @@ impl App for BorrowChecker {
                 render::render()
             }
             Event::CreateGroup => create_group(model),
-            Event::ImportSplitwiseCsv { group_id, csv } => {
-                import_splitwise_csv(model, group_id, csv)
+            Event::PrepareSplitwiseImport { group_id, csv } => {
+                prepare_splitwise_import(model, group_id, csv)
             }
+            Event::ImportSplitwiseCsv { group_id } => import_splitwise_csv(model, group_id),
+            Event::ImportMapRowTapped { row } => import_map_row_tapped(model, row),
+            Event::ImportMappingSelected { member_id } => import_mapping_selected(model, member_id),
             Event::DismissImportError => {
                 model.session.import_error = None;
+                model.session.pending_import = None;
                 render::render()
             }
             Event::RenameGroup {

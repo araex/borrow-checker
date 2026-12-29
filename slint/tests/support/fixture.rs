@@ -7,8 +7,8 @@ use std::path::Path;
 
 use borrowchecker_slint::{
     ActivityItem, AppWindow, BalanceAmountItem, BalanceItem, ChoiceItem, CustomShareItem,
-    DisputeItem, EntityItem, ExpenseItem, HeaderLineItem, LedgerItem, NewGroupParticipantItem,
-    ParticipantItem, SettingsMemberItem, StagedPersonItem,
+    DisputeItem, EntityItem, ExpenseItem, HeaderLineItem, ImportMapRow, LedgerItem,
+    NewGroupParticipantItem, ParticipantItem, SettingsMemberItem, StagedPersonItem,
 };
 use serde_json::Value;
 use slint::{ComponentHandle as _, Model as _, ModelRc, SharedString, VecModel};
@@ -86,6 +86,39 @@ fn entity(value: &Value) -> EntityItem {
         action_label: text(value, "action_label"),
         accessible_label: text_or(value, "accessible_label", display_label.to_string()),
         display_label,
+    }
+}
+
+fn import_map_row(value: &Value) -> ImportMapRow {
+    let csv_name = text(value, "csv-name");
+    let member_name = text(value, "member-name");
+    let assigned = boolean(value, "assigned");
+    ImportMapRow {
+        index: int(value, "index"),
+        column: text(value, "column"),
+        csv_name: csv_name.clone(),
+        member_name: member_name.clone(),
+        initial: text(value, "initial"),
+        avatar_color: color(value),
+        assigned,
+        accessible_label: text_or(
+            value,
+            "accessible-label",
+            if assigned {
+                format!(
+                    "Column {}: {} is {}",
+                    text(value, "column"),
+                    csv_name,
+                    member_name
+                )
+            } else {
+                format!(
+                    "Column {}: {} — choose member",
+                    text(value, "column"),
+                    csv_name
+                )
+            },
+        ),
     }
 }
 
@@ -441,6 +474,26 @@ pub(super) fn fixture(name: &str) -> AppWindow {
     string_property!("sheet-opener", set_sheet_opener);
     string_property!("import-csv-path", set_import_csv_path);
     string_property!("import-error", set_import_error);
+    string_property!("import-title", set_import_title);
+    string_property!("import-pick-title", set_import_pick_title);
+    string_property!("import-count-label", set_import_count_label);
+    bool_property!("import-all-assigned", set_import_all_assigned);
+    if value.get("import-map-rows").is_some() {
+        app.set_import_map_rows(model(
+            items(&value, "import-map-rows")
+                .iter()
+                .map(import_map_row)
+                .collect(),
+        ));
+    }
+    if value.get("import-pick-options").is_some() {
+        app.set_import_pick_options(model(
+            items(&value, "import-pick-options")
+                .iter()
+                .map(participant)
+                .collect(),
+        ));
+    }
     string_property!("amount-field-label", set_amount_field_label);
     string_property!("payer-button-label", set_payer_button_label);
     string_property!("split-mode-button-label", set_split_mode_button_label);

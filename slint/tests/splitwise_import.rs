@@ -2,10 +2,11 @@
 
 //! End-to-end Splitwise CSV import through the real UI: group settings'
 //! "Import Splitwise CSV…" entry opens the import sheet, the shell reads the
-//! export file, and the core lands the expenses in the current group —
-//! driven through the real wired callbacks, core and git storage on Slint's
-//! headless testing backend. Person columns map to the group's members in
-//! order.
+//! export file, the core stages it and the sheet shows the name-mapping step
+//! (pre-filled by name similarity, editable per row via a member picker), and
+//! confirming lands the expenses in the current group — driven through the
+//! real wired callbacks, core and git storage on Slint's headless testing
+//! backend.
 
 use std::cell::RefCell;
 use std::fs;
@@ -158,18 +159,62 @@ fn splitwise_csv_import_through_the_real_ui_adds_expenses_to_the_current_group()
     assert_eq!(app.get_sheet(), "import");
     assert!(labels(&app).iter().any(|l| l == "Import Splitwise CSV"));
 
-    // Enter the file path and import.
+    // Enter the file path and submit: the export is parsed and staged, and
+    // the sheet moves to the mapping step with name-prefilled rows.
     app.set_import_csv_path(csv_path.to_string_lossy().to_string().into());
-    click_button(&app, "Import");
+    click_button(&app, "Import file");
+    assert_eq!(app.get_sheet(), "import-map");
+    let ls = labels(&app);
+    assert!(ls.iter().any(|l| l == "Match people"), "heading: {ls:?}");
+    assert!(
+        ls.iter().any(|l| l == "Column 1: Ana is Ana"),
+        "prefilled row: {ls:?}"
+    );
+    assert!(
+        ls.iter().any(|l| l == "Column 2: Bo is Bo"),
+        "prefilled row: {ls:?}"
+    );
 
-    // The import landed in the current group: both expenses are there and
-    // the announcement toast fired. The sheet closed.
+    // Remap: column 1 (Ana in the export) is actually Bo in the group.
+    click_button(&app, "Column 1:");
+    assert_eq!(app.get_sheet(), "import-pick");
+    let ls = labels(&app);
+    assert!(
+        ls.iter().any(|l| l == "Match Ana to Bo"),
+        "picker options: {ls:?}"
+    );
+    click_button(&app, "Match Ana to Bo");
+    assert_eq!(app.get_sheet(), "import-map");
+    // Bo moved to column 1, so column 2 is now unassigned and the confirm
+    // button is disabled.
+    let ls = labels(&app);
+    assert!(
+        ls.iter().any(|l| l == "Column 2: Bo — choose member"),
+        "{ls:?}"
+    );
+    click_button(&app, "Column 2:");
+    assert_eq!(app.get_sheet(), "import-pick");
+    click_button(&app, "Match Bo to Ana");
+    assert_eq!(app.get_sheet(), "import-map");
+
+    // Confirm the mapping: the import lands in the current group.
+    click_button(&app, "Import 2 expenses");
     assert_eq!(app.get_sheet(), "");
     let vm = core.borrow().view();
     let group = vm.group.expect("the current group is open");
     assert_eq!(group.display_name, "Base");
     assert_eq!(group.expenses.len(), 2);
-    // Positional mapping: column 1 = Ana paid Dinner 12.50 split equally.
+    // The remapped column 1 (Ana → Bo) pays the Dinner expense.
+    let dinner = group
+        .expenses
+        .iter()
+        .find(|e| e.description == "Dinner")
+        .expect("dinner imported");
+    assert!(
+        dinner.meta.contains("Bo"),
+        "Dinner should be paid by Bo after the remap: {}",
+        dinner.meta
+    );
     let ls = labels(&app);
     assert!(
         ls.iter()
@@ -232,7 +277,7 @@ fn splitwise_import_shows_inline_error_for_a_bad_file() {
     // A missing file: the shell-side read error shows inline in the sheet and
     // nothing is persisted.
     app.set_import_csv_path(dir.join("missing.csv").to_string_lossy().to_string().into());
-    click_button(&app, "Import");
+    click_button(&app, "Import file");
     assert_eq!(app.get_sheet(), "import", "the sheet stays open on error");
     let err = app.get_import_error();
     assert!(err.contains("Couldn't read"), "unexpected error: {err}");
@@ -242,7 +287,7 @@ fn splitwise_import_shows_inline_error_for_a_bad_file() {
     let bad = dir.join("not-splitwise.csv");
     fs::write(&bad, "a,b,c\n1,2,3\n").unwrap();
     app.set_import_csv_path(bad.to_string_lossy().to_string().into());
-    click_button(&app, "Import");
+    click_button(&app, "Import file");
     let err = app.get_import_error();
     assert!(
         err.contains("doesn't look like a Splitwise CSV export"),
@@ -260,7 +305,7 @@ fn splitwise_import_shows_inline_error_for_a_bad_file() {
     )
     .unwrap();
     app.set_import_csv_path(three.to_string_lossy().to_string().into());
-    click_button(&app, "Import");
+    click_button(&app, "Import file");
     let err = app.get_import_error();
     assert!(
         err.contains("The export lists 3 people, but this group has 2 active members"),

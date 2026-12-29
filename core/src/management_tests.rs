@@ -2011,10 +2011,9 @@ fn remove_custom_row_exposes_guidance_and_allows_valid_submit() {
     );
     harness.ack(&submitted);
 }
-
 // ---------------------------------------------------------------------------
-// Splitwise CSV import (Event::ImportSplitwiseCsv): into an existing group,
-// person columns mapped to the group's members in order.
+// Splitwise CSV import: prepare (parse + stage + name-prefill), map columns to
+// members, then ImportSplitwiseCsv lands one atomic change in the group.
 // ---------------------------------------------------------------------------
 
 use crate::ManagementOutcome;
@@ -2046,18 +2045,54 @@ fn setup_group_with_sample_people() -> (Harness, PersistOperation) {
     (harness, creation)
 }
 
-fn import_event(harness: &Harness, csv: &str) -> Event {
+fn prepare(harness: &Harness, csv: &str) -> Vec<Effect> {
     let group_id = harness.view().groups[0].id;
-    Event::ImportSplitwiseCsv {
+    harness.raw(Event::PrepareSplitwiseImport {
         group_id,
         csv: csv.to_string(),
+    })
+}
+
+fn confirm_import(harness: &Harness) -> PersistOperation {
+    let group_id = harness.view().groups[0].id;
+    let effects = harness.raw(Event::ImportSplitwiseCsv { group_id });
+    let mut operations = persist_operations(effects);
+    assert_eq!(
+        operations.len(),
+        1,
+        "expected exactly one persist operation"
+    );
+    operations.pop().unwrap()
+}
+
+#[test]
+fn splitwise_prepare_stages_export_and_prefills_mapping_by_name() {
+    let (harness, _creation) = setup_group_with_sample_people();
+    let effects = prepare(&harness, SAMPLE_CSV);
+    assert!(
+        persist_operations(effects).is_empty(),
+        "prepare must not persist anything"
+    );
+    assert_eq!(harness.view().import_error, None);
+    let preview = harness.view().import_preview.expect("preview is staged");
+    assert_eq!(preview.expense_count, 13);
+    assert_eq!(preview.currency, "EUR");
+    assert_eq!(preview.rows.len(), 5);
+    // Member names equal the sample people, so every row is pre-filled and
+    // the pre-fill is the identity mapping (column i → member i).
+    for (i, row) in preview.rows.iter().enumerate() {
+        assert_eq!(row.column, i + 1);
+        assert_eq!(row.csv_name, SAMPLE_PEOPLE[i]);
+        assert!(row.assigned, "row {} should be pre-filled", i + 1);
+        assert_eq!(row.member_name, SAMPLE_PEOPLE[i]);
     }
 }
 
 #[test]
-fn splitwise_import_adds_all_expense_rows_to_the_existing_group_in_order() {
+fn splitwise_import_adds_all_expense_rows_to_the_existing_group() {
     let (harness, creation) = setup_group_with_sample_people();
-    let operation = harness.operation(import_event(&harness, SAMPLE_CSV));
+    prepare(&harness, SAMPLE_CSV);
+    let operation = confirm_import(&harness);
 
     // One change with exactly the 13 ExpenseCreated events, a non-empty basis
     // (the group creation head) and the local identity as actor.
@@ -2074,8 +2109,8 @@ fn splitwise_import_adds_all_expense_rows_to_the_existing_group_in_order() {
         "authored by the local identity"
     );
 
-    // Positional mapping: column 1 (serafin) is the payer of the first row,
-    // and the split participants follow the member order.
+    // The pre-filled identity mapping: column 1 (serafin) is the payer of the
+    // first row, and the split participants follow the member order.
     let first = match &operation.events[0].payload {
         DomainEvent::ExpenseCreated { expense } => expense.clone(),
         other => panic!("expected expense.created, got {other:?}"),
@@ -2102,25 +2137,129 @@ fn splitwise_import_adds_all_expense_rows_to_the_existing_group_in_order() {
     assert_eq!(model.expenses.len(), 13);
     assert!(model.expenses.iter().all(|e| e.group_id == group_id));
 
-    // Ack: the expenses land in the open group and the import is announced.
+    // Ack: the expenses land in the open group, the preview is cleared and
+    // the import is announced.
     harness.ack(&operation);
     let vm = harness.view();
     let group = vm.group.expect("the group is open");
     assert_eq!(group.display_name, "Lisbon");
     assert_eq!(group.expenses.len(), 13);
+    assert_eq!(vm.import_preview, None);
     let outcome = vm.management_outcome.expect("import outcome recorded");
     assert_eq!(outcome.kind, ManagementOperationKind::ImportSplitwise);
     assert_eq!(outcome.outcome, ManagementOutcome::Published);
 }
 
 #[test]
+fn splitwise_mapping_selection_reassigns_columns_as_a_bijection() {
+    let (harness, _creation) = setup_group_with_sample_people();
+    prepare(&harness, SAMPLE_CSV);
+
+    // Reassign column 1 (serafin) to "Colin Berner": the member moves, the
+    // row that previously held it becomes unassigned.
+    let colin = entity_id(&harness.view(), "Colin Berner");
+    harness.raw(Event::ImportMapRowTapped { row: 0 });
+    assert_eq!(
+        harness.view().import_preview.as_ref().unwrap().editing_row,
+        Some(0)
+    );
+    harness.raw(Event::ImportMappingSelected { member_id: colin });
+    let preview = harness.view().import_preview.clone().unwrap();
+    assert_eq!(preview.editing_row, None);
+    assert_eq!(preview.rows[0].member_id, Some(colin));
+    assert!(
+        !preview.rows[4].assigned,
+        "Colin Berner's old column is freed"
+    );
+
+    // Complete the mapping: column 5 gets serafin back.
+    let serafin = entity_id(&harness.view(), "serafin");
+    harness.raw(Event::ImportMapRowTapped { row: 4 });
+    harness.raw(Event::ImportMappingSelected { member_id: serafin });
+    assert!(
+        harness
+            .view()
+            .import_preview
+            .as_ref()
+            .unwrap()
+            .rows
+            .iter()
+            .all(|r| r.assigned)
+    );
+
+    let operation = confirm_import(&harness);
+    let first = match &operation.events[0].payload {
+        DomainEvent::ExpenseCreated { expense } => expense.clone(),
+        other => panic!("expected expense.created, got {other:?}"),
+    };
+    assert_eq!(
+        first.paid_by, colin,
+        "the 🚇 row's payer follows the remapped column 1"
+    );
+    harness.ack(&operation);
+    assert_eq!(harness.view().group.unwrap().expenses.len(), 13);
+}
+
+#[test]
+fn splitwise_import_rejects_unassigned_mapping_without_persisting() {
+    let (harness, _creation) = setup_group_with_sample_people();
+    // An export with 2 people vs 5 members: the count check fires first.
+    let csv = "Datum,Beschreibung,Kategorie,Kosten,Währung,Xy,Zz\n\
+               2026-01-02,D,Allgemein,10.00,EUR,5.00,-5.00\n";
+    let effects = prepare(&harness, csv);
+    assert!(persist_operations(effects).is_empty());
+    assert!(harness.view().import_preview.is_none());
+    assert!(
+        harness
+            .view()
+            .import_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("The export lists 2 people, but this group has 5 active members"),
+        "unexpected import error: {:?}",
+        harness.view().import_error
+    );
+
+    // Same count, but unmatchable names: prepare succeeds with unassigned
+    // rows, and confirming fails without persisting.
+    let csv = "Datum,Beschreibung,Kategorie,Kosten,Währung,Xy1,Xy2,Xy3,Xy4,Xy5\n\
+               2026-01-02,Dinner,Allgemein,10.00,EUR,2.00,2.00,2.00,2.00,2.00\n";
+    prepare(&harness, csv);
+    let preview = harness.view().import_preview.clone().expect("staged");
+    assert!(preview.rows.iter().all(|row| !row.assigned));
+    let group_id = harness.view().groups[0].id;
+    let effects = harness.raw(Event::ImportSplitwiseCsv { group_id });
+    assert!(
+        persist_operations(effects).is_empty(),
+        "an incomplete mapping must not persist"
+    );
+    assert_eq!(
+        harness.view().import_error.as_deref(),
+        Some("Match every person in the export to a member first.")
+    );
+}
+
+#[test]
+fn splitwise_import_requires_a_staged_export() {
+    let (harness, _creation) = setup_group_with_sample_people();
+    let group_id = harness.view().groups[0].id;
+    let effects = harness.raw(Event::ImportSplitwiseCsv { group_id });
+    assert!(persist_operations(effects).is_empty());
+    assert_eq!(
+        harness.view().import_error.as_deref(),
+        Some("The export is no longer loaded. Choose the file again.")
+    );
+}
+
+#[test]
 fn splitwise_import_rejects_invalid_csv_without_persisting() {
     let (harness, _creation) = setup_group_with_sample_people();
-    let effects = harness.raw(import_event(&harness, "not,a,splitwise,file\n1,2,3,4\n"));
+    let effects = prepare(&harness, "not,a,splitwise,file\n1,2,3,4\n");
     assert!(
         persist_operations(effects).is_empty(),
         "nothing is persisted on a parse error"
     );
+    assert!(harness.view().import_preview.is_none());
     let vm = harness.view();
     assert!(
         vm.import_error
@@ -2131,9 +2270,10 @@ fn splitwise_import_rejects_invalid_csv_without_persisting() {
         vm.import_error
     );
 
-    // Editing the input clears the error again.
+    // Editing the input clears the error and the staged export again.
     harness.raw(Event::DismissImportError);
     assert_eq!(harness.view().import_error, None);
+    assert_eq!(harness.view().import_preview, None);
 }
 
 #[test]
@@ -2143,45 +2283,11 @@ fn splitwise_import_rejects_an_export_without_expense_rows() {
     let csv = "Datum,Beschreibung,Kategorie,Kosten,Währung,serafin,Nicholas Wright,Thomas Fitze,lukas.beyeler,Colin Berner\n\
                \n\
                2026-12-28,Gesamtbilanz, , ,EUR,315.80,-339.55,307.95,-288.80,4.60\n";
-    let effects = harness.raw(import_event(&harness, csv));
-    assert!(
-        persist_operations(effects).is_empty(),
-        "an empty import must not persist a change"
-    );
+    let effects = prepare(&harness, csv);
+    assert!(persist_operations(effects).is_empty());
     assert_eq!(
         harness.view().import_error.as_deref(),
         Some("The export contains no expense rows to import.")
     );
-}
-
-#[test]
-fn splitwise_import_requires_matching_people_count() {
-    let (harness, _creation) = setup_group_with_sample_people();
-    // Two people in the export, five members in the group.
-    let csv = "Datum,Beschreibung,Kategorie,Kosten,Währung,Ana,Bo\n\
-               2026-01-02,Dinner,Allgemein,10.00,EUR,5.00,-5.00\n";
-    let effects = harness.raw(import_event(&harness, csv));
-    assert!(persist_operations(effects).is_empty());
-    assert_eq!(
-        harness.view().import_error.as_deref(),
-        Some(
-            "The export lists 2 people, but this group has 5 active members. The numbers must match."
-        )
-    );
-}
-
-#[test]
-fn splitwise_import_count_mismatch_names_active_members_with_singular() {
-    let (harness, _creation) = setup_group_with_sample_people();
-    // One person in the export, five active members in the group.
-    let csv = "Datum,Beschreibung,Kategorie,Kosten,Währung,Ana\n\
-               2026-01-02,Dinner,Allgemein,10.00,EUR,10.00\n";
-    let effects = harness.raw(import_event(&harness, csv));
-    assert!(persist_operations(effects).is_empty());
-    assert_eq!(
-        harness.view().import_error.as_deref(),
-        Some(
-            "The export lists 1 person, but this group has 5 active members. The numbers must match."
-        )
-    );
+    assert!(harness.view().import_preview.is_none());
 }

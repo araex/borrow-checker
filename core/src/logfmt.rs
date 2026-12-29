@@ -43,12 +43,12 @@ pub fn scrub_url_userinfo(text: &str) -> String {
 
 /// A loggable rendering of an event: full `Debug`, with URL userinfo scrubbed.
 /// Secret-typed fields are already redacted by their own `Debug` impl. The
-/// Splitwise import event carries the whole CSV export as free text (names,
+/// Splitwise prepare event carries the whole CSV export as free text (names,
 /// descriptions, amounts), so only its size is logged, not the content.
 pub fn redacted_event(event: &Event) -> String {
-    if let Event::ImportSplitwiseCsv { group_id, csv } = event {
+    if let Event::PrepareSplitwiseImport { group_id, csv } = event {
         return format!(
-            "ImportSplitwiseCsv {{ group_id: {group_id}, csv: <{} bytes> }}",
+            "PrepareSplitwiseImport {{ group_id: {group_id}, csv: <{} bytes> }}",
             csv.len()
         );
     }
@@ -178,12 +178,12 @@ mod tests {
 
     #[test]
     fn redacted_event_summarizes_the_splitwise_csv_payload() {
-        let event = Event::ImportSplitwiseCsv {
+        let event = Event::PrepareSplitwiseImport {
             group_id: Uuid::new_v4(),
             csv: "Datum,Beschreibung,Kosten,Währung,canary-name,10.00,EUR,5.00,-5.00\n".to_string(),
         };
         let rendered = redacted_event(&event);
-        assert!(rendered.contains("ImportSplitwiseCsv"), "{rendered}");
+        assert!(rendered.contains("PrepareSplitwiseImport"), "{rendered}");
         assert!(
             !rendered.contains("canary-name"),
             "csv content leaked into log rendering: {rendered}"

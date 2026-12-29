@@ -217,6 +217,55 @@ pub fn parse(text: &str) -> Result<SplitwiseExport, String> {
     Ok(SplitwiseExport { people, rows })
 }
 
+/// Suggest a column→member mapping by name similarity: one entry per person
+/// column, `Some(member index)` when a member plausibly matches, else `None`.
+/// Matching is done on normalized names (whitespace-collapsed, lowercase):
+/// exact full-name match first, then first-token match (`Colin Berner` →
+/// `Colin`), then containment in either direction. Each member is suggested at
+/// most once — the first column that matches wins, later ones stay unassigned.
+pub fn suggest_mapping(people: &[String], member_names: &[String]) -> Vec<Option<usize>> {
+    fn normalize(text: &str) -> String {
+        text.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    }
+    let people_n: Vec<String> = people.iter().map(|p| normalize(p)).collect();
+    let members_n: Vec<String> = member_names.iter().map(|m| normalize(m)).collect();
+    let mut used = vec![false; member_names.len()];
+    let mut out: Vec<Option<usize>> = vec![None; people.len()];
+    // Passes in decreasing confidence: exact full name, first token, containment.
+    for pass in 0..3 {
+        for (person, slot) in people_n.iter().zip(out.iter_mut()) {
+            if slot.is_some() {
+                continue;
+            }
+            let person_first = person.split(' ').next().unwrap_or("");
+            for (i, member) in members_n.iter().enumerate() {
+                if used[i] {
+                    continue;
+                }
+                let matches = match pass {
+                    0 => member == person,
+                    1 => !person_first.is_empty() && member.split(' ').next() == Some(person_first),
+                    _ => {
+                        !person.is_empty()
+                            && !member.is_empty()
+                            && (member.contains(person.as_str())
+                                || person.contains(member.as_str()))
+                    }
+                };
+                if matches {
+                    used[i] = true;
+                    *slot = Some(i);
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
 impl SplitwiseExport {
     /// Build one expense per row. `column_member[c]` is the member ID for
     /// people column `c` — a purely positional mapping (column 1 →
@@ -357,6 +406,10 @@ impl SplitwiseExport {
                 amount: row.cost.clone().normalized(),
                 split_mode,
                 splits,
+                // The export's currency is taken as-is; no FX conversion.
+                exchange_rate: None,
+                converted_amount: None,
+                converted_currency: None,
             },
         })
     }
@@ -605,6 +658,45 @@ mod tests {
             err.contains("5 people, but 1 members were provided"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn suggests_mappings_by_name_similarity() {
+        let members = vec![
+            "Colin".to_string(),
+            "Lukas".to_string(),
+            "Nicholas".to_string(),
+        ];
+        // Exact, first-token and containment matches; "N. Wright" only matches
+        // by containment with "Nicholas" — wait, it does not contain it, so it
+        // stays unassigned.
+        let people = vec![
+            "serafin".to_string(),       // no match at all
+            "Colin Berner".to_string(),  // first token -> Colin
+            "lukas.beyeler".to_string(), // containment? no — "lukas.beyeler" vs "lukas": member is contained in person
+            "N. Wright".to_string(),     // no match
+        ];
+        let mapping = suggest_mapping(&people, &members);
+        assert_eq!(mapping[0], None);
+        assert_eq!(mapping[1], Some(0)); // Colin Berner -> Colin
+        assert_eq!(mapping[2], Some(1)); // lukas.beyeler contains "lukas"
+        assert_eq!(mapping[3], None);
+    }
+
+    #[test]
+    fn suggest_mapping_uses_each_member_at_most_once() {
+        let members = vec!["Ana".to_string(), "Bo".to_string()];
+        let people = vec!["Ana".to_string(), "Ana".to_string(), "Bo".to_string()];
+        let mapping = suggest_mapping(&people, &members);
+        assert_eq!(mapping, vec![Some(0), None, Some(1)]);
+    }
+
+    #[test]
+    fn suggest_mapping_prefers_exact_over_first_token() {
+        let members = vec!["Bo B".to_string(), "Bo".to_string()];
+        let people = vec!["bo".to_string()];
+        // "bo" exactly matches member "Bo" (index 1), not "Bo B".
+        assert_eq!(suggest_mapping(&people, &members), vec![Some(1)]);
     }
 
     #[test]
