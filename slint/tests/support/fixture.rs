@@ -246,15 +246,6 @@ fn activity(value: &Value) -> ActivityItem {
                 String::new()
             },
         ),
-        pending_count_text: text_or(
-            value,
-            "pending_count_text",
-            if pending {
-                "1".to_string()
-            } else {
-                "0".to_string()
-            },
-        ),
     }
 }
 
@@ -452,7 +443,6 @@ pub(super) fn fixture(name: &str) -> AppWindow {
     string_property!("participant-overflow-label", set_participant_overflow_label);
     string_property!("empty-expenses-text", set_empty_expenses_text);
     string_property!("pending-label", set_pending_label);
-    string_property!("pending-count-text", set_pending_count_text);
     string_property!("focus-target", set_focus_target);
     int_property!("focus-generation", set_focus_generation);
     string_property!("sheet-opener", set_sheet_opener);
@@ -745,10 +735,12 @@ pub(super) fn fixture(name: &str) -> AppWindow {
         )));
     }
     if value.get("pending-label").is_none() {
-        app.set_pending_label(SharedString::from(format!("{} pending", app.get_pending())));
-    }
-    if value.get("pending-count-text").is_none() {
-        app.set_pending_count_text(SharedString::from(app.get_pending().to_string()));
+        let pending = app.get_pending();
+        app.set_pending_label(SharedString::from(format!(
+            "{} unsynced {}",
+            pending,
+            if pending == 1 { "change" } else { "changes" }
+        )));
     }
     string_property!("setup-backend", set_setup_backend);
     string_property!("setup-remote-url", set_setup_remote_url);

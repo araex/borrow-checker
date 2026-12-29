@@ -47,14 +47,15 @@ supported currency (core/src/validation.rs `SUPPORTED_CURRENCIES`).
 
 ### Group detail
 
-App bar: group chooser ("Choose group"), title, sync button with pending
-count. Then participant avatars, the balance for this group (colored by
+App bar: group chooser ("Choose group"), title, sync button with a pending
+dot (the exact count lives in the dot's accessibility label). Then participant
+avatars, the balance for this group (colored by
 sign), and tabs Expenses / Balances / Activity.
 
 | Situation | What shows |
 |---|---|
 | Loading | Spinner. On failure: keep the last good view and show Retry. Empty is not the same as failed. |
-| Unsynced changes | Count badge on sync; "Pending" on history rows |
+| Unsynced changes | Attention dot on the sync button (count in its accessibility label); "Pending" tag on history rows |
 | Error | Banner with the message; dismissible; screen still works |
 | Dispute open | Header shows "balances hidden" note instead of the amount; banner above the list; Balances tab shows a warning card with Review conflict. Other groups still work; settle-up is blocked for this group |
 | All settled | "All settled" |
