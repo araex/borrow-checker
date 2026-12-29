@@ -2110,7 +2110,8 @@ fn back_action(
         );
         return true;
     }
-    match screen_for_page(ui.get_page().as_str()) {
+    let page_screen = screen_for_page(ui.get_page().as_str());
+    match page_screen {
         Screen::Editor | Screen::Dispute => {
             dispatch(
                 ui,
@@ -2119,6 +2120,11 @@ fn back_action(
                 Event::Navigate(Screen::GroupDetail),
                 last_form_context,
             );
+            // Back from the expense form discards the in-progress draft or
+            // edit, so it cannot be resumed later.
+            if page_screen == Screen::Editor {
+                dispatch(ui, core, storage, Event::DiscardDraft, last_form_context);
+            }
             true
         }
         // Home and onboarding have no parent screen in the PoC surface.

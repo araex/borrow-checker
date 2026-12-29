@@ -787,6 +787,9 @@ pub enum Event {
     // Expenses
     OpenExpenseForm(Option<Uuid>),
     ResumeDraft,
+    /// Discard the in-progress expense draft or edit (back from the expense
+    /// form), so it can no longer be resumed.
+    DiscardDraft,
     UpdateDraft(ExpenseDraft),
     SetDraftDescription(String),
     SetDraftAmount(String),
@@ -3743,6 +3746,17 @@ impl App for BorrowChecker {
                 } else {
                     notify("No draft to resume.".to_string())
                 }
+            }
+            Event::DiscardDraft => {
+                // Back from the expense form: drop the in-progress draft or
+                // edit so it cannot be resumed later.
+                model.session.editing_expense = None;
+                model.session.draft = ExpenseDraft::default();
+                model.session.draft_open = None;
+                model.session.draft_group = None;
+                model.session.revising_dispute = None;
+                bump_draft_revision(model);
+                render::render()
             }
             Event::UpdateDraft(mut draft) => {
                 dedup_draft(&mut draft);
@@ -9432,6 +9446,64 @@ mod tests {
         core.process_event(Event::ResumeDraft);
         assert_eq!(core.view().screen, Screen::GroupDetail);
         assert_eq!(core.view().editor.description, "Keep");
+    }
+
+    #[test]
+    fn discard_draft_drops_a_new_expense_draft() {
+        let core = setup_two_members();
+        core.process_event(Event::OpenExpenseForm(None));
+        core.process_event(Event::SetDraftDescription("Discard me".into()));
+        core.process_event(Event::SetDraftAmount("42".into()));
+        core.process_event(Event::Navigate(Screen::GroupDetail));
+        assert_eq!(core.view().draft_open, Some(None));
+
+        // Back from the "Add expense" form discards the draft.
+        core.process_event(Event::DiscardDraft);
+        let vm = core.view();
+        assert_eq!(vm.draft_open, None);
+        assert_eq!(vm.editor.editing, None);
+        assert_eq!(vm.editor.description, "");
+        assert_eq!(vm.editor.amount_text, "");
+
+        // The draft is gone: resume is rejected and a fresh form starts empty.
+        core.process_event(Event::ResumeDraft);
+        assert_eq!(core.view().screen, Screen::GroupDetail);
+        core.process_event(Event::OpenExpenseForm(None));
+        let vm = core.view();
+        assert_eq!(vm.screen, Screen::Editor);
+        assert_eq!(vm.editor.description, "");
+        assert_eq!(vm.editor.amount_text, "");
+        assert_eq!(vm.draft_open, None);
+    }
+
+    #[test]
+    fn discard_draft_drops_an_edit_draft() {
+        let core = setup_two_members();
+        let created = add_expense_description(&core, "Original", "12");
+        let expense_id = created.model.expenses[0].id;
+        core.process_event(Event::OpenExpenseForm(Some(expense_id)));
+        core.process_event(Event::SetDraftDescription("Draft edit".into()));
+        core.process_event(Event::Navigate(Screen::GroupDetail));
+        assert_eq!(core.view().draft_open, Some(Some(expense_id)));
+
+        // Back from the "Edit expense" form discards the edit as well.
+        core.process_event(Event::DiscardDraft);
+        let vm = core.view();
+        assert_eq!(vm.draft_open, None);
+        assert_eq!(vm.editor.editing, None);
+        assert_eq!(vm.editor.description, "");
+        assert_eq!(vm.editor.amount_text, "");
+
+        // The edit is gone: resume is rejected and reopening shows the
+        // original stored values, not the discarded draft.
+        core.process_event(Event::ResumeDraft);
+        assert_eq!(core.view().screen, Screen::GroupDetail);
+        core.process_event(Event::OpenExpenseForm(Some(expense_id)));
+        let vm = core.view();
+        assert_eq!(vm.screen, Screen::Editor);
+        assert_eq!(vm.editor.editing, Some(expense_id));
+        assert_eq!(vm.editor.description, "Original");
+        assert_eq!(vm.editor.amount_text, "12");
     }
 
     #[test]
