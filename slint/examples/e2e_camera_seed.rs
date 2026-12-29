@@ -40,7 +40,7 @@
 //! cargo run --example e2e_camera_seed -- <repo_dir> <local_remote_dir> <https_url>
 //! ```
 
-use std::path::PathBuf;
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -72,7 +72,7 @@ fn empty_log_reducer() -> Reducer {
     })
 }
 
-fn seed(repo_dir: &PathBuf, remote_dir: &PathBuf, https_url: &str) -> Result<(), String> {
+fn seed(repo_dir: &Path, remote_dir: &Path, https_url: &str) -> Result<(), String> {
     if !https_url.starts_with("https://") {
         return Err(format!("expected an https:// URL, got {https_url:?}"));
     }
@@ -90,7 +90,7 @@ fn seed(repo_dir: &PathBuf, remote_dir: &PathBuf, https_url: &str) -> Result<(),
     }
     repo::init_bare(remote_dir).map_err(|e| format!("init_bare failed: {e}"))?;
     let config = GitConfig {
-        repo_dir: repo_dir.clone(),
+        repo_dir: repo_dir.to_path_buf(),
         // Bound to a LOCAL PATH remote: binding and initialization run over
         // the loopback transport, never a network.
         remote_url: Some(remote_dir.to_string_lossy().into_owned()),
@@ -125,11 +125,9 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let result = match (args.get(1), args.get(2), args.get(3)) {
         (Some(repo_dir), Some(remote_dir), Some(url)) => {
-            seed(&PathBuf::from(repo_dir), &PathBuf::from(remote_dir), url)
+            seed(Path::new(repo_dir), Path::new(remote_dir), url)
         }
-        _ => Err(
-            "usage: e2e_camera_seed <repo_dir> <local_remote_dir> <https_url>".to_string(),
-        ),
+        _ => Err("usage: e2e_camera_seed <repo_dir> <local_remote_dir> <https_url>".to_string()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
