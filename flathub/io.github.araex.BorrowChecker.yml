@@ -39,5 +39,5 @@ modules:
     sources:
       - type: git
         url: https://github.com/araex/borrow-checker.git
-        commit: b6ab54d90d8dde74f51c825c8f746a92e65d2a7f
+        tag: v0.99.1
       - cargo-sources.json
