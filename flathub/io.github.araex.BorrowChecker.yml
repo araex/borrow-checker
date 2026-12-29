@@ -51,7 +51,7 @@ modules:
         url: https://github.com/araex/borrow-checker.git
         # Pinned to a commit; refresh with scripts/flatpak-update-source.sh.
         # Switch to a version tag (e.g. v0.1.0) at actual Flathub release time.
-        commit: f82770b1d5b4f3396ebf1ef4ab35000acee5bffc
+        commit: b405b44ae7557d4190bba32a72120f32d7cdb496
       # Vendored crates for the offline build (flatpak-cargo-generator over
       # Cargo.lock; regenerate when Cargo.lock changes — CI enforces freshness).
       - cargo-sources.json
