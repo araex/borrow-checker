@@ -188,8 +188,7 @@ pub fn parse(text: &str) -> Result<SplitwiseExport, String> {
         if amount_too_large(&cost) {
             return Err(format!("Row {line}: the cost is too large."));
         }
-        // The per-row support check also enforces one currency per export:
-        // today only EUR is supported, so any other currency fails here.
+        // Each row must use a currency the app supports.
         let row_currency = record[4].trim().to_string();
         if !SUPPORTED_CURRENCIES.contains(&row_currency.as_str()) {
             return Err(format!(
@@ -543,15 +542,15 @@ mod tests {
         assert!(err.contains("expected 7 columns, found 6"), "{err}");
 
         let csv = "Datum,Beschreibung,Kategorie,Kosten,Währung,Ana,Bo\n\
-                   2026-01-02,Dinner,Allgemein,10.00,CHF,5.00,-5.00\n";
+                   2026-01-02,Dinner,Allgemein,10.00,BTC,5.00,-5.00\n";
         let err = parse(csv).expect_err("currency");
-        assert!(err.contains("unsupported currency 'CHF'"), "{err}");
+        assert!(err.contains("unsupported currency 'BTC'"), "{err}");
 
         let csv = "Datum,Beschreibung,Kategorie,Kosten,Währung,Ana,Bo\n\
                    2026-01-02,Dinner,Allgemein,10.00,EUR,5.00,-5.00\n\
-                   2026-01-03,Taxi,Allgemein,8.00,USD,4.00,-4.00\n";
+                   2026-01-03,Taxi,Allgemein,8.00,AUD,4.00,-4.00\n";
         let err = parse(csv).expect_err("second currency");
-        assert!(err.contains("unsupported currency 'USD'"), "{err}");
+        assert!(err.contains("unsupported currency 'AUD'"), "{err}");
     }
 
     #[test]
