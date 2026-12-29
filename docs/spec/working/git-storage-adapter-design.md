@@ -9,10 +9,9 @@ wiring. Breaking changes were allowed: no backward-compat layer, format v4
 
 ## Open TODOs
 
-- Credential helper / Android Keystore bridge (secrets currently plaintext in the
-  0600 app-state file, collected on the setup screen; never in repo/export).
 - Android app-private dirs for app-state/repos via the activity context.
-- Emulator e2e for the setup screen and two-device sync.
+- Emulator e2e for the setup screen and two-device sync (incl. the Android
+  Keystore credential path at runtime).
 - In-backend snapshot caching if replay-on-load ever gets slow (contract unchanged).
 
 ## Decisions (confirmed)
@@ -102,10 +101,17 @@ wiring. Breaking changes were allowed: no backward-compat layer, format v4
    puts it into `backend_config.credentials` (`{"https_token": …}` /
    `{"ssh_key": {"private_key": <byte array>, "passphrase": …}}` — key
    CONTENTS, never a path; the legacy `["path", "passphrase"]` pair shape is
-   explicitly rejected, `slint/src/config.rs:316-321` and its test at
-   `slint/src/config.rs:419-432`). Stored in the local app-state file (mode
-   0600), never synced, never exported, never in the repo. **TODO: proper
-   credential helper / Android Keystore bridge.**
+   explicitly rejected, `slint/src/config.rs` `backend_config_from_setup`).
+   At rest the credential lives in the **OS secret store** (macOS Keychain,
+   freedesktop Secret Service, Android Keystore — `slint/src/secret_store.rs`,
+   keyring-rs stable store crates, target-gated): the app-state file carries
+   only a `credentials_ref` key derived from the remote URL
+   (sha256[:16], so credentials never carry to a different endpoint), never
+   the secret itself; legacy plaintext files are migrated into the store once
+   at startup (`config::migrate_app_state`). When no OS store is reachable
+   the store degrades to the file fallback — credentials stay inline in the
+   0600 app-state file (the pre-store behavior) and the UI shows a warning
+   banner. Never synced, never exported, never in the repo.
 10. **Transports**: `ssh://user@host/path`, scp-style `git@host:path`,
     `https://host/path` (PAT as password); tests use `file://`/bare paths.
 11. **Tests**: shared contract suite (`storage::testing` via `testkit`) run

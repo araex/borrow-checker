@@ -102,6 +102,36 @@ jobs:
           # `git cat-file -e <pinned sha>` against an older commit; the default
           # fetch-depth of 1 only clones the tip commit, so the check failed.
           fetch-depth: 0
+      - name: read runtime version (for cache keys)
+        id: runtime
+        run: |
+          echo "version=$(sed -n 's/^runtime-version: "\(.*\)"/\1/p' flathub/io.github.araex.BorrowChecker.yml)" >> "$GITHUB_OUTPUT"
+      # The Freedesktop runtime/SDK is a ~1 GB download, immutable per runtime
+      # version: cache the user installation so the install step below becomes
+      # a no-op on warm runs. Keyed on the runtime version only, so manifest
+      # edits (e.g. source-pin refreshes) do not invalidate it.
+      - name: cache Freedesktop SDK/runtime
+        uses: actions/cache@v6
+        with:
+          path: ~/.local/share/flatpak
+          key: flatpak-sdk-${{ runner.os }}-${{ steps.runtime.outputs.version }}
+      # flatpak-builder state dir: the crate download cache, the git mirror and
+      # — via --ccache in the build step — .flatpak-builder/ccache, which
+      # flatpak-builder bind-mounts read-write at /run/ccache inside every
+      # module build. The build step symlinks cargo's target dir into
+      # /run/ccache, so vendored dependencies stay compiled between runs and a
+      # warm run recompiles only the workspace crates (the same mechanism the
+      # flatpak-github-actions cache + --ccache pattern uses). Keyed on what
+      # invalidates the compiled deps: the lockfile, the vendored sources and
+      # the SDK's Rust (runtime version). Salt "v1": bump if the layout ever
+      # changes incompatibly.
+      - name: cache flatpak-builder state (incl. cargo target dir)
+        uses: actions/cache@v6
+        with:
+          path: .flatpak-builder
+          key: flatpak-state-v1-${{ runner.os }}-${{ steps.runtime.outputs.version }}-${{ hashFiles('Cargo.lock', 'flathub/cargo-sources.json') }}
+          restore-keys: |
+            flatpak-state-v1-${{ runner.os }}-${{ steps.runtime.outputs.version }}-
       - name: install tools
         run: |
           sudo apt-get update
@@ -131,8 +161,19 @@ jobs:
           git cat-file -e "$sha^{commit}"
       - name: flatpak-builder build (committed manifest against file:// at HEAD)
         run: |
+          # The ccache dir must exist on the host for flatpak-builder to
+          # bind-mount it at /run/ccache inside module builds (it mounts it
+          # whenever the directory exists, even without an SDK-provided ccache).
+          mkdir -p .flatpak-builder/ccache
           sed -e "s|^        url: https://github.com/araex/borrow-checker.git|        url: file://${GITHUB_WORKSPACE}|" \
               -e "s|^        commit: .*|        commit: ${GITHUB_SHA}|" \
               -e "s|^      - cargo-sources.json|      - ${GITHUB_WORKSPACE}/flathub/cargo-sources.json|" \
+              -e "s|^      - cargo build --release --locked|      - mkdir -p /run/ccache/cargo-target \&\& ln -sfn /run/ccache/cargo-target target\n      - cargo build --release --locked|" \
               flathub/io.github.araex.BorrowChecker.yml > /tmp/manifest-ci.yml
-          flatpak-builder --user --force-clean build/flatpak-ci /tmp/manifest-ci.yml
+          # --ccache: bind-mount .flatpak-builder/ccache at /run/ccache (RW) in
+          # every module build; the injected mkdir+ln puts cargo's target dir
+          # there so it survives across runs (cached above), and ccache caches
+          # the C sources (aws-lc-sys) too. --delete-build-dirs keeps the module
+          # dir name stable (borrowchecker-1) between runs, which keeps cargo's
+          # dep-info paths valid against the restored target dir.
+          flatpak-builder --user --force-clean --delete-build-dirs --ccache build/flatpak-ci /tmp/manifest-ci.yml

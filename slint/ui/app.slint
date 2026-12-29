@@ -229,20 +229,37 @@ component StatusLine inherits Rectangle {
     }
 }
 
-component PendingBadge inherits Rectangle {
+// Attention dot on the sync button: no number, so there is nothing to
+// misread; the exact count stays in the accessible label. The width is
+// explicit on purpose: outside a layout Slint defaults an unset width to
+// 100% of the parent, which is what stretched the old badge across the bar.
+component PendingDot inherits Rectangle {
     in property <int> count;
     in property <string> label: "";
-    in property <string> count-text: "";
     visible: root.count > 0;
-    min-width: 20px;
-    height: 20px;
-    border-radius: 10px;
-    background: Colors.positive;
+    width: 10px;
+    height: 10px;
+    border-radius: self.width / 2;
+    background: Colors.warning;
     accessible-role: text;
     accessible-label: root.label;
-    Text {
-        text: root.count-text;
-        color: Colors.on-positive;
+}
+
+// "Pending" tag on history rows (docs/spec/ui.md: unsynced changes show
+// "Pending" on history rows). Preferred width follows the text so the tag
+// hugs the word instead of stretching.
+component PendingChip inherits Rectangle {
+    in property <string> label: "Pending";
+    height: 20px;
+    preferred-width: chip-text.preferred-width + 2 * Metrics.s2;
+    border-radius: self.height / 2;
+    border-width: 1px;
+    border-color: Colors.warning;
+    background: Colors.warning.with-alpha(0.12);
+    accessible-role: none;
+    chip-text := Text {
+        text: root.label;
+        color: Colors.warning;
         font-size: 12px;
         font-weight: 600;
         horizontal-alignment: center;
@@ -276,7 +293,6 @@ component AppBar inherits Rectangle {
     in property <string> group-chooser-label: "Choose group";
     in property <int> pending;
     in property <string> pending-label: "";
-    in property <string> pending-count-text: "";
     in property <string> requested-focus-id: "";
     in property <int> focus-generation: 0;
     in property <bool> editing;
@@ -373,7 +389,7 @@ component AppBar inherits Rectangle {
             horizontal-stretch: 0;
             accessible-label: "Sync";
             clicked => { root.sync-clicked(); }
-            Icon {
+            sync-icon := Icon {
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
                 kind: "sync";
@@ -381,12 +397,13 @@ component AppBar inherits Rectangle {
                 width: 24px;
                 height: 24px;
             }
-            PendingBadge {
-                x: parent.width - 20px;
-                y: 2px;
+            PendingDot {
+                // Centered on the icon's top-right corner, nudged 2px out —
+                // not on the 48px target's own corner.
+                x: sync-icon.x + sync-icon.width - self.width / 2 + 2px;
+                y: sync-icon.y - self.height / 2 - 2px;
                 count: root.pending;
                 label: root.pending-label;
-                count-text: root.pending-count-text;
             }
         }
         if root.page == "home": Target {
@@ -687,10 +704,11 @@ component ActivityRow inherits Rectangle {
             horizontal-stretch: 1;
             accessible-label: root.item.text;
         }
-        PendingBadge {
-            count: root.item.pending ? 1 : 0;
+        PendingChip {
+            visible: root.item.pending;
             label: root.item.pending_label;
-            count-text: root.item.pending_count_text;
+            horizontal-stretch: 0;
+            vertical-stretch: 0;
         }
     }
 }
@@ -935,6 +953,30 @@ component ErrorBanner inherits Rectangle {
             accessible-label: root.retry-accessible-label;
             filled: true;
             clicked => { root.retry(); }
+        }
+    }
+}
+
+// Persistent non-error warning (the secret-store file fallback): warn icon
+// plus wrapped text, no actions — the condition clears only when an OS
+// secret store becomes available.
+component WarningBanner inherits Rectangle {
+    in property <string> text;
+    height: max(Metrics.s14, content.preferred-height);
+    background: Colors.warning-bg;
+    border-color: Colors.warning-ink;
+    border-width: 1px;
+    border-radius: Metrics.radius-card;
+    content := VerticalLayout {
+        width: root.width;
+        padding-left: Metrics.s4;
+        padding-right: Metrics.s4;
+        padding-top: Metrics.s2;
+        padding-bottom: Metrics.s2;
+        HorizontalLayout {
+            spacing: Metrics.s3;
+            Icon { kind: "warn"; color: Colors.warning-ink; width: 16px; height: 16px; horizontal-stretch: 0; vertical-stretch: 0; }
+            Body { text: root.text; color: Colors.warning-ink; horizontal-stretch: 1; accessible-label: root.text; }
         }
     }
 }
@@ -1688,6 +1730,9 @@ export component AppWindow inherits Window {
     in-out property <string> setup-passphrase: "";
     in-out property <string> setup-error: "";
     in-out property <bool> setup-busy: false;
+    // File-fallback warning: git credentials rest in the app-state file
+    // because no OS secret store is available (set by the shell).
+    in-out property <string> secret-store-warning: "";
     // Storage removal (destructive, two-step confirm): shell-owned state —
     // has-storage reflects the saved app-state, the armed flag is transient
     // UI state disarmed on page change, cancel or successful removal.
@@ -1723,7 +1768,6 @@ export component AppWindow inherits Window {
     in-out property <string> participant-overflow-label: "";
     in-out property <string> empty-expenses-text: "No expenses yet. Tap + to add one.";
     in-out property <string> pending-label: "";
-    in-out property <string> pending-count-text: "0";
     in-out property <string> focus-target: "";
     in-out property <int> focus-generation: 0;
     in-out property <string> sheet-opener: "";
@@ -2212,6 +2256,9 @@ export component AppWindow inherits Window {
                     accessible-label: "Cancel";
                     clicked => { root.record-event("cancel_save"); root.cancel-save(); }
                 }
+                if root.secret-store-warning != "": WarningBanner {
+                    text: root.secret-store-warning;
+                }
 
             }
 
@@ -2525,7 +2572,6 @@ export component AppWindow inherits Window {
                             group-chooser-label: root.group-chooser-label;
                             pending: root.pending;
                             pending-label: root.pending-label;
-                            pending-count-text: root.pending-count-text;
                             requested-focus-id: root.focus-target;
                             focus-generation: root.focus-generation;
                             debug: root.debug;

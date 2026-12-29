@@ -22,6 +22,7 @@ finish-args:
   - --socket=fallback-x11
   - --share=ipc
   - --share=network         # git sync: pull/push over HTTPS or SSH to any git server
+  - --talk-name=org.freedesktop.secrets  # OS secret store (Secret Service) for git credentials
   - --device=dri            # femtovg renders via OpenGL
   # QR invite scan captures from V4L2 camera nodes (/dev/video*). Flatpak
   # has no device class narrower than "all" that covers video nodes, so this
@@ -55,7 +56,7 @@ modules:
         url: https://github.com/araex/borrow-checker.git
         # Pinned to a commit; refresh with scripts/flatpak-update-source.sh.
         # Switch to a version tag (e.g. v0.1.0) at actual Flathub release time.
-        commit: f82770b1d5b4f3396ebf1ef4ab35000acee5bffc
+        commit: 8b2451e2329f4861caad8135e66c73ae702f0f5e
       # Vendored crates for the offline build (flatpak-cargo-generator over
       # Cargo.lock; regenerate when Cargo.lock changes — CI enforces freshness).
       - cargo-sources.json
