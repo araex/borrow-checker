@@ -1,6 +1,6 @@
 [package]
 name = "borrowchecker-core"
-version = "0.99.0"
+version = "0.99.1"
 edition.workspace = true
 publish.workspace = true
 description = "BorrowChecker shared core (Crux app): events in, effects out, view model for shells"

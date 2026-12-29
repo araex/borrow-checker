@@ -59,6 +59,11 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.99.1" date="2026-12-29">
+      <description>
+        <p>Adds Splitwise CSV import into the current group, plus packaging and store-metadata updates.</p>
+      </description>
+    </release>
     <release version="0.99.0" date="2026-12-29">
       <description>
         <p>First public beta: identity, groups, expenses with equal and custom splits, balances, settlement plans, member management, activity history, and QR-code backend invitations. Storage via a local JSON file or a git remote (SSH/HTTPS).</p>
