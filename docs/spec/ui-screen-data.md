@@ -38,7 +38,7 @@ Shipped row shapes:
 
 | Field | Type | Meaning |
 |---|---|---|
-| `pending` | number | unsynced changes; badges the sync button |
+| `pending` | number | unsynced changes; shows the attention dot on the sync button (exact count in its accessible label) |
 | `expenses[]` | `ExpenseRowVm` | `id`, `date_text`, `description`, `meta` ("{payer} paid, split {mode}"), `total_text`, `your_share: Option<YourShareVm { kind: lent\|owe, text, approximate }>`; no separate payer field (the shell sets `payer: ""` deliberately — slint/src/lib.rs `expense_item`), no `participants[]`, no `form` |
 | `balances[]` | `BalanceRowVm` | `member_id`, `name`, `color_index`, `amount_text` (`+6.00 EUR`), `direction: Positive\|Negative\|Neutral`; hidden while this group is disputed |
 | `history[]` | `ActivityVm` | newest first: `version` (opaque row key), `actor`, `verb`, `summary`, `text` (fully formatted row), `pending` |

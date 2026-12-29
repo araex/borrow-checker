@@ -20,6 +20,7 @@ background are close in brightness.
 | `negative` | `#FF6B57` | you owe, delete |
 | `error` / `error-bg` / `error-ink` | `#FF8A80` / `#3A1D1D` / `#FFB4AB` | error banner |
 | `warning-bg` / `warning-ink` | `#3A1D1D` / `#FFB4AB` | dispute banner and cards |
+| `warning` | `#FFD166` | attention dot for unsynced changes, "Pending" tag |
 | `disabled` | `ink` at 38% | disabled controls |
 | `focus` | `positive` | focus ring |
 
@@ -60,7 +61,7 @@ Android converts logical px to physical pixels using density/160, so 48px is
 
 AppBar · BalanceHeader · SegmentedControl · ExpenseRow · BalanceRow ·
 ActivityRow · Avatar · Fab · TextField · BottomSheet · SplitBar ·
-DisputeBanner · ErrorBanner · EmptyState · PendingBadge · ChoiceRow ·
+DisputeBanner · ErrorBanner · EmptyState · PendingDot · PendingChip · ChoiceRow ·
 StatusLine · Card · Target · Btn · Icon · LoadingSpinner · InlineNameEditor ·
 SettingsMemberRow · EnsureVisible
 

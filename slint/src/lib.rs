@@ -355,7 +355,6 @@ fn activity_item(activity: &borrowchecker_core::ActivityVm) -> ActivityItem {
         text: ss(activity.text.clone()),
         pending: activity.pending,
         pending_label: ss(if activity.pending { "Pending" } else { "" }),
-        pending_count_text: ss(if activity.pending { "1" } else { "0" }),
     }
 }
 
@@ -858,8 +857,11 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
             "No expenses yet. Tap + to add one."
         },
     ));
-    ui.set_pending_label(ss(format!("{} pending", vm.pending)));
-    ui.set_pending_count_text(ss(vm.pending.to_string()));
+    ui.set_pending_label(ss(format!(
+        "{} unsynced {}",
+        vm.pending,
+        if vm.pending == 1 { "change" } else { "changes" }
+    )));
     ui.set_selection_save_error(ss(vm.selection_save_error.clone().unwrap_or_default()));
     ui.set_participants(mrc(group
         .map(|group| {
