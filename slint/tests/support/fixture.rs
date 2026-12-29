@@ -394,6 +394,7 @@ pub(super) fn fixture(name: &str) -> AppWindow {
     }
     string_property!("form-payer", set_form_payer);
     string_property!("form-payer-id", set_form_payer_id);
+    string_property!("selected-member-id", set_selected_member_id);
     string_property!("editing-version", set_editing_version);
     string_property!("save-hint", set_save_hint);
     string_property!("editor-error", set_editor_error);

@@ -409,3 +409,98 @@ fn seeded_expenses_render_through_the_real_ui() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn editor_payer_label_says_you_only_for_the_selected_identity() {
+    init_no_event_loop();
+    let dir = std::env::temp_dir().join(format!("bc-ui-drive-{}", Uuid::new_v4()));
+    let remote = dir.join("remote.git");
+    borrowchecker_storage_git::repo::init_bare(&remote).unwrap();
+
+    let storage = git_storage(&dir.join("deviceA"), &remote);
+    let app = AppWindow::new().unwrap();
+    let core: SharedCore = {
+        let backend = storage.borrow().clone().unwrap();
+        let loaded = backend.load().unwrap().unwrap();
+        let model = testing::hydrate_model(loaded.version, loaded.state).unwrap();
+        testing::core_with(model)
+    };
+    let ctx = testing::form_context();
+
+    // Group "Ski Trip": Ana (creator, hence the selected identity) + Bo.
+    dispatch(
+        &app,
+        &core,
+        &storage,
+        ctx.as_ref(),
+        Event::SetNewGroupName("Ski Trip".into()),
+    );
+    dispatch(
+        &app,
+        &core,
+        &storage,
+        ctx.as_ref(),
+        Event::SetCreatorName("Ana".into()),
+    );
+    dispatch(
+        &app,
+        &core,
+        &storage,
+        ctx.as_ref(),
+        Event::StageNewPerson { name: "Bo".into() },
+    );
+    dispatch(&app, &core, &storage, ctx.as_ref(), Event::CreateGroup);
+    let ana = member_id(&core, "Ana");
+    let bo = member_id(&core, "Bo");
+
+    // The default payer is the selected identity: the sentence says "You".
+    dispatch(
+        &app,
+        &core,
+        &storage,
+        ctx.as_ref(),
+        Event::OpenExpenseForm(None),
+    );
+    assert_eq!(app.get_payer_button_label(), "Paid by You");
+    assert_eq!(app.get_payer_display(), "You");
+    assert_eq!(
+        app.get_editor_split_accessible_label(),
+        "Paid by You and split equally"
+    );
+
+    // Changing the payer to Bo drops "You" and keeps split membership.
+    dispatch(
+        &app,
+        &core,
+        &storage,
+        ctx.as_ref(),
+        Event::SetDraftPayer(Some(bo)),
+    );
+    assert_eq!(app.get_payer_button_label(), "Paid by Bo");
+    assert_eq!(app.get_payer_display(), "Bo");
+    assert_eq!(
+        app.get_editor_split_accessible_label(),
+        "Paid by Bo and split equally"
+    );
+    {
+        let core_ref = core.borrow();
+        let vm = core_ref.view();
+        assert!(
+            vm.editor.equal_participants.iter().all(|p| p.checked),
+            "split membership is independent of the payer change"
+        );
+    }
+
+    // Back to the selected identity: "You" returns.
+    dispatch(
+        &app,
+        &core,
+        &storage,
+        ctx.as_ref(),
+        Event::SetDraftPayer(Some(ana)),
+    );
+    assert_eq!(app.get_payer_button_label(), "Paid by You");
+    assert_eq!(app.get_payer_display(), "You");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

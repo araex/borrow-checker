@@ -521,6 +521,44 @@ fn editor_equal_preview_hidden_until_a_real_preview_exists() {
 }
 
 #[test]
+fn editor_payer_split_sentence_fits_one_line_and_wraps_between_phrases() {
+    i_slint_backend_testing::init_no_event_loop();
+    let app = fixture("editor.json");
+    assert_eq!(app.get_sheet(), "");
+    // No selected identity in this fixture: the payer chip shows the name.
+    assert_eq!(app.get_payer_display(), "Ana");
+
+    // Separate accessible tap targets survive the compaction.
+    let payer = button(&app, "Paid by Ana");
+    let mode = button(&app, "and split equally");
+
+    // Element handles are live: read each measurement right after its change.
+    app.window().set_size(slint::LogicalSize::new(600.0, 900.0));
+    let payer_y = payer.absolute_position().y;
+    let mode_y = mode.absolute_position().y;
+    assert!(
+        (payer_y - mode_y).abs() < 1.0,
+        "wide enough: payer and split phrases share one line (payer y {payer_y}, mode y {mode_y})"
+    );
+
+    app.window().set_size(slint::LogicalSize::new(280.0, 800.0));
+    let payer_y = payer.absolute_position().y;
+    let mode_y = mode.absolute_position().y;
+    assert!(
+        mode_y > payer_y + 1.0,
+        "narrow: the split phrase wraps below the payer phrase, never inside one (payer y {payer_y}, mode y {mode_y})"
+    );
+
+    // "You" only when the payer is the selected identity.
+    app.set_selected_member_id("20000000-0000-0000-0000-000000000001".into());
+    assert_eq!(app.get_payer_display(), "You");
+    app.set_selected_member_id("20000000-0000-0000-0000-000000000002".into());
+    assert_eq!(app.get_payer_display(), "Ana");
+    app.set_selected_member_id("".into());
+    assert_eq!(app.get_payer_display(), "Ana");
+}
+
+#[test]
 fn home_header_height_is_fixed_when_dispute_appears() {
     i_slint_backend_testing::init_no_event_loop();
     let app = fixture("home.json");

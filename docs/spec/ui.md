@@ -72,9 +72,11 @@ sign), and tabs Expenses / Balances / Activity.
 
 App bar: back, title (Add/Edit expense), Save, and Delete expense in edit
 mode only. Fields: amount first — big, focused, labeled "Amount in EUR" with
-the currency prefix — then Description. Then the split
-sentence in two phrases that wrap between phrases, never inside one:
-"Paid by [Ana ▾]" and "and split [equally ▾]". Each opens a bottom sheet.
+the currency prefix — then Description. Then the split sentence on one line
+when it fits, in two phrases that wrap between phrases, never inside one:
+"Paid by [Ana ▾]" and "and split [equally ▾]". The payer phrase shows "You"
+when the payer is the selected identity of the group, the member's name
+otherwise. Each phrase keeps its own tap target and opens a bottom sheet.
 There are no currency or time inputs in the shipped editor.
 
 - Equal split: participant chips and one per-person preview such as

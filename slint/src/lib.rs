@@ -435,6 +435,13 @@ fn set_editor_view(ui: &AppWindow, vm: &ViewModel) {
                 .map(|option| option.display_name.clone())
         })
         .unwrap_or_else(|| "Choose payer".to_string());
+    // "You" only when the payer is the selected identity of this group; the
+    // button text itself is computed in app.slint from the member ids.
+    let payer_label = if editor.paid_by.is_some() && editor.paid_by == vm.selected_member {
+        "You".to_string()
+    } else {
+        payer_name.clone()
+    };
     let currency = if editor.currency.is_empty() {
         vm.group
             .as_ref()
@@ -469,17 +476,17 @@ fn set_editor_view(ui: &AppWindow, vm: &ViewModel) {
     ui.set_form_home_currency(ss(editor.home_currency.clone()));
     ui.set_form_rate(ss(editor.rate_text.clone()));
     ui.set_form_converted_preview(ss(editor.converted_preview.clone()));
-    ui.set_payer_button_label(ss(format!("Paid by {payer_name}")));
+    ui.set_payer_button_label(ss(format!("Paid by {payer_label}")));
     ui.set_split_mode_button_label(ss(format!("and split {split_name}")));
     ui.set_split_mode_equal_label(ss("and split equally"));
     ui.set_split_mode_custom_label(ss("and split custom"));
     ui.set_split_mode_remainder_label(ss("and split remainder"));
     ui.set_editor_split_accessible_label(ss(format!(
-        "Paid by {payer_name} and split {split_name}"
+        "Paid by {payer_label} and split {split_name}"
     )));
-    ui.set_editor_split_equal_label(ss(format!("Paid by {payer_name} and split equally")));
-    ui.set_editor_split_custom_label(ss(format!("Paid by {payer_name} and split custom")));
-    ui.set_editor_split_remainder_label(ss(format!("Paid by {payer_name} and split remainder")));
+    ui.set_editor_split_equal_label(ss(format!("Paid by {payer_label} and split equally")));
+    ui.set_editor_split_custom_label(ss(format!("Paid by {payer_label} and split custom")));
+    ui.set_editor_split_remainder_label(ss(format!("Paid by {payer_label} and split remainder")));
     ui.set_editing_version(ss(editor
         .editing
         .map(|id| id.to_string())
@@ -503,6 +510,10 @@ fn set_editor_view(ui: &AppWindow, vm: &ViewModel) {
         .collect()));
     ui.set_form_payer_id(ss(editor
         .paid_by
+        .map(|id| id.to_string())
+        .unwrap_or_default()));
+    ui.set_selected_member_id(ss(vm
+        .selected_member
         .map(|id| id.to_string())
         .unwrap_or_default()));
     ui.set_form_payer(ss(payer_name));
