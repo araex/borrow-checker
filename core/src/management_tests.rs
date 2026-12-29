@@ -2011,3 +2011,141 @@ fn remove_custom_row_exposes_guidance_and_allows_valid_submit() {
     );
     harness.ack(&submitted);
 }
+
+// ---------------------------------------------------------------------------
+// Splitwise CSV import (Event::ImportSplitwiseCsv): into an existing group,
+// person columns mapped to the group's members in order.
+// ---------------------------------------------------------------------------
+
+use crate::ManagementOutcome;
+use crate::replay::validate_candidate;
+use crate::splitwise::SAMPLE_CSV;
+
+/// The sample export's five people, in column order.
+const SAMPLE_PEOPLE: [&str; 5] = [
+    "serafin",
+    "Nicholas Wright",
+    "Thomas Fitze",
+    "lukas.beyeler",
+    "Colin Berner",
+];
+
+/// Create the "Lisbon" group whose members are exactly the sample's people,
+/// in order; returns the harness and the creation operation (for replay).
+fn setup_group_with_sample_people() -> (Harness, PersistOperation) {
+    let harness = Harness::new();
+    harness.ok(Event::SetNewGroupName("Lisbon".to_string()));
+    harness.ok(Event::SetCreatorName(SAMPLE_PEOPLE[0].to_string()));
+    for name in &SAMPLE_PEOPLE[1..] {
+        harness.ok(Event::StageNewPerson {
+            name: (*name).to_string(),
+        });
+    }
+    let creation = harness.operation(Event::CreateGroup);
+    harness.ack(&creation);
+    (harness, creation)
+}
+
+fn import_event(harness: &Harness, csv: &str) -> Event {
+    let group_id = harness.view().groups[0].id;
+    Event::ImportSplitwiseCsv {
+        group_id,
+        csv: csv.to_string(),
+    }
+}
+
+#[test]
+fn splitwise_import_adds_all_expense_rows_to_the_existing_group_in_order() {
+    let (harness, creation) = setup_group_with_sample_people();
+    let operation = harness.operation(import_event(&harness, SAMPLE_CSV));
+
+    // One change with exactly the 13 ExpenseCreated events, a non-empty basis
+    // (the group creation head) and the local identity as actor.
+    let change_id = operation.change_id;
+    assert_eq!(operation.events.len(), 13);
+    assert!(operation.events.iter().all(|e| e.change_id == change_id));
+    assert!(!operation.events[0].basis.is_empty());
+    let group_id = operation.events[0].group_id;
+    assert_eq!(group_id, harness.view().groups[0].id);
+    let by = Uuid::parse_str(&operation.events[0].by).unwrap();
+    assert_eq!(
+        by,
+        entity_id(&harness.view(), "serafin"),
+        "authored by the local identity"
+    );
+
+    // Positional mapping: column 1 (serafin) is the payer of the first row,
+    // and the split participants follow the member order.
+    let first = match &operation.events[0].payload {
+        DomainEvent::ExpenseCreated { expense } => expense.clone(),
+        other => panic!("expected expense.created, got {other:?}"),
+    };
+    assert_eq!(first.description, "🚇");
+    assert_eq!(first.paid_by, entity_id(&harness.view(), "serafin"));
+    let split_members: Vec<Uuid> = first.money.splits.iter().map(|s| s.member_id).collect();
+    let member_order: Vec<Uuid> = harness
+        .view()
+        .members
+        .iter()
+        .map(|member| member.id)
+        .collect();
+    assert_eq!(
+        split_members, member_order,
+        "columns map to members in order"
+    );
+
+    // The full history (creation + import) passes full-candidate validation.
+    let mut history = creation.events.clone();
+    history.extend(operation.events.clone());
+    let model = validate_candidate(&history).expect("import candidate validates");
+    assert_eq!(model.groups.len(), 1);
+    assert_eq!(model.expenses.len(), 13);
+    assert!(model.expenses.iter().all(|e| e.group_id == group_id));
+
+    // Ack: the expenses land in the open group and the import is announced.
+    harness.ack(&operation);
+    let vm = harness.view();
+    let group = vm.group.expect("the group is open");
+    assert_eq!(group.display_name, "Lisbon");
+    assert_eq!(group.expenses.len(), 13);
+    let outcome = vm.management_outcome.expect("import outcome recorded");
+    assert_eq!(outcome.kind, ManagementOperationKind::ImportSplitwise);
+    assert_eq!(outcome.outcome, ManagementOutcome::Published);
+}
+
+#[test]
+fn splitwise_import_rejects_invalid_csv_without_persisting() {
+    let (harness, _creation) = setup_group_with_sample_people();
+    let effects = harness.raw(import_event(&harness, "not,a,splitwise,file\n1,2,3,4\n"));
+    assert!(
+        persist_operations(effects).is_empty(),
+        "nothing is persisted on a parse error"
+    );
+    let vm = harness.view();
+    assert!(
+        vm.import_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("doesn't look like a Splitwise CSV export"),
+        "unexpected import error: {:?}",
+        vm.import_error
+    );
+
+    // Editing the input clears the error again.
+    harness.raw(Event::DismissImportError);
+    assert_eq!(harness.view().import_error, None);
+}
+
+#[test]
+fn splitwise_import_requires_matching_people_count() {
+    let (harness, _creation) = setup_group_with_sample_people();
+    // Two people in the export, five members in the group.
+    let csv = "Datum,Beschreibung,Kategorie,Kosten,Währung,Ana,Bo\n\
+               2026-01-02,Dinner,Allgemein,10.00,EUR,5.00,-5.00\n";
+    let effects = harness.raw(import_event(&harness, csv));
+    assert!(persist_operations(effects).is_empty());
+    assert_eq!(
+        harness.view().import_error.as_deref(),
+        Some("The export lists 2 people, but this group has 5 members. The numbers must match.")
+    );
+}

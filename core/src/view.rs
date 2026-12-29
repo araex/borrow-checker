@@ -457,6 +457,9 @@ pub struct ViewModel {
     #[serde(default)]
     pub sync_blocked: bool,
     pub error: Option<String>,
+    /// Inline Splitwise CSV import error shown in the import sheet.
+    #[serde(default)]
+    pub import_error: Option<String>,
     pub load_error: Option<String>,
     #[serde(default)]
     pub sync_error: Option<String>,
@@ -2177,6 +2180,7 @@ pub fn build(model: &Model) -> ViewModel {
             busy: model.session.setup_busy,
         },
         error: model.session.error.clone(),
+        import_error: model.session.import_error.clone(),
         load_error: model.session.load_error.clone(),
         sync_error: model.session.sync_error.clone(),
         group_load_error: model.session.failed_group.map(|group_id| {

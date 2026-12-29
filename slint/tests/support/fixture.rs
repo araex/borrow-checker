@@ -439,6 +439,8 @@ pub(super) fn fixture(name: &str) -> AppWindow {
     string_property!("focus-target", set_focus_target);
     int_property!("focus-generation", set_focus_generation);
     string_property!("sheet-opener", set_sheet_opener);
+    string_property!("import-csv-path", set_import_csv_path);
+    string_property!("import-error", set_import_error);
     string_property!("amount-field-label", set_amount_field_label);
     string_property!("payer-button-label", set_payer_button_label);
     string_property!("split-mode-button-label", set_split_mode_button_label);

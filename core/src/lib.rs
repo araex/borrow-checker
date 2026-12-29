@@ -23,6 +23,7 @@ pub mod replay;
 mod replay_tests;
 pub mod secret;
 pub mod settlement;
+pub mod splitwise;
 pub mod validation;
 pub mod view;
 pub mod wire;
@@ -318,6 +319,8 @@ pub struct DeferredResolve {
 pub enum ManagementOperationKind {
     SelectIdentity,
     CreateGroup,
+    /// Splitwise CSV import into an existing group (expenses in one change).
+    ImportSplitwise,
     RenameGroup,
     SetHomeCurrency,
     AddMember,
@@ -507,6 +510,10 @@ pub struct Session {
     /// Dismissible general error banner, independent of save recovery.
     #[serde(skip)]
     pub error: Option<String>,
+    /// Splitwise CSV import validation error, shown inline in the import
+    /// sheet (transient; cleared on the next import attempt).
+    #[serde(skip)]
+    pub import_error: Option<String>,
     /// Recovery copy is projected from typed save state, not generic errors.
     #[serde(skip)]
     pub(crate) recovery_error: Option<String>,
@@ -760,6 +767,15 @@ pub enum Event {
     ResumeGroupDraft,
     /// Atomically create the group and register its creator (self-authored).
     CreateGroup,
+    /// Import a Splitwise CSV export into an existing group: one atomic change
+    /// of `expense.created` events. Person columns map to the group's active
+    /// members in order (first commit; name matching is follow-up work).
+    ImportSplitwiseCsv {
+        group_id: Uuid,
+        csv: String,
+    },
+    /// Clear the inline Splitwise import error (sheet opened / input edited).
+    DismissImportError,
     RenameGroup {
         group_id: Uuid,
         new_display_name: String,
@@ -1277,6 +1293,7 @@ fn event_would_persist(event: &Event) -> bool {
             | Event::RetryGroupLoad
             | Event::GroupLoaded { .. }
             | Event::CreateGroup
+            | Event::ImportSplitwiseCsv { .. }
             | Event::RenameGroup { .. }
             | Event::SetHomeCurrency { .. }
             | Event::AddMember { .. }
@@ -1889,6 +1906,75 @@ fn create_group(model: &mut Model) -> Command<Effect, Event> {
     .0
 }
 
+/// Import a Splitwise CSV export into an existing group as one atomic change
+/// of `expense.created` events (see `splitwise`). First-commit mapping: the
+/// export's person columns map to the group's active members **in order**
+/// (column 1 → first member, …); name-based assignment is follow-up work.
+/// The change is authored by the current local identity in the group.
+fn import_splitwise_csv(model: &mut Model, group_id: Uuid, csv: String) -> Command<Effect, Event> {
+    model.session.import_error = None;
+    let fail = |model: &mut Model, message: String| -> Command<Effect, Event> {
+        model.session.import_error = Some(message);
+        render::render()
+    };
+    if !model.groups.iter().any(|group| group.id == group_id) {
+        return fail(
+            model,
+            "This group is no longer available. Choose another group.".to_string(),
+        );
+    }
+    let by = match require_actor(model, group_id) {
+        Ok(by) => by,
+        Err(command) => return command,
+    };
+    let export = match splitwise::parse(&csv) {
+        Ok(export) => export,
+        Err(error) => return fail(model, error),
+    };
+    // Positional mapping: person column i ↔ i-th active member of the group.
+    let members = model
+        .group(group_id)
+        .expect("group existence checked above")
+        .active_member_ids();
+    if export.people.len() != members.len() {
+        return fail(
+            model,
+            format!(
+                "The export lists {} people, but this group has {} members. The numbers must match.",
+                export.people.len(),
+                members.len()
+            ),
+        );
+    }
+    let expenses = match export.expenses(group_id, &members) {
+        Ok(expenses) => expenses,
+        Err(error) => return fail(model, error),
+    };
+    let count = expenses.len();
+
+    bump_management_revision(model);
+    let continuation = ManagementContinuation {
+        change_id: Uuid::new_v4(),
+        kind: ManagementOperationKind::ImportSplitwise,
+        target_id: group_id,
+        member_id: None,
+        created_member_ids: Vec::new(),
+        name: format!("{count} expenses"),
+        draft_revision: model.session.management_revision,
+    };
+    domain_change_batch(
+        model,
+        group_id,
+        by,
+        expenses
+            .into_iter()
+            .map(|expense| DomainEvent::ExpenseCreated { expense })
+            .collect(),
+        Some(DeferredAction::Management(continuation)),
+    )
+    .0
+}
+
 /// Persist a session-only change (no history entries).
 fn persist_only(model: &mut Model) -> Command<Effect, Event> {
     let change_id = Uuid::new_v4();
@@ -2078,6 +2164,11 @@ fn acknowledge_save(
                     }
                 }
                 announcement = Some(format!("{group_name} was created."));
+            }
+            ManagementOperationKind::ImportSplitwise => {
+                // Import into an existing group: no navigation, no identity
+                // change — just the announcement.
+                announcement = Some(format!("Imported {} into {group_name}.", pending.name));
             }
             ManagementOperationKind::RenameGroup => {
                 model.session.rename_error = None;
@@ -3397,6 +3488,13 @@ impl App for BorrowChecker {
                 render::render()
             }
             Event::CreateGroup => create_group(model),
+            Event::ImportSplitwiseCsv { group_id, csv } => {
+                import_splitwise_csv(model, group_id, csv)
+            }
+            Event::DismissImportError => {
+                model.session.import_error = None;
+                render::render()
+            }
             Event::RenameGroup {
                 group_id,
                 new_display_name,

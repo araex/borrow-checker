@@ -7,6 +7,7 @@
 slint::include_modules!();
 
 pub mod config;
+mod csv_import;
 pub mod invitation;
 mod logging;
 mod persist;
@@ -125,6 +126,9 @@ pub struct FormContext {
     group_id: String,
     custom_rows: Vec<String>,
     handled_management_outcome: Option<Uuid>,
+    /// Shell-side Splitwise import error (file unreadable), shown in the
+    /// import sheet alongside the core's validation errors.
+    import_file_error: Option<String>,
 }
 
 impl FormContext {
@@ -140,6 +144,7 @@ impl FormContext {
             group_id: String::new(),
             custom_rows: Vec::new(),
             handled_management_outcome: None,
+            import_file_error: None,
         }
     }
 }
@@ -162,6 +167,7 @@ fn management_kind_name(kind: ManagementOperationKind) -> &'static str {
     match kind {
         ManagementOperationKind::SelectIdentity => "SelectIdentity",
         ManagementOperationKind::CreateGroup => "CreateGroup",
+        ManagementOperationKind::ImportSplitwise => "ImportSplitwise",
         ManagementOperationKind::RenameGroup => "RenameGroup",
         ManagementOperationKind::SetHomeCurrency => "SetHomeCurrency",
         ManagementOperationKind::AddMember => "AddMember",
@@ -716,6 +722,14 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
         vm.error.clone()
     };
     ui.set_error_text(ss(error_text.unwrap_or_default()));
+    // The import sheet shows the shell-side file error first, then the core's
+    // CSV validation error.
+    let import_error = last_form_context
+        .borrow()
+        .import_file_error
+        .clone()
+        .or_else(|| vm.import_error.clone());
+    ui.set_import_error(ss(import_error.unwrap_or_default()));
     ui.set_error_retry_visible(vm.recovery_action.is_some());
     ui.set_save_pending(matches!(vm.save_state, SaveState::Saving { .. }));
     ui.set_write_locked(vm.save_state != SaveState::Idle || vm.loading_group);
@@ -1148,6 +1162,13 @@ fn complete_management_ui(ui: &AppWindow, completion: &ManagementOutcomeVm) -> O
             ui.set_new_group_person_can_submit(false);
             ui.set_new_group_person_match_id(ss(""));
             ui.set_new_group_person_match_label(ss(""));
+            Some("group-chooser".to_string())
+        }
+        ManagementOperationKind::ImportSplitwise => {
+            // The import landed: close the sheet and clear its inputs.
+            ui.set_sheet(ss(""));
+            ui.set_import_csv_path(ss(""));
+            ui.set_import_error(ss(""));
             Some("group-chooser".to_string())
         }
         ManagementOperationKind::RenameGroup if settings_target => {
@@ -2852,6 +2873,81 @@ fn wire_callbacks(
                     Event::Navigate(Screen::GroupNew)
                 };
                 dispatch(&ui, &core, &storage, event, last_form_context.as_ref());
+            }
+        });
+    }
+    // Splitwise CSV import: the sheet asks for the export file's path. The
+    // shell reads the file (like the SSH key file in backend setup) and hands
+    // the raw CSV text to the core, which imports it into the current group.
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_import_csv_opened(move || {
+            if let Some(ui) = ui_handle.upgrade() {
+                last_form_context.borrow_mut().import_file_error = None;
+                ui.set_sheet(ss("import"));
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::DismissImportError,
+                    last_form_context.as_ref(),
+                );
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_import_csv_path_changed(move |_text| {
+            if let Some(ui) = ui_handle.upgrade() {
+                last_form_context.borrow_mut().import_file_error = None;
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::DismissImportError,
+                    last_form_context.as_ref(),
+                );
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_import_csv_submitted(move |path| {
+            let Some(ui) = ui_handle.upgrade() else {
+                return;
+            };
+            let path = path.trim().to_string();
+            match csv_import::read_csv_file(&path) {
+                Ok(csv) => {
+                    last_form_context.borrow_mut().import_file_error = None;
+                    // The import targets the currently open group.
+                    let Some(group_id) = current_group_id(&core.borrow().view()) else {
+                        return;
+                    };
+                    dispatch(
+                        &ui,
+                        &core,
+                        &storage,
+                        Event::ImportSplitwiseCsv { group_id, csv },
+                        last_form_context.as_ref(),
+                    );
+                }
+                Err(error) => {
+                    // Unreadable file: a shell-side failure, so the core is
+                    // not involved — repaint with the shell-side error.
+                    last_form_context.borrow_mut().import_file_error = Some(error);
+                    let vm = core.borrow().view();
+                    push_view(&ui, &vm, last_form_context.as_ref());
+                }
             }
         });
     }

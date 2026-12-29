@@ -1212,6 +1212,8 @@ component BottomSheet inherits Rectangle {
     in property <bool> settlement-plan-requested: false;
     in property <bool> has-settlement-plan: false;
     in property <bool> settlement-plan-proven: false;
+    in-out property <string> import-csv-path: "";
+    in property <string> import-error: "";
     out property <bool> management-sheet: root.kind == "ledger" || root.kind == "member" || root.kind == "add-member";
     out property <bool> recovery-matches: root.kind == "member" ? root.recovery-operation-kind == "RemoveMember" && root.recovery-target-id == root.group-id && root.recovery-entity-id == root.member.id : root.kind == "add-member" ? root.recovery-target-id == root.group-id && (root.recovery-operation-kind == "AddMember" || (root.recovery-operation-kind == "AddPersonToGroup" && root.add-person-group-id == root.group-id)) : false;
     in property <length> safe-left;
@@ -1241,9 +1243,11 @@ component BottomSheet inherits Rectangle {
     callback cancel-save();
     callback record-settlement-plan();
     callback dismiss-settlement-plan();
+    callback import-csv-path-changed(text: string);
+    callback import-csv-submitted(path: string);
     background: Colors.scrim;
     accessible-role: groupbox;
-    accessible-label: root.kind == "payer" ? "Choose payer" : root.kind == "mode" ? "Choose split mode" : root.kind == "settle" ? "Settle up" : root.kind == "member" ? root.member.label : root.kind == "add-member" ? "Add member" : root.groups-title;
+    accessible-label: root.kind == "payer" ? "Choose payer" : root.kind == "mode" ? "Choose split mode" : root.kind == "settle" ? "Settle up" : root.kind == "member" ? root.member.label : root.kind == "add-member" ? "Add member" : root.kind == "import" ? "Import Splitwise CSV" : root.groups-title;
     accessible-description: root.kind == "member" && root.member.is_self ? root.member.label : "";
     TouchArea { clicked => { root.dismiss(); } }
     sheet-focus := FocusScope {
@@ -1253,7 +1257,7 @@ component BottomSheet inherits Rectangle {
             x: root.safe-left;
             y: root.height - max(root.safe-bottom, root.keyboard-height) - self.height;
             width: root.width - root.safe-left - root.safe-right;
-            height: min(root.kind == "add-member" ? 640px : root.kind == "member" ? 440px : root.kind == "ledger" ? 440px : root.kind == "settle" ? 440px : 320px, max(0px, root.height - root.safe-top - max(root.safe-bottom, root.keyboard-height) - Metrics.s4));
+            height: min(root.kind == "add-member" ? 640px : root.kind == "member" ? 440px : root.kind == "ledger" ? 440px : root.kind == "settle" ? 440px : root.kind == "import" ? 360px : 320px, max(0px, root.height - root.safe-top - max(root.safe-bottom, root.keyboard-height) - Metrics.s4));
             background: Colors.sheet;
             border-color: Colors.outline;
             border-width: 1px;
@@ -1267,10 +1271,10 @@ component BottomSheet inherits Rectangle {
                     height: sheet-heading-text.preferred-height;
                     vertical-stretch: 0;
                     accessible-role: groupbox;
-                    accessible-label: root.kind == "payer" ? "Choose payer" : root.kind == "mode" ? "Choose split mode" : root.kind == "settle" ? "Settle up" : root.kind == "member" ? root.member.label : root.kind == "add-member" ? "Add member" : root.groups-title;
+                    accessible-label: root.kind == "payer" ? "Choose payer" : root.kind == "mode" ? "Choose split mode" : root.kind == "settle" ? "Settle up" : root.kind == "member" ? root.member.label : root.kind == "add-member" ? "Add member" : root.kind == "import" ? "Import Splitwise CSV" : root.groups-title;
                     init => { self.focus(); }
                     sheet-heading-text := Heading {
-                        text: root.kind == "payer" ? "Choose payer" : root.kind == "mode" ? "Choose split mode" : root.kind == "settle" ? "Settle up" : root.kind == "member" ? root.member.label : root.kind == "add-member" ? "Add member" : root.groups-title;
+                        text: root.kind == "payer" ? "Choose payer" : root.kind == "mode" ? "Choose split mode" : root.kind == "settle" ? "Settle up" : root.kind == "member" ? root.member.label : root.kind == "add-member" ? "Add member" : root.kind == "import" ? "Import Splitwise CSV" : root.groups-title;
                         accessible-label: self.text;
                     }
                 }
@@ -1386,6 +1390,46 @@ component BottomSheet inherits Rectangle {
                                 text: "Discard draft";
                                 enabled: !root.write-locked;
                                 clicked => { root.discard-group-draft(); }
+                            }
+                        }
+                        if root.kind == "import": VerticalLayout {
+                            spacing: Metrics.s2;
+                            Small {
+                                text: "Add the expenses of a Splitwise group export (in Splitwise: open the group, then Download CSV) to this group. People are matched to the members in order. Enter the export file's path.";
+                                accessible-label: "Add the expenses of a Splitwise group export to this group. People are matched to the members in order. Enter the export file's path.";
+                                wrap: word-wrap;
+                            }
+                            TextField {
+                                label: "CSV file path";
+                                value <=> root.import-csv-path;
+                                enabled: !root.write-locked;
+                                focus-id: "import-csv-path";
+                                requested-focus-id: root.requested-focus-id;
+                                focus-generation: root.focus-generation;
+                                keyboard-height: root.keyboard-height;
+                                scroll-offset <=> root.scroll-offset;
+                                viewport-height: sheet-scroll.height;
+                                viewport-y: sheet-scroll.absolute-position.y;
+                                edited(text) => { root.import-csv-path-changed(text); }
+                                accepted => {
+                                    if root.import-csv-path != "" && !root.write-locked {
+                                        root.import-csv-submitted(root.import-csv-path);
+                                    }
+                                }
+                            }
+                            if root.import-error != "": Small {
+                                text: root.import-error;
+                                color: Colors.warning-ink;
+                                accessible-label: root.import-error;
+                                accessible-live-region: AccessibleLiveness.polite;
+                                wrap: word-wrap;
+                            }
+                            Btn {
+                                text: "Import";
+                                filled: true;
+                                enabled: root.import-csv-path != "" && !root.write-locked;
+                                accessible-label: "Import";
+                                clicked => { root.import-csv-submitted(root.import-csv-path); }
                             }
                         }
                         if root.kind == "member": VerticalLayout {
@@ -1810,6 +1854,8 @@ export component AppWindow inherits Window {
     in-out property <string> add-person-no-match: "";
     in-out property <string> add-person-empty: "Everyone is already in this group.";
     in-out property <SettingsMemberItem> selected-member;
+    in-out property <string> import-csv-path: "";
+    in property <string> import-error: "";
 
     in-out property <string> form-description: "";
     in-out property <string> form-amount: "";
@@ -1913,6 +1959,9 @@ export component AppWindow inherits Window {
     callback new-group-clicked();
     callback group-settings-clicked();
     callback switch-identity-clicked();
+    callback import-csv-opened();
+    callback import-csv-path-changed(text: string);
+    callback import-csv-submitted(path: string);
     callback new-group-name-changed(text: string);
     callback new-group-creator-name-changed(text: string);
     callback new-group-participant-toggled(id: string, checked: bool);
@@ -3141,6 +3190,12 @@ export component AppWindow inherits Window {
                                 }
                             }
                         }
+                        Btn {
+                            text: "Import Splitwise CSV…";
+                            enabled: root.settings-group-id != "" && !root.write-locked;
+                            accessible-label: "Import Splitwise CSV";
+                            clicked => { root.import-csv-opened(); }
+                        }
                     }
                 }
 
@@ -3512,6 +3567,8 @@ export component AppWindow inherits Window {
             settlement-plan-requested: root.settlement-plan-requested;
             has-settlement-plan: root.has-settlement-plan;
             settlement-plan-proven: root.settlement-plan-proven;
+            import-csv-path <=> root.import-csv-path;
+            import-error: root.import-error;
             write-locked: root.write-locked;
             save-pending: root.save-pending;
             error-text: root.error-text;
@@ -3593,6 +3650,8 @@ export component AppWindow inherits Window {
                 root.record-event("dismiss_settlement_plan");
                 root.dismiss-settlement-plan();
             }
+            import-csv-path-changed(text) => { root.record-event("import_csv_path"); root.import-csv-path-changed(text); }
+            import-csv-submitted(path) => { root.record-event("import_csv_submit"); root.import-csv-submitted(path); }
         }
     }
 
