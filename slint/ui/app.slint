@@ -300,6 +300,9 @@ component AppBar inherits Rectangle {
     in property <bool> save-enabled;
     in property <bool> debug: false;
     in property <bool> has-group: false;
+    // True while a sync is computing: the sync arrow spins (home page only).
+    in property <bool> syncing: false;
+    in property <bool> reduced-motion: false;
     callback back-clicked();
     callback sync-clicked();
     callback storage-clicked();
@@ -397,6 +400,16 @@ component AppBar inherits Rectangle {
                 color: Colors.ink;
                 width: 24px;
                 height: 24px;
+                // Spin the arrow around its center while a sync is computing;
+                // 360deg loops seamlessly back to 0deg.
+                transform-rotation: root.syncing ? 360deg : 0deg;
+                animate transform-rotation {
+                    duration: 1s;
+                    iteration-count: -1;
+                    angle-interpolation: AngleInterpolation.linear;
+                    easing: linear;
+                    enabled: root.syncing && !root.reduced-motion;
+                }
             }
             PendingDot {
                 // Centered on the icon's top-right corner, nudged 2px out —
@@ -2047,6 +2060,8 @@ export component AppWindow inherits Window {
     // It exposes no public getter; this property is only a manual/fixture override.
     in property <bool> reduced-motion: false;
     in-out property <bool> spinner-started: false;
+    // True while a sync attempt is computing: the app bar's sync arrow spins.
+    in-out property <bool> syncing: false;
     in-out property <length> keyboard-height: root.virtual-keyboard-size.height;
     in-out property <bool> ime-back-consumed: false;
     changed keyboard-height => { root.ime-back-consumed = false; }
@@ -2745,6 +2760,8 @@ export component AppWindow inherits Window {
                             focus-generation: root.focus-generation;
                             debug: root.debug;
                             has-group: root.has-group;
+                            syncing: root.syncing;
+                            reduced-motion: root.reduced-motion;
                             sync-clicked => { root.record-event("sync"); root.sync-clicked(); }
                             storage-clicked => { root.record-event("storage_settings"); root.storage-clicked(); }
                             ledger-clicked => { root.record-event("open_ledger"); root.show-sheet("ledger", "group-chooser"); root.open-ledger(); }

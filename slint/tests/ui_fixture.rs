@@ -908,6 +908,13 @@ impl ShellFixture {
         );
     }
 
+    /// Dispatch a sync and pump the worker's report back in, so the in-flight
+    /// flag clears exactly like the production pump timer would.
+    fn sync(&self) {
+        self.dispatch(Event::Sync);
+        testing::wait_for_sync(&self.app, &self.core, &self.storage, self.context.as_ref());
+    }
+
     fn wire(&self) {
         testing::wire(&self.app, &self.core, &self.storage, &self.context);
     }
@@ -1113,16 +1120,12 @@ fn shell_failed_sync_shows_persistent_banner_until_next_attempt() {
     let fixture = ShellFixture::new("sync-error");
     assert_eq!(fixture.app.get_sync_error_text(), "");
 
-    // Start a sync attempt without letting the fixture shell auto-run it:
-    // the local JSON backend's sync always succeeds, and the shell answers
-    // Effect::Sync immediately, which would clear the in-flight flag before
-    // the failed report below arrives. With no backend in the shared slot,
-    // dispatch only runs the core reducer (which records the attempt and
-    // clears any previous sync_error) and drops the Sync effect.
-    let backend = fixture.storage.borrow().clone();
-    *fixture.storage.borrow_mut() = None;
+    // Start a sync attempt but don't pump the worker: the local JSON
+    // backend's worker succeeds, but its outcome stays queued (the fixture
+    // only pumps via sync()), so the failed report below is the one that
+    // lands while the attempt is in flight.
     fixture.dispatch(Event::Sync);
-    *fixture.storage.borrow_mut() = backend;
+    assert!(fixture.app.get_syncing(), "attempt is in flight");
 
     // The failed sync report arrives through the real dispatch path. The
     // fixture never synced before, so the attempt started above is id 1.
@@ -1143,6 +1146,7 @@ fn shell_failed_sync_shows_persistent_banner_until_next_attempt() {
         conflicts: 0,
         error: Some(SYNC_ERROR.to_string()),
     });
+    assert!(!fixture.app.get_syncing(), "the report cleared the flag");
     // The failure leaves a persistent banner, and the same message is not
     // duplicated as a transient toast overlay.
     assert_eq!(fixture.app.get_sync_error_text(), SYNC_ERROR);
@@ -1162,9 +1166,10 @@ fn shell_failed_sync_shows_persistent_banner_until_next_attempt() {
     );
 
     // A new sync attempt clears session.sync_error, so the banner goes away.
-    // The shell runs the local JSON sync here; it succeeds and reports back
-    // with no error, so the cleared state is what gets rendered.
-    fixture.dispatch(Event::Sync);
+    // The shell runs the local JSON sync on its worker here; it succeeds
+    // and the pumped report carries no error, so the cleared state is what
+    // gets rendered.
+    fixture.sync();
     assert_eq!(fixture.app.get_sync_error_text(), "");
     assert!(
         ElementHandle::find_by_accessible_label(&fixture.app, SYNC_ERROR)

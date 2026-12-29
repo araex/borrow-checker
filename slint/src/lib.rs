@@ -133,6 +133,13 @@ pub struct FormContext {
     /// Dropping the handle cancels the timer, so a newer toast simply
     /// replaces the entry.
     toast_timer: Option<slint::Timer>,
+    /// In-flight sync worker state, per app instance (not a global): the
+    /// worker sends its outcome into `sync_outcome_rx` and the UI thread
+    /// drains it in [`drain_sync_outcomes`]. Keeping this on the form
+    /// context means parallel tests/windows can never drain each other's
+    /// outcomes.
+    sync_outcome_rx: Option<std::sync::mpsc::Receiver<SyncOutcome>>,
+    sync_worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl FormContext {
@@ -150,6 +157,8 @@ impl FormContext {
             handled_management_outcome: None,
             import_file_error: None,
             toast_timer: None,
+            sync_outcome_rx: None,
+            sync_worker: None,
         }
     }
 }
@@ -828,6 +837,7 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
     }
     ui.set_page(ss(page));
     ui.set_pending(i32::try_from(vm.pending).unwrap_or(i32::MAX));
+    ui.set_syncing(vm.syncing);
     ui.set_setup_backend(ss(if vm.setup.backend.is_empty() {
         "git"
     } else {
@@ -1393,14 +1403,37 @@ fn dispatch(
             logging::log_effect(effect);
         }
         for effect in effects {
-            if let Effect::OpenBackend(request) = effect {
-                handle_open_backend(
+            match effect {
+                Effect::OpenBackend(request) => {
+                    handle_open_backend(
+                        ui,
+                        core,
+                        storage,
+                        request.operation.config,
+                        last_form_context,
+                    );
+                }
+                // No backend is open, so no worker can run: answer the
+                // attempt immediately with an error so `syncing` cannot
+                // stick true (which would also block backend switching and
+                // storage removal through the in-flight guards).
+                Effect::Sync(request) => dispatch(
                     ui,
                     core,
                     storage,
-                    request.operation.config,
+                    Event::Synced {
+                        attempt_id: request.operation.attempt_id,
+                        integrated: 0,
+                        pushed: false,
+                        pending: Vec::new(),
+                        version: 0,
+                        model: None,
+                        conflicts: 0,
+                        error: Some("No storage is open.".to_string()),
+                    },
                     last_form_context,
-                );
+                ),
+                _ => {}
             }
         }
         // Repaint like the with-backend path: on a fresh device (no backend
@@ -1410,7 +1443,7 @@ fn dispatch(
         push_view(ui, &vm, last_form_context);
         return;
     };
-    dispatch_backend(ui, core, &*backend, storage, event, last_form_context);
+    dispatch_backend(ui, core, &backend, storage, event, last_form_context);
 }
 
 /// Staged backend-switch outcome: the opened destination storage, its loaded
@@ -1479,18 +1512,22 @@ fn open_parsed_backend(
     mut parsed: config::BackendConfig,
     last_form_context: &RefCell<FormContext>,
 ) {
-    // Block switching while a save is unresolved: the frozen operation
-    // belongs to the current backend.
-    if core.borrow().view().save_state != SaveState::Idle {
+    // Block switching while a save is unresolved or a sync is computing: the
+    // frozen operation belongs to the current backend.
+    let view = core.borrow().view();
+    if view.save_state != SaveState::Idle || view.syncing {
+        let waiting = if view.syncing {
+            "Wait for the current sync to finish before switching backends."
+        } else {
+            "Wait for the current save to finish before switching backends."
+        };
         dispatch(
             ui,
             core,
             shared,
             Event::BackendOpened {
                 ok: false,
-                error: Some(
-                    "Wait for the current save to finish before switching backends.".to_string(),
-                ),
+                error: Some(waiting.to_string()),
             },
             last_form_context,
         );
@@ -1608,14 +1645,18 @@ fn remove_storage(
     storage: &SharedStorage,
     last_form_context: &RefCell<FormContext>,
 ) {
-    if core.borrow().view().save_state != SaveState::Idle {
+    let view = core.borrow().view();
+    if view.save_state != SaveState::Idle || view.syncing {
+        let waiting = if view.syncing {
+            "Wait for the current sync to finish before removing the storage."
+        } else {
+            "Wait for the current save to finish before removing the storage."
+        };
         dispatch(
             ui,
             core,
             storage,
-            Event::StorageRemoveFailed(
-                "Wait for the current save to finish before removing the storage.".to_string(),
-            ),
+            Event::StorageRemoveFailed(waiting.to_string()),
             last_form_context,
         );
         return;
@@ -1689,6 +1730,192 @@ struct ScanState {
     rx: Option<std::sync::mpsc::Receiver<scan::ScanEvent>>,
     stop: Option<Arc<std::sync::atomic::AtomicBool>>,
     handle: Option<std::thread::JoinHandle<()>>,
+}
+
+/// A finished sync computation handed back from the sync worker thread to the
+/// UI thread: the report event plus the shell-side remote-recovery flag
+/// derived from the same report. Every field is `Send`. The channel lives on
+/// the per-app [`FormContext`] (not a global): the worker only sends its
+/// outcome into it, and the UI thread pulls it in [`drain_sync_outcomes`] —
+/// the shell's `Rc` core never crosses to the worker thread.
+struct SyncOutcome {
+    event: Event,
+    remote_recovery: bool,
+}
+
+// The form context wired in `wire_callbacks`, kept on the UI thread so the
+// lazily started sync pump timer (created inside UI callbacks, where a window
+// context exists) can reach the same context the dispatch path uses.
+// The pump timer is started on the first sync; production only — under the
+// testing backend's no-event-loop init a timer never fires, so tests pump via
+// `testing::wait_for_sync` instead.
+thread_local! {
+    static WIRED_FORM_CONTEXT: RefCell<Option<Rc<RefCell<FormContext>>>> =
+        const { RefCell::new(None) };
+    static SYNC_PUMP_TIMER: RefCell<Option<slint::Timer>> = const { RefCell::new(None) };
+}
+
+/// Run one sync attempt against storage and build its report. Runs on the sync
+/// worker thread: the UI event loop must stay free so the sync arrow keeps
+/// spinning while the storage call computes.
+fn compute_sync_outcome(backend: &dyn Storage, attempt_id: u64) -> SyncOutcome {
+    let (integrated, pushed, pending, failure, conflicts) = match backend.sync() {
+        Ok(report) => (
+            report.integrated,
+            report.pushed,
+            report.pending,
+            report.failure,
+            report.conflicts,
+        ),
+        Err(error) => {
+            let pending = backend
+                .load()
+                .ok()
+                .flatten()
+                .map(|state| state.pending)
+                .unwrap_or_default();
+            (0, false, pending, Some(error), 0)
+        }
+    };
+    tracing::debug!(
+        attempt_id,
+        integrated,
+        pushed,
+        pending = pending.len(),
+        failed = failure.is_some(),
+        "sync executed"
+    );
+    // Hydrate whenever the sync integrated remote events — even
+    // when a failure followed the retained integration (the
+    // contract requires hydration on failed publication too).
+    let model = if integrated > 0 {
+        match persist::load_reconciliation(backend) {
+            Ok(model) => model,
+            Err(error) => {
+                tracing::error!("failed to reload after sync: {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let version = backend.current_version().unwrap_or(0);
+    // Offer the in-app recovery path when the remote is
+    // authoritatively uninitialized but the local store is
+    // established (protocol section 7): the explicit initializer
+    // publishes the manifest alone and the sync can be retried.
+    // Any other sync outcome clears the offer.
+    let remote_recovery = match &failure {
+        Some(StorageError::RemoteUninitialized) => backend
+            .load()
+            .ok()
+            .flatten()
+            .is_some_and(|state| state.manifest.is_some()),
+        _ => false,
+    };
+    // The core hydrates the integrated model BEFORE recording any
+    // error, so the real SyncReport failure passes through: core
+    // records session.sync_error and notifies (surfaced as the
+    // toast) instead of the shell masking the failure.
+    let event = Event::Synced {
+        attempt_id,
+        integrated,
+        pushed,
+        pending,
+        version,
+        model: model.map(Box::new),
+        conflicts,
+        error: failure.map(|error| persist::sync_error_message(&error)),
+    };
+    SyncOutcome {
+        event,
+        remote_recovery,
+    }
+}
+
+/// Spawn the sync worker for one attempt. The core admits at most one
+/// in-flight sync, so any previous worker has already delivered its outcome;
+/// joining it just reclaims its thread (outside the `FormContext` borrow,
+/// like [`stop_scan_session`] joins outside its state lock).
+fn spawn_sync_worker(
+    backend: Arc<dyn Storage>,
+    attempt_id: u64,
+    last_form_context: &RefCell<FormContext>,
+) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let outcome = compute_sync_outcome(&*backend, attempt_id);
+        // If the UI side is gone (window closed), drop the outcome silently.
+        let _ = tx.send(outcome);
+    });
+    let previous = {
+        let mut context = last_form_context.borrow_mut();
+        context.sync_outcome_rx = Some(rx);
+        context.sync_worker.replace(handle)
+    };
+    if let Some(previous) = previous {
+        let _ = previous.join();
+    }
+}
+
+/// Start the sync pump timer once, on the first sync. Must run inside a UI
+/// callback (a live window context) — a timer started before the event loop
+/// would not register. Under the no-event-loop testing backend this no-ops;
+/// tests pump via [`testing::wait_for_sync`] instead.
+fn ensure_sync_pump_timer(ui: &AppWindow, core: &SharedCore, storage: &SharedStorage) {
+    SYNC_PUMP_TIMER.with(|slot| {
+        if slot.borrow().is_some() {
+            return;
+        }
+        let timer = slint::Timer::default();
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        timer.start(
+            slint::TimerMode::Repeated,
+            std::time::Duration::from_millis(50),
+            move || {
+                let Some(ui) = ui_handle.upgrade() else {
+                    // Window gone (e.g. Android activity hidden): stop the
+                    // pump for good instead of firing a no-op forever.
+                    SYNC_PUMP_TIMER.with(|slot| {
+                        if let Some(timer) = slot.borrow().as_ref() {
+                            timer.stop();
+                        }
+                        *slot.borrow_mut() = None;
+                    });
+                    return;
+                };
+                let Some(context) = WIRED_FORM_CONTEXT.with(|slot| slot.borrow().clone()) else {
+                    return;
+                };
+                drain_sync_outcomes(&ui, &core, &storage, context.as_ref());
+            },
+        );
+        *slot.borrow_mut() = Some(timer);
+    });
+}
+
+/// Move finished sync outcomes from the worker's channel into the UI. The
+/// production pump is the [`SYNC_PUMP_TIMER`] firing on the UI thread; tests
+/// call this directly through [`testing::wait_for_sync`].
+fn drain_sync_outcomes(
+    ui: &AppWindow,
+    core: &SharedCore,
+    storage: &SharedStorage,
+    last_form_context: &RefCell<FormContext>,
+) {
+    let outcomes: Vec<SyncOutcome> = {
+        let context = last_form_context.borrow();
+        match &context.sync_outcome_rx {
+            Some(rx) => rx.try_iter().collect(),
+            None => Vec::new(),
+        }
+    };
+    for outcome in outcomes {
+        last_form_context.borrow_mut().remote_recovery = outcome.remote_recovery;
+        dispatch(ui, core, storage, outcome.event, last_form_context);
+    }
 }
 
 /// Stop any running scan session and reap its worker thread. Called on
@@ -1812,7 +2039,7 @@ fn gray_frame_image(frame: &scan::GrayFrame) -> slint::Image {
 fn dispatch_backend(
     ui: &AppWindow,
     core: &SharedCore,
-    backend: &dyn Storage,
+    backend: &Arc<dyn Storage>,
     shared: &SharedStorage,
     event: Event,
     last_form_context: &RefCell<FormContext>,
@@ -1843,9 +2070,12 @@ fn dispatch_backend(
     if screen_before != screen_after {
         tracing::debug!(from = ?screen_before, to = ?screen_after, "screen changed");
     }
-    // Emit an in-flight group read before executing its effect. Storage is
-    // synchronous in this MVP, but the UI still receives the loading state
-    // rather than only the completed success/failure state.
+    // Emit an in-flight read (group load, save, sync) before executing its
+    // effect. Reads and saves are synchronous in this MVP, but the UI still
+    // receives the in-progress state rather than only the completed
+    // success/failure state; sync computes on a worker thread, so its
+    // in-progress state — the spinning sync arrow — stays on screen for the
+    // whole computation.
     let in_flight = core.borrow().view();
     if projects_in_flight_view(&in_flight) {
         push_view(ui, &in_flight, last_form_context);
@@ -1867,81 +2097,14 @@ fn dispatch_backend(
             }
             Effect::Sync(request) => {
                 let attempt_id = request.operation.attempt_id;
-                let (integrated, pushed, pending, failure, conflicts) = match backend.sync() {
-                    Ok(report) => (
-                        report.integrated,
-                        report.pushed,
-                        report.pending,
-                        report.failure,
-                        report.conflicts,
-                    ),
-                    Err(error) => {
-                        let pending = backend
-                            .load()
-                            .ok()
-                            .flatten()
-                            .map(|state| state.pending)
-                            .unwrap_or_default();
-                        (0, false, pending, Some(error), 0)
-                    }
-                };
-                tracing::debug!(
-                    attempt_id,
-                    integrated,
-                    pushed,
-                    pending = pending.len(),
-                    failed = failure.is_some(),
-                    "sync executed"
-                );
-                // Hydrate whenever the sync integrated remote events — even
-                // when a failure followed the retained integration (the
-                // contract requires hydration on failed publication too).
-                let model = if integrated > 0 {
-                    match persist::load_reconciliation(backend) {
-                        Ok(model) => model,
-                        Err(error) => {
-                            tracing::error!("failed to reload after sync: {error}");
-                            None
-                        }
-                    }
-                } else {
-                    None
-                };
-                let version = backend.current_version().unwrap_or(0);
-                // Offer the in-app recovery path when the remote is
-                // authoritatively uninitialized but the local store is
-                // established (protocol section 7): the explicit initializer
-                // publishes the manifest alone and the sync can be retried.
-                // Any other sync outcome clears the offer.
-                let remote_recovery = match &failure {
-                    Some(StorageError::RemoteUninitialized) => backend
-                        .load()
-                        .ok()
-                        .flatten()
-                        .is_some_and(|state| state.manifest.is_some()),
-                    _ => false,
-                };
-                last_form_context.borrow_mut().remote_recovery = remote_recovery;
-                // The core hydrates the integrated model BEFORE recording any
-                // error, so the real SyncReport failure passes through: core
-                // records session.sync_error and notifies (surfaced as the
-                // toast) instead of the shell masking the failure.
-                dispatch(
-                    ui,
-                    core,
-                    shared,
-                    Event::Synced {
-                        attempt_id,
-                        integrated,
-                        pushed,
-                        pending,
-                        version,
-                        model: model.map(Box::new),
-                        conflicts,
-                        error: failure.map(|error| persist::sync_error_message(&error)),
-                    },
-                    last_form_context,
-                );
+                // Compute the sync on a worker thread so the UI event loop
+                // stays free: the in-flight view pushed above already shows
+                // the spinning sync arrow, and it keeps animating until the
+                // report arrives. The report is pumped back into dispatch on
+                // the UI thread by the sync pump timer (production) or
+                // testing::wait_for_sync (tests).
+                spawn_sync_worker(backend.clone(), attempt_id, last_form_context);
+                ensure_sync_pump_timer(ui, core, shared);
             }
             Effect::Persist(request) => {
                 let original = request.operation;
@@ -2418,7 +2581,7 @@ fn update_add_person_search(ui: &AppWindow, text: &str) {
 }
 
 fn projects_in_flight_view(vm: &ViewModel) -> bool {
-    vm.loading_group || matches!(vm.save_state, SaveState::Saving { .. })
+    vm.loading_group || vm.syncing || matches!(vm.save_state, SaveState::Saving { .. })
 }
 
 fn recovery_matches_ui(ui: &AppWindow, vm: &ViewModel) -> bool {
@@ -2474,6 +2637,9 @@ fn wire_callbacks(
     storage: &SharedStorage,
     last_form_context: &Rc<RefCell<FormContext>>,
 ) {
+    // Register the form context for the sync pump timer, which is started
+    // lazily inside UI callbacks (see ensure_sync_pump_timer).
+    WIRED_FORM_CONTEXT.with(|slot| *slot.borrow_mut() = Some(last_form_context.clone()));
     macro_rules! wire {
         ($method:ident, ($($arg:ident),*), $body:block) => {{
             let ui_handle = ui.as_weak();
@@ -4147,6 +4313,31 @@ pub mod testing {
         super::drain_scan_events(ui, core, storage, context);
     }
 
+    /// Pump the sync worker's outcome into the UI until the in-flight sync
+    /// attempt finishes (`syncing` clears). The production pump is a Slint
+    /// timer firing on the UI thread; the testing backend runs no event
+    /// loop, so tests call this in a poll loop instead. Call after
+    /// dispatching `Event::Sync` with a backend open.
+    pub fn wait_for_sync(
+        ui: &AppWindow,
+        core: &SharedCore,
+        storage: &SharedStorage,
+        context: &RefCell<FormContext>,
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            super::drain_sync_outcomes(ui, core, storage, context);
+            if !core.borrow().view().syncing {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "sync did not finish within 30s"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     /// Stop any running scan session (test teardown).
     pub fn stop_scan() {
         super::stop_scan_session();
@@ -4291,5 +4482,52 @@ mod tests {
         vm.save_state = SaveState::Idle;
         vm.loading_group = true;
         assert!(projects_in_flight_view(&vm));
+    }
+
+    #[test]
+    fn syncing_is_projected_before_sync_effects() {
+        let core = Core::new_with(BorrowChecker, borrowchecker_core::Model::default());
+        let mut vm = core.view();
+        assert!(!vm.syncing);
+        assert!(!projects_in_flight_view(&vm));
+        vm.syncing = true;
+        assert!(projects_in_flight_view(&vm));
+    }
+
+    #[test]
+    fn sync_without_backend_is_answered_immediately() {
+        use i_slint_backend_testing::init_no_event_loop;
+        init_no_event_loop();
+        let app = AppWindow::new().unwrap();
+        let core = testing::core_with(borrowchecker_core::Model::default());
+        // No backend open: no worker can run, so the shell answers the
+        // attempt right away — `syncing` must not stick true (it would
+        // otherwise also block backend switching/removal).
+        let storage: SharedStorage = Rc::new(RefCell::new(None));
+        let context = testing::form_context();
+        testing::dispatch(&app, &core, &storage, Event::Sync, context.as_ref());
+        assert!(!app.get_syncing());
+        assert_eq!(app.get_sync_error_text(), "No storage is open.");
+    }
+
+    #[test]
+    fn sync_computes_on_a_worker_until_pumped() {
+        use i_slint_backend_testing::init_no_event_loop;
+        init_no_event_loop();
+        let dir =
+            std::env::temp_dir().join(format!("borrowchecker-sync-worker-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let storage = testing::storage(dir.join("state.json"));
+        let app = AppWindow::new().unwrap();
+        let core = testing::core_with(borrowchecker_core::Model::default());
+        let context = testing::form_context();
+        // With a backend open, Event::Sync spawns the worker: the UI flag
+        // flips on immediately (the arrow spins) and clears only once the
+        // report is pumped back in.
+        testing::dispatch(&app, &core, &storage, Event::Sync, context.as_ref());
+        assert!(app.get_syncing(), "sync is in flight after Event::Sync");
+        testing::wait_for_sync(&app, &core, &storage, context.as_ref());
+        assert!(!app.get_syncing(), "the pumped report cleared the flag");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

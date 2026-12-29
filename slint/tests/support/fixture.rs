@@ -466,6 +466,7 @@ pub(super) fn fixture(name: &str) -> AppWindow {
     bool_property!("assigned-ok", set_assigned_ok);
     bool_property!("debug", set_debug);
     bool_property!("reduced-motion", set_reduced_motion);
+    bool_property!("syncing", set_syncing);
     string_property!("groups-sheet-title", set_groups_sheet_title);
     string_property!("loading-group-label", set_loading_group_label);
     string_property!("retry-group-load-label", set_retry_group_load_label);

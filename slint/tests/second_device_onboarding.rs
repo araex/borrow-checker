@@ -58,6 +58,7 @@ fn second_device_adopts_primed_remote_and_can_pick_member_on_gate() {
     );
     testing::dispatch(&app, &core_a, &storage_a, Event::CreateGroup, ctx.as_ref());
     testing::dispatch(&app, &core_a, &storage_a, Event::Sync, ctx.as_ref());
+    testing::wait_for_sync(&app, &core_a, &storage_a, ctx.as_ref());
     {
         let b = storage_a.borrow().clone().unwrap();
         assert!(

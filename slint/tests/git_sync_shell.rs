@@ -101,8 +101,13 @@ fn shell_sync_pushes_local_changes_to_remote() {
         assert!(!loaded.pending.is_empty(), "local commits are pending");
     }
 
-    // Sync via the same event the sync button sends.
+    // Sync via the same event the sync button sends. The sync computes on a
+    // worker thread: the UI flag flips on immediately (the arrow would be
+    // spinning) and clears once the report is pumped back in.
     testing::dispatch(&app, &core, &storage, Event::Sync, context.as_ref());
+    assert!(app.get_syncing(), "sync is in flight after Event::Sync");
+    testing::wait_for_sync(&app, &core, &storage, context.as_ref());
+    assert!(!app.get_syncing(), "the report cleared the in-flight flag");
 
     // The remote now has main with the manifest and the event files.
     let out = std::process::Command::new("git")

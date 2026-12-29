@@ -262,6 +262,7 @@ fn seeded_expenses_render_through_the_real_ui() {
     );
 
     dispatch(&app_a, &core_a, &storage_a, ctx_a.as_ref(), Event::Sync);
+    testing::wait_for_sync(&app_a, &core_a, &storage_a, ctx_a.as_ref());
     {
         let backend = storage_a.borrow().clone().unwrap();
         assert!(

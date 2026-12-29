@@ -49,10 +49,13 @@ wiring. Breaking changes were allowed: no backward-compat layer, format v4
    construction). No rebase. `version` = number of change files reachable from
    HEAD.
 5. **Sync flow** (`Event::Sync`, sent by the sync button): the core emits
-   `Effect::Sync(SyncOperation { attempt_id })`; the shell calls
-   `Storage::sync()` and answers with `Event::Synced { attempt_id, integrated,
+   `Effect::Sync(SyncOperation { attempt_id })`; the shell runs
+   `Storage::sync()` on a worker thread (the UI event loop stays free, so the
+   sync button's arrow keeps spinning while it computes) and answers on the
+   UI thread with `Event::Synced { attempt_id, integrated,
    pushed, pending, version, model, conflicts, error }`
-   (`core/src/lib.rs:679-690, 901-908`). There is no persisted `data.synced`
+   (`core/src/lib.rs:679-690, 901-908`; shell: `compute_sync_outcome` /
+   `drain_sync_outcomes` in `slint/src/lib.rs`). There is no persisted `data.synced`
    event. Push is gated **resolve-before-push**: storage folds the complete
    candidate union and refuses to publish while `Fold.open_conflicts > 0`
    (`storage/src/lib.rs:74-78`; `storage-git/src/sync.rs:1239-1243`); the
