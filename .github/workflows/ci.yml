@@ -226,8 +226,9 @@ jobs:
           grep -q "<release version=\"$v\"" flathub/io.github.araex.BorrowChecker.metainfo.xml
       - name: manifest source pin exists in this repo
         run: |
-          sha=$(sed -n 's/^        commit: \([0-9a-f]\{40\}\)/\1/p' flathub/io.github.araex.BorrowChecker.yml)
-          git cat-file -e "$sha^{commit}"
+          # Accepts either a `commit:` pin (SHA) or a `tag:` pin (tag name).
+          ref=$(sed -n -e 's/^        commit: \(.*\)/\1/p' -e 's/^        tag: \(.*\)/\1/p' flathub/io.github.araex.BorrowChecker.yml | head -1)
+          git cat-file -e "$ref^{commit}"
       - name: flatpak-builder build (committed manifest against file:// at HEAD)
         if: github.event_name == 'push' || steps.packaging.outputs.packaging == 'true'
         run: |
@@ -237,6 +238,7 @@ jobs:
           mkdir -p .flatpak-builder/ccache
           sed -e "s|^        url: https://github.com/araex/borrow-checker.git|        url: file://${GITHUB_WORKSPACE}|" \
               -e "s|^        commit: .*|        commit: ${GITHUB_SHA}|" \
+              -e "s|^        tag: .*|        commit: ${GITHUB_SHA}|" \
               -e "s|^      - cargo-sources.json|      - ${GITHUB_WORKSPACE}/flathub/cargo-sources.json|" \
               -e "s|^      - cargo build --release --locked|      - mkdir -p /run/ccache/cargo-target \&\& ln -sfn /run/ccache/cargo-target target\n      - cargo build --release --locked|" \
               flathub/io.github.araex.BorrowChecker.yml > /tmp/manifest-ci.yml

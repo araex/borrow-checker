@@ -41,6 +41,7 @@ SHA=$(git rev-parse HEAD)
 # absolute path.
 sed -e "s|^        url: https://github.com/araex/borrow-checker.git|        url: $REPO_URL|" \
     -e "s|^        commit: .*|        commit: $SHA|" \
+    -e "s|^        tag: .*|        commit: $SHA|" \
     -e "s|^      - cargo-sources.json|      - $PWD/flathub/cargo-sources.json|" \
     "$MANIFEST" > "$LOCAL_MANIFEST"
 
