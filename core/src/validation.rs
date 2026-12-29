@@ -755,12 +755,25 @@ pub fn ratio_to_decimal_text(ratio: &Ratio) -> Option<String> {
     Some(BigDecimal::new(numer, scale).normalized().to_string())
 }
 
-/// The group's home currency: the explicit group setting saved in the
-/// backend, defaulting to EUR when never set (fx-multi-currency design D6).
+/// The group's effective home currency: the explicit group setting when set,
+/// otherwise derived from the first expense's tracking currency (EUR when the
+/// group has no expenses yet) — fx-multi-currency design D6 as revised by D11.
+/// Deriving (rather than defaulting to EUR) keeps existing non-EUR groups on
+/// their own currency; the derivation is deterministic across devices because
+/// every device replays the same event log.
 pub fn group_currency(model: &Model, group_id: Uuid) -> String {
     model
         .group(group_id)
-        .map(|group| group.home_currency().to_string())
+        .map(|group| {
+            group.home_currency.clone().unwrap_or_else(|| {
+                model
+                    .expenses
+                    .iter()
+                    .find(|expense| expense.group_id == group_id)
+                    .map(|expense| expense.tracking_currency().to_string())
+                    .unwrap_or_else(|| "EUR".to_string())
+            })
+        })
         .unwrap_or_else(|| "EUR".to_string())
 }
 
@@ -1201,5 +1214,41 @@ mod tests {
         assert_eq!(validate_home_currency(" CHF ").expect("valid"), "CHF");
         assert!(validate_home_currency("THB").is_err());
         assert!(validate_home_currency("").is_err());
+    }
+
+    #[test]
+    fn unset_home_currency_derives_from_the_first_expense_tracking_currency() {
+        let (mut model, ana, _bo, group_id) = model_with_group();
+        let expense = |currency: &str, converted: Option<&str>| Expense {
+            id: Uuid::new_v4(),
+            group_id,
+            description: "x".to_string(),
+            paid_by: ana,
+            currency: currency.to_string(),
+            datetime: Utc::now(),
+            money: MoneySplit {
+                amount: BigDecimal::from_str("10").unwrap(),
+                splits: vec![Split {
+                    member_id: ana,
+                    kind: SplitKind::Ratio(Ratio::equal_share(1).unwrap()),
+                }],
+                split_mode: SplitMode::Equal,
+                exchange_rate: converted
+                    .map(|_| Ratio::new(BigInt::from(1), BigInt::from(2)).unwrap()),
+                converted_amount: converted.map(|_| BigDecimal::from_str("5").unwrap()),
+                converted_currency: converted.map(|c| c.to_string()),
+            },
+        };
+        // Unset + first expense unrated in CHF: home derives CHF (D6 revised
+        // by D11 — existing non-EUR groups keep their currency).
+        model.expenses.push(expense("CHF", None));
+        assert_eq!(group_currency(&model, group_id), "CHF");
+        // A rated expense derives its tracking (converted) currency, not the
+        // original one.
+        model.expenses.insert(0, expense("USD", Some("GBP")));
+        assert_eq!(group_currency(&model, group_id), "GBP");
+        // The explicit setting always wins over derivation.
+        model.groups[0].home_currency = Some("EUR".to_string());
+        assert_eq!(group_currency(&model, group_id), "EUR");
     }
 }

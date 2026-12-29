@@ -176,9 +176,23 @@ pub enum HeaderKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HeaderLineVm {
+    pub text: String,
+    pub direction: BalanceDirection,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HeaderVm {
     pub kind: HeaderKind,
+    /// The settled-state message ("All settled", "Your balance is settled",
+    /// the conflict-hidden text) or, when `lines` is non-empty, the primary
+    /// (first) line's text.
     pub text: String,
+    /// One entry per non-zero currency balance of the viewer, in Balances-tab
+    /// order (home currency first, then alphabetical) — fx-multi-currency
+    /// design D11. Empty for the settled and conflict-hidden states.
+    #[serde(default)]
+    pub lines: Vec<HeaderLineVm>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -987,54 +1001,85 @@ fn fx_rates_note(
     None
 }
 
-fn header(model: &Model, group: &Group, currency: &str, disputed: bool) -> HeaderVm {
+fn header(model: &Model, group: &Group, home: &str, disputed: bool) -> HeaderVm {
     if disputed {
         return HeaderVm {
             kind: HeaderKind::Hidden,
             text: "Balances are hidden while a conflict is open".to_string(),
+            lines: Vec::new(),
         };
     }
     let exact = accounting::exact_balances(group.id, &model.expenses, &model.settlements);
-    let payable = accounting::payable_balances(&exact, currency);
-    let cents = model
-        .selected_identity(group.id)
-        .and_then(|viewer| {
-            payable
-                .iter()
-                .find(|(id, _)| *id == viewer)
-                .map(|(_, cents)| cents.clone())
-        })
-        .unwrap_or_else(|| BigInt::from(0));
-    let currencies: HashSet<&String> = exact.keys().map(|(_, currency)| currency).collect();
-    let all_settled = currencies.into_iter().all(|currency| {
-        accounting::payable_balances(&exact, currency)
-            .iter()
-            .all(|(_, cents)| cents.sign() == Sign::NoSign)
-    });
-    match cents.sign() {
-        Sign::Plus => HeaderVm {
-            kind: HeaderKind::Owed,
-            text: format!(
-                "You are owed {} {currency}",
-                accounting::format_cents_bigint(&cents)
+    // The viewer's non-zero payable balance per currency, in Balances-tab
+    // order (home first, then alphabetical) — the same ordering balance_rows
+    // uses (fx-multi-currency design D11). Checking every currency (not just
+    // home) is what keeps "Your balance is settled" truthful.
+    let viewer = model.selected_identity(group.id);
+    let mut currencies: Vec<String> = exact
+        .keys()
+        .map(|(_, currency)| currency.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    currencies.sort_by_key(|currency| (currency != home, currency.clone()));
+    let mut lines: Vec<HeaderLineVm> = Vec::new();
+    for currency in &currencies {
+        let payable = accounting::payable_balances(&exact, currency);
+        let cents = viewer
+            .and_then(|id| payable.iter().find(|(member, _)| *member == id))
+            .map(|(_, cents)| cents.clone())
+            .unwrap_or_else(|| BigInt::from(0));
+        let (text, direction) = match cents.sign() {
+            Sign::Plus => (
+                format!(
+                    "You are owed {} {currency}",
+                    accounting::format_cents_bigint(&cents)
+                ),
+                BalanceDirection::Positive,
             ),
-        },
-        Sign::Minus => HeaderVm {
-            kind: HeaderKind::Owe,
-            text: format!(
-                "You owe {} {currency}",
-                accounting::format_cents_bigint(&(-cents))
+            Sign::Minus => (
+                format!(
+                    "You owe {} {currency}",
+                    accounting::format_cents_bigint(&(-cents))
+                ),
+                BalanceDirection::Negative,
             ),
-        },
-        Sign::NoSign if all_settled => HeaderVm {
-            kind: HeaderKind::AllSettled,
-            text: "All settled".to_string(),
-        },
-        Sign::NoSign => HeaderVm {
-            kind: HeaderKind::Neutral,
-            text: "Your balance is settled".to_string(),
-        },
+            Sign::NoSign => continue,
+        };
+        lines.push(HeaderLineVm { text, direction });
     }
+    let all_settled = exact
+        .keys()
+        .map(|(_, currency)| currency)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .all(|currency| {
+            accounting::payable_balances(&exact, currency)
+                .iter()
+                .all(|(_, cents)| cents.sign() == Sign::NoSign)
+        });
+    if lines.is_empty() {
+        return if all_settled {
+            HeaderVm {
+                kind: HeaderKind::AllSettled,
+                text: "All settled".to_string(),
+                lines,
+            }
+        } else {
+            HeaderVm {
+                kind: HeaderKind::Neutral,
+                text: "Your balance is settled".to_string(),
+                lines,
+            }
+        };
+    }
+    let kind = match lines[0].direction {
+        BalanceDirection::Positive => HeaderKind::Owed,
+        BalanceDirection::Negative => HeaderKind::Owe,
+        BalanceDirection::Neutral => HeaderKind::Neutral,
+    };
+    let text = lines[0].text.clone();
+    HeaderVm { kind, text, lines }
 }
 
 fn build_group(
@@ -1927,7 +1972,9 @@ fn build_group_settings(model: &Model) -> GroupSettingsVm {
     let can_save_rename = rename_changed && management_idle && duplicate.is_none();
     GroupSettingsVm {
         group: Some(group_summary(model, &group)),
-        home_currency: group.home_currency().to_string(),
+        // The effective home currency (explicit setting, else derived) so the
+        // settings screen highlights the currency the app actually uses.
+        home_currency: validation::group_currency(model, group.id),
         duplicate_group: duplicate,
         rename_value,
         rename_error: model.session.rename_error.clone(),
@@ -2323,5 +2370,35 @@ mod fx_view_tests {
             assert_eq!(row.amounts[0].direction, BalanceDirection::Neutral);
             assert_eq!(row.estimated_total, None);
         }
+    }
+
+    #[test]
+    fn header_lists_every_nonzero_currency_home_first() {
+        let (mut model, group, ana, bo) = model_with_foreign_balances();
+        // Home derives from the first expense's tracking currency (EUR).
+        let home = crate::validation::group_currency(&model, group.id);
+        assert_eq!(home, "EUR");
+        model.session.identities.insert(group.id, ana);
+        let vm = header(&model, &group, &home, false);
+        // Ana: +47.60 EUR (rated) and +20.00 USD (unrated), home first (D11).
+        let texts: Vec<&str> = vm.lines.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec!["You are owed 47.60 EUR", "You are owed 20.00 USD"]
+        );
+        let directions: Vec<BalanceDirection> =
+            vm.lines.iter().map(|line| line.direction).collect();
+        assert_eq!(
+            directions,
+            vec![BalanceDirection::Positive, BalanceDirection::Positive]
+        );
+        assert_eq!(vm.kind, HeaderKind::Owed);
+        assert_eq!(vm.text, "You are owed 47.60 EUR");
+
+        model.session.identities.insert(group.id, bo);
+        let vm = header(&model, &group, &home, false);
+        assert_eq!(vm.kind, HeaderKind::Owe);
+        let texts: Vec<&str> = vm.lines.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(texts, vec!["You owe 47.60 EUR", "You owe 20.00 USD"]);
     }
 }

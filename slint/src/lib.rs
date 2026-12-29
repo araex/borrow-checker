@@ -653,6 +653,8 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
             // Only a verified loaded/acknowledged destination resets Home.
             ui.set_tab(0);
             ui.set_home_scroll_offset(0.0);
+            // Expanded balance lines are per-group-view state (fx design D11).
+            ui.set_balance_lines_expanded(false);
         }
         context.group_id = verified_group_id;
     }
@@ -660,6 +662,7 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
     let page = page_for_screen(vm.screen);
     if ui.get_page().as_str() != page {
         ui.set_sheet(ss(""));
+        ui.set_balance_lines_expanded(false);
     }
     ui.set_page(ss(page));
     ui.set_pending(i32::try_from(vm.pending).unwrap_or(i32::MAX));
@@ -782,6 +785,23 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
         Some(HeaderKind::Owe) => -1,
         _ => 0,
     });
+    ui.set_balance_lines(mrc(group
+        .map(|group| {
+            group
+                .header
+                .lines
+                .iter()
+                .map(|line| HeaderLineItem {
+                    text: ss(line.text.clone()),
+                    direction: match line.direction {
+                        BalanceDirection::Positive => 1,
+                        BalanceDirection::Negative => -1,
+                        BalanceDirection::Neutral => 0,
+                    },
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()));
     ui.set_participant_names(ss(group
         .map(|group| {
             group

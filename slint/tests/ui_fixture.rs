@@ -14,7 +14,8 @@ use borrowchecker_core::domain::Screen;
 use borrowchecker_core::{ChoiceVm, DisputeVm, Event, HeaderKind, Model, SaveState};
 use borrowchecker_slint::testing;
 use borrowchecker_slint::{
-    AppWindow, DisputeItem, FormContext, SettlementTransferItem, SharedCore, SharedStorage,
+    AppWindow, DisputeItem, FormContext, HeaderLineItem, SettlementTransferItem, SharedCore,
+    SharedStorage,
 };
 use fixture_support::{fixture, model};
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
@@ -607,6 +608,45 @@ fn home_header_height_is_fixed_when_dispute_appears() {
             "{label} escapes the reserved header: y={y}, bottom={header_bottom}"
         );
     }
+}
+
+#[test]
+fn home_header_currency_lines_cap_at_two_and_toggle_expands() {
+    i_slint_backend_testing::init_no_event_loop();
+    let app = fixture("home.json");
+    app.set_balance_lines(model(vec![
+        HeaderLineItem {
+            text: "You are owed 47.60 EUR".into(),
+            direction: 1,
+        },
+        HeaderLineItem {
+            text: "You are owed 20.00 USD".into(),
+            direction: 1,
+        },
+        HeaderLineItem {
+            text: "You owe 5.00 JPY".into(),
+            direction: -1,
+        },
+    ]));
+    // Collapsed: the first two lines render, the third waits behind the toggle.
+    assert_label(&app, "You are owed 47.60 EUR");
+    assert_label(&app, "You are owed 20.00 USD");
+    assert!(
+        ElementHandle::find_by_accessible_label(&app, "You owe 5.00 JPY")
+            .next()
+            .is_none(),
+        "third currency line must stay hidden while collapsed"
+    );
+    // The down-arrow toggle expands to all lines, the up-arrow collapses back.
+    click(&button(&app, "Show all balance lines"));
+    assert_label(&app, "You owe 5.00 JPY");
+    click(&button(&app, "Collapse balance lines"));
+    assert!(
+        ElementHandle::find_by_accessible_label(&app, "You owe 5.00 JPY")
+            .next()
+            .is_none(),
+        "third currency line must hide again after collapsing"
+    );
 }
 
 #[test]

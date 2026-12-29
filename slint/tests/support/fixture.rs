@@ -7,8 +7,8 @@ use std::path::Path;
 
 use borrowchecker_slint::{
     ActivityItem, AppWindow, BalanceAmountItem, BalanceItem, ChoiceItem, CustomShareItem,
-    DisputeItem, EntityItem, ExpenseItem, LedgerItem, NewGroupParticipantItem, ParticipantItem,
-    SettingsMemberItem, SplitSegment, StagedPersonItem,
+    DisputeItem, EntityItem, ExpenseItem, HeaderLineItem, LedgerItem, NewGroupParticipantItem,
+    ParticipantItem, SettingsMemberItem, SplitSegment, StagedPersonItem,
 };
 use serde_json::Value;
 use slint::{ComponentHandle as _, Model as _, ModelRc, SharedString, VecModel};
@@ -379,6 +379,17 @@ pub(super) fn fixture(name: &str) -> AppWindow {
     string_property!("selected-entity-name", set_selected_entity_name);
     string_property!("balance-caption", set_balance_caption);
     string_property!("balance-amount", set_balance_amount);
+    if value.get("balance-lines").is_some() {
+        app.set_balance_lines(model(
+            items(&value, "balance-lines")
+                .iter()
+                .map(|item| HeaderLineItem {
+                    text: text(item, "text"),
+                    direction: int(item, "direction"),
+                })
+                .collect(),
+        ));
+    }
     string_property!("fx-rates-date", set_fx_rates_date);
     string_property!("fx-rates-note", set_fx_rates_note);
     string_property!("form-description", set_form_description);
