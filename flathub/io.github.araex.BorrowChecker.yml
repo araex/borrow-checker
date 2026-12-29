@@ -1,12 +1,5 @@
 # Flatpak manifest for BorrowChecker.
 #
-# Deploy layout: copy this file and cargo-sources.json to the root of a new
-# flathub/io.github.araex.BorrowChecker repo (see flathub/README.md). Everything
-# else (desktop file, metainfo, icons, cargo-sources.json content) is referenced
-# from the app's own git source below, so it always builds from this repo.
-#
-# Local testing: scripts/build-flatpak.sh generates a variant with a file://
-# source URL (committed state only — commit before building).
 app-id: io.github.araex.BorrowChecker
 runtime: org.freedesktop.Platform
 runtime-version: "26.08"
@@ -24,14 +17,6 @@ finish-args:
   - --share=network         # git sync: pull/push over HTTPS or SSH to any git server
   - --talk-name=org.freedesktop.secrets  # OS secret store (Secret Service) for git credentials
   - --device=dri            # femtovg renders via OpenGL
-  # QR invite scan captures via the XDG Camera portal (org.freedesktop.portal.Camera).
-  # The portal is reached over the session bus — Flatpak always allows portal
-  # D-Bus traffic — and returns a PipeWire fd via SCM_RIGHTS. No --device=all,
-  # no --socket=pipewire needed. The user grants camera access through the
-  # system permission dialog; the grant persists in the portal's permission store.
-  # Reserved for git-over-SSH sync via the host ssh-agent. The app does not use
-  # the agent yet (key-file auth today); HTTPS-token remotes need no extra access.
-  # Note: a key FILE must live under ~/.var/app/<app-id>/ to be readable here.
   - --filesystem=xdg-run/ssh-auth:ro
 
 modules:
@@ -54,11 +39,5 @@ modules:
     sources:
       - type: git
         url: https://github.com/araex/borrow-checker.git
-        # Release pin: commit of tag v0.99.0 (first public beta). CI understands
-        # commit: pins only (pin-exists check + build sed rewrite), so the tag
-        # is recorded here as a comment; refresh with
-        # scripts/flatpak-update-source.sh <sha> before every deploy.
         commit: b6ab54d90d8dde74f51c825c8f746a92e65d2a7f
-      # Vendored crates for the offline build (flatpak-cargo-generator over
-      # Cargo.lock; regenerate when Cargo.lock changes — CI enforces freshness).
       - cargo-sources.json

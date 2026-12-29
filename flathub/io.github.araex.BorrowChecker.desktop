@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=BorrowChecker
-Comment=No server needed — use any git server to sync the ledger
+Comment=Open source Expense Tracker
 Exec=borrowchecker
 Icon=io.github.araex.BorrowChecker
 Terminal=false
