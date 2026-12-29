@@ -1688,6 +1688,11 @@ export component AppWindow inherits Window {
     in-out property <string> setup-passphrase: "";
     in-out property <string> setup-error: "";
     in-out property <bool> setup-busy: false;
+    // Storage removal (destructive, two-step confirm): shell-owned state —
+    // has-storage reflects the saved app-state, the armed flag is transient
+    // UI state disarmed on page change, cancel or successful removal.
+    in-out property <bool> has-storage: false;
+    in-out property <bool> remove-storage-armed: false;
     // Storage invitation export (QR): shell-owned state set from the saved
     // app-state, never part of the core ViewModel — the payload carries the
     // PAT and stays in the shell.
@@ -1911,6 +1916,7 @@ export component AppWindow inherits Window {
     callback setup-secret-changed(text: string);
     callback setup-passphrase-changed(text: string);
     callback submit-backend-setup();
+    callback confirm-remove-storage-clicked();
     callback invite-qr-clicked();
     callback invite-qr-close();
     callback scan-invite-clicked();
@@ -2088,6 +2094,9 @@ export component AppWindow inherits Window {
     }
 
     changed page => {
+        if root.page != "backend-setup" {
+            root.remove-storage-armed = false;
+        }
         if root.page == "group-new" && root.new-group-person-draft-active {
             root.new-group-person-editor-open = true;
         }
@@ -2340,6 +2349,37 @@ export component AppWindow inherits Window {
                                     text: "Hide QR code";
                                     clicked => { root.record-event("hide_invite_qr"); root.invite-qr-close(); }
                                 }
+                            }
+                        }
+                        // Destructive zone, only when a storage is configured:
+                        // two-step confirm — the first press arms, the second
+                        // executes. Leaving the page or Cancel disarms.
+                        if root.has-storage && !root.remove-storage-armed: Btn {
+                            text: "Remove storage";
+                            negative: true;
+                            enabled: !root.setup-busy;
+                            accessible-label: "Remove storage";
+                            clicked => { root.record-event("remove_storage"); root.remove-storage-armed = true; }
+                        }
+                        if root.has-storage && root.remove-storage-armed: VerticalLayout {
+                            spacing: Metrics.s2;
+                            Small {
+                                text: "This deletes every group and all local data on this device. The remote storage is not changed.";
+                                color: Colors.muted;
+                                accessible-label: "This deletes every group and all local data on this device. The remote storage is not changed.";
+                            }
+                            Btn {
+                                text: "Confirm removal";
+                                negative: true;
+                                enabled: !root.setup-busy;
+                                accessible-label: "Confirm removal";
+                                clicked => { root.record-event("confirm_remove_storage"); root.confirm-remove-storage-clicked(); }
+                            }
+                            Btn {
+                                text: "Cancel";
+                                enabled: !root.setup-busy;
+                                accessible-label: "Cancel";
+                                clicked => { root.record-event("cancel_remove_storage"); root.remove-storage-armed = false; }
                             }
                         }
                     }
