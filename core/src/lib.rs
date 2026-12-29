@@ -6811,6 +6811,7 @@ mod tests {
         assert_eq!(vm.editor.each_text, "6.00 EUR each");
         assert_eq!(vm.editor.assigned_text, "12.00 EUR of 12.00 EUR ✓");
         assert_eq!(vm.editor.bar.len(), 2);
+        assert!(vm.editor.equal_preview_visible);
         assert!(vm.editor.can_save);
 
         for id in [ana, bo] {
@@ -6818,6 +6819,7 @@ mod tests {
         }
         let vm = core.view();
         assert!(!vm.editor.can_save);
+        assert!(!vm.editor.equal_preview_visible);
         assert_eq!(vm.editor.save_hint, "Select at least one participant.");
         for id in [ana, bo] {
             core.process_event(Event::ToggleDraftParticipant { id, checked: true });
@@ -6838,6 +6840,7 @@ mod tests {
         assert!(vm.editor.can_save);
         assert_eq!(vm.editor.assigned_text, "12.00 EUR of 12.00 EUR ✓");
         assert_eq!(vm.editor.remainder_text, "0.00 EUR remaining");
+        assert!(!vm.editor.equal_preview_visible);
     }
 
     #[test]
@@ -9550,6 +9553,7 @@ mod tests {
         let vm = core.view();
         assert!(vm.editor.preview_valid);
         assert!(vm.editor.assigned_ok);
+        assert!(vm.editor.equal_preview_visible);
         assert!(vm.editor.can_save);
 
         for id in [ana, bo] {
@@ -9558,6 +9562,7 @@ mod tests {
         let vm = core.view();
         assert!(vm.editor.preview_valid);
         assert!(!vm.editor.assigned_ok);
+        assert!(!vm.editor.equal_preview_visible);
         assert!(!vm.editor.can_save);
 
         core.process_event(Event::SetDraftSplitMode(SplitMode::Custom));
@@ -9602,6 +9607,7 @@ mod tests {
         assert_eq!(vm.editor.assigned_text, "— of —");
         assert_eq!(vm.editor.remainder_text, "— remaining");
         assert_eq!(vm.editor.bar.len(), 2);
+        assert!(!vm.editor.equal_preview_visible);
         assert!(vm.editor.bar.iter().all(|segment| segment.fraction == 0.0));
         assert!(!vm.editor.preview_valid);
         assert!(!vm.editor.assigned_ok);

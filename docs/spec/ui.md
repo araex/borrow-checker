@@ -77,8 +77,9 @@ sentence in two phrases that wrap between phrases, never inside one:
 "Paid by [Ana ▾]" and "and split [equally ▾]". Each opens a bottom sheet.
 There are no currency or time inputs in the shipped editor.
 
-- Equal split: participant chips, split bar, "6.00 EUR each", and
-  "12.00 EUR of 12.00 EUR ✓".
+- Equal split: participant chips and one per-person preview such as
+  "6.00 EUR each", shown once a positive amount and at least one picked
+  participant produce a preview; the empty-selection warning stays.
 - Custom split: one share field per person, the helper line, and the live
   remainder.
 - Save is disabled when no participant is picked or a picked member is no

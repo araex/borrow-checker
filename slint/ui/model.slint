@@ -92,13 +92,6 @@ export struct CustomShareItem {
     field_label: string,
 }
 
-export struct SplitSegment {
-    avatar_color: color,
-    // Invalid drafts may emit out-of-range values. The UI clamps only this
-    // visual proportion; core retains exact validation and preview flags.
-    fraction: float,
-}
-
 export struct LedgerItem {
     id: string,
     name: string,
