@@ -955,13 +955,26 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("borrowchecker-open-test-{}", Uuid::new_v4()));
         let remote = dir.join("remote.git");
         borrowchecker_storage_git::repo::init_bare(&remote).unwrap();
-        let git_cfg = backend_config_from_setup(
+        let mut git_cfg = backend_config_from_setup(
             "git",
             &serde_json::json!({ "remote_url": remote.to_str().unwrap() }),
         )
         .unwrap();
+        // Keep the clone and the credential home inside the test's temp
+        // dir: the derived defaults resolve against the real XDG data and
+        // config home, which every test run would pollute. Unit tests must
+        // not mutate process env (parallel tests read it), so override the
+        // paths explicitly instead.
+        if let BackendConfig::Git(git) = &mut git_cfg {
+            git.repo_dir = dir.join("clone");
+            git.home_dir = Some(dir.join("credentials"));
+        }
 
         let storage = open_storage(&git_cfg, crate::persist::reducer()).unwrap();
+        assert!(
+            dir.join("clone").exists(),
+            "clone stays inside the test's temp dir"
+        );
         let loaded = storage.load().unwrap().expect("initialized dataset");
         assert!(
             loaded.manifest.is_some(),

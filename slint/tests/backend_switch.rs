@@ -6,71 +6,32 @@
 //! backend and core; opening another backend never transfers data implicitly.
 //!
 //! These tests point the app-state and data home at per-test directories via
-//! process environment, so they serialize on a file-local lock.
+//! process environment, serialized by the shared `EnvGuard` (tests/support/env_guard.rs).
+
+#[path = "support/env_guard.rs"]
+mod env_guard;
 
 use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use borrowchecker_core::Event;
 use borrowchecker_core::domain::ExpenseDraft;
 use borrowchecker_slint::{AppWindow, SharedCore, SharedStorage, testing};
 use borrowchecker_storage::{HistoryScope, Storage};
 use borrowchecker_storage_git::repo::init_bare;
+use env_guard::EnvGuard;
 use i_slint_backend_testing::init_no_event_loop;
 use slint::ComponentHandle as _;
 use uuid::Uuid;
 
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-struct EnvGuard {
-    dir: std::path::PathBuf,
-    old_config: Option<std::ffi::OsString>,
-    old_data: Option<std::ffi::OsString>,
-}
-
 impl EnvGuard {
-    fn new(tag: &str) -> Self {
-        let dir =
-            std::env::temp_dir().join(format!("borrowchecker-switch-{tag}-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let old_config = std::env::var_os("BORROWCHECKER_CONFIG");
-        let old_data = std::env::var_os("XDG_DATA_HOME");
-        // SAFETY: tests hold ENV_LOCK, so no other thread reads these vars
-        // concurrently within this test process.
-        unsafe {
-            std::env::set_var("BORROWCHECKER_CONFIG", dir.join("config.json"));
-            std::env::set_var("XDG_DATA_HOME", dir.join("data"));
-        }
-        EnvGuard {
-            dir,
-            old_config,
-            old_data,
-        }
-    }
-
+    /// A fresh bare remote inside the test's temp dir.
     fn remote(&self, name: &str) -> std::path::PathBuf {
         let remote = self.dir.join(format!("{name}.git"));
         init_bare(&remote).unwrap();
         remote
-    }
-}
-
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        // SAFETY: tests hold ENV_LOCK, as above.
-        unsafe {
-            match &self.old_config {
-                Some(value) => std::env::set_var("BORROWCHECKER_CONFIG", value),
-                None => std::env::remove_var("BORROWCHECKER_CONFIG"),
-            }
-            match &self.old_data {
-                Some(value) => std::env::set_var("XDG_DATA_HOME", value),
-                None => std::env::remove_var("XDG_DATA_HOME"),
-            }
-        }
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -153,7 +114,6 @@ fn app_state_remote(dir: &Path) -> String {
 #[test]
 fn high_revision_backend_switch_to_fresh_dataset_resets_revision() {
     init_no_event_loop();
-    let _lock = ENV_LOCK.lock().unwrap();
     let env = EnvGuard::new("high-revision");
     let remote_a = env.remote("a");
     let remote_b = env.remote("b");
@@ -197,7 +157,6 @@ fn high_revision_backend_switch_to_fresh_dataset_resets_revision() {
 #[test]
 fn opening_backend_b_leaves_backend_a_untouched() {
     init_no_event_loop();
-    let _lock = ENV_LOCK.lock().unwrap();
     let env = EnvGuard::new("untouched");
     let remote_a = env.remote("a");
     let remote_b = env.remote("b");
@@ -241,7 +200,6 @@ fn opening_backend_b_leaves_backend_a_untouched() {
 #[test]
 fn staged_failed_switch_retains_old_backend() {
     init_no_event_loop();
-    let _lock = ENV_LOCK.lock().unwrap();
     let env = EnvGuard::new("failed-switch");
     let remote_a = env.remote("a");
 

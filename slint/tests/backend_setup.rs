@@ -9,64 +9,20 @@
 //! bytes into the setup secret so the emitted shape round-trips.
 //!
 //! These tests point the app-state and data home at per-test directories via
-//! process environment, so they serialize on a file-local lock.
+//! process environment, serialized by the shared `EnvGuard` (tests/support/env_guard.rs).
+
+#[path = "support/env_guard.rs"]
+mod env_guard;
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::Mutex;
 
 use borrowchecker_core::{Effect, Event};
 use borrowchecker_slint::{AppWindow, FormContext, SharedCore, SharedStorage, config, testing};
 use borrowchecker_storage_git::repo::init_bare;
+use env_guard::EnvGuard;
 use i_slint_backend_testing::init_no_event_loop;
 use slint::ComponentHandle as _;
-use uuid::Uuid;
-
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-struct EnvGuard {
-    dir: std::path::PathBuf,
-    old_config: Option<std::ffi::OsString>,
-    old_data: Option<std::ffi::OsString>,
-}
-
-impl EnvGuard {
-    fn new(tag: &str) -> Self {
-        let dir =
-            std::env::temp_dir().join(format!("borrowchecker-setup-{tag}-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let old_config = std::env::var_os("BORROWCHECKER_CONFIG");
-        let old_data = std::env::var_os("XDG_DATA_HOME");
-        // SAFETY: tests hold ENV_LOCK, so no other thread reads these vars
-        // concurrently within this test process.
-        unsafe {
-            std::env::set_var("BORROWCHECKER_CONFIG", dir.join("config.json"));
-            std::env::set_var("XDG_DATA_HOME", dir.join("data"));
-        }
-        EnvGuard {
-            dir,
-            old_config,
-            old_data,
-        }
-    }
-}
-
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        // SAFETY: tests hold ENV_LOCK, as above.
-        unsafe {
-            match &self.old_config {
-                Some(value) => std::env::set_var("BORROWCHECKER_CONFIG", value),
-                None => std::env::remove_var("BORROWCHECKER_CONFIG"),
-            }
-            match &self.old_data {
-                Some(value) => std::env::set_var("XDG_DATA_HOME", value),
-                None => std::env::remove_var("XDG_DATA_HOME"),
-            }
-        }
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
 
 struct SetupApp {
     app: AppWindow,
@@ -200,7 +156,6 @@ fn core_emitted_credentials_deserialize_into_remote_credentials() {
 #[test]
 fn ssh_key_file_roundtrips_through_the_setup_form_into_app_state() {
     init_no_event_loop();
-    let _lock = ENV_LOCK.lock().unwrap();
     let env = EnvGuard::new("key-file");
     let remote = env.dir.join("remote.git");
     init_bare(&remote).unwrap();
@@ -264,7 +219,6 @@ fn ssh_key_file_roundtrips_through_the_setup_form_into_app_state() {
 #[test]
 fn https_secret_passes_through_the_form_unchanged() {
     init_no_event_loop();
-    let _lock = ENV_LOCK.lock().unwrap();
     let env = EnvGuard::new("https");
     // A file whose contents look like a token: https must never read it.
     let token_file = env.dir.join("token-file");

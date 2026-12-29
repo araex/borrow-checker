@@ -10,66 +10,23 @@
 //! still wiped, located from the saved app-state rather than a live adapter.
 //!
 //! These tests point the app-state and data home at per-test directories via
-//! process environment, so they serialize on a file-local lock.
+//! process environment, serialized by the shared `EnvGuard` (tests/support/env_guard.rs).
+
+#[path = "support/env_guard.rs"]
+mod env_guard;
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Mutex;
 
 use borrowchecker_core::domain::Screen;
 use borrowchecker_core::{Event, Model, SaveState};
 use borrowchecker_slint::{AppWindow, FormContext, SharedCore, SharedStorage, config, testing};
 use borrowchecker_storage_git::repo::init_bare;
+use env_guard::EnvGuard;
 use i_slint_backend_testing::init_no_event_loop;
 use slint::ComponentHandle as _;
 use uuid::Uuid;
-
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-struct EnvGuard {
-    dir: PathBuf,
-    old_config: Option<std::ffi::OsString>,
-    old_data: Option<std::ffi::OsString>,
-}
-
-impl EnvGuard {
-    fn new(tag: &str) -> Self {
-        let dir =
-            std::env::temp_dir().join(format!("borrowchecker-remove-{tag}-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let old_config = std::env::var_os("BORROWCHECKER_CONFIG");
-        let old_data = std::env::var_os("XDG_DATA_HOME");
-        // SAFETY: tests hold ENV_LOCK, so no other thread reads these vars
-        // concurrently within this test process.
-        unsafe {
-            std::env::set_var("BORROWCHECKER_CONFIG", dir.join("config.json"));
-            std::env::set_var("XDG_DATA_HOME", dir.join("data"));
-        }
-        EnvGuard {
-            dir,
-            old_config,
-            old_data,
-        }
-    }
-}
-
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        // SAFETY: tests hold ENV_LOCK, as above.
-        unsafe {
-            match &self.old_config {
-                Some(value) => std::env::set_var("BORROWCHECKER_CONFIG", value),
-                None => std::env::remove_var("BORROWCHECKER_CONFIG"),
-            }
-            match &self.old_data {
-                Some(value) => std::env::set_var("XDG_DATA_HOME", value),
-                None => std::env::remove_var("XDG_DATA_HOME"),
-            }
-        }
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
 
 struct RemoveApp {
     app: AppWindow,
@@ -162,7 +119,6 @@ fn count_files(dir: &Path) -> usize {
 #[test]
 fn remove_storage_purges_local_data_and_unconfigures() {
     init_no_event_loop();
-    let _lock = ENV_LOCK.lock().unwrap();
     let env = EnvGuard::new("json");
     let drive = RemoveApp::new();
 
@@ -206,7 +162,6 @@ fn remove_storage_purges_local_data_and_unconfigures() {
 #[test]
 fn remove_storage_git_deletes_local_clone_but_not_remote() {
     init_no_event_loop();
-    let _lock = ENV_LOCK.lock().unwrap();
     let env = EnvGuard::new("git");
     let remote = env.dir.join("remote.git");
     init_bare(&remote).unwrap();
@@ -239,7 +194,6 @@ fn remove_storage_git_deletes_local_clone_but_not_remote() {
 #[test]
 fn remove_storage_blocked_while_save_unresolved() {
     init_no_event_loop();
-    let _lock = ENV_LOCK.lock().unwrap();
     let env = EnvGuard::new("guard");
     let drive = RemoveApp::new();
 
@@ -283,7 +237,6 @@ fn remove_storage_blocked_while_save_unresolved() {
 #[test]
 fn remove_storage_without_open_handle_still_unconfigures() {
     init_no_event_loop();
-    let _lock = ENV_LOCK.lock().unwrap();
     let env = EnvGuard::new("no-handle");
 
     // A configured app-state whose backend failed to open at startup: no
@@ -319,7 +272,6 @@ fn remove_storage_without_open_handle_still_unconfigures() {
 #[test]
 fn remove_storage_without_open_handle_deletes_git_clone() {
     init_no_event_loop();
-    let _lock = ENV_LOCK.lock().unwrap();
     let env = EnvGuard::new("no-handle-git");
     let remote = env.dir.join("remote.git");
     init_bare(&remote).unwrap();

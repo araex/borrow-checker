@@ -7,69 +7,24 @@
 //! to convergence — driven through the same dispatch path and UI callback
 //! as the app.
 
+#[path = "support/env_guard.rs"]
+mod env_guard;
+
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::Mutex;
 
 use borrowchecker_core::Event;
 use borrowchecker_slint::{AppWindow, SharedStorage, config, testing};
 use borrowchecker_storage::Storage;
 use borrowchecker_storage_git::GitConfig;
 use borrowchecker_storage_git::repo;
+use env_guard::EnvGuard;
 use i_slint_backend_testing::init_no_event_loop;
 use slint::ComponentHandle as _;
-use uuid::Uuid;
-
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-struct EnvGuard {
-    dir: std::path::PathBuf,
-    old_config: Option<std::ffi::OsString>,
-    old_data: Option<std::ffi::OsString>,
-}
-
-impl EnvGuard {
-    fn new(tag: &str) -> Self {
-        let dir =
-            std::env::temp_dir().join(format!("borrowchecker-recovery-{tag}-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let old_config = std::env::var_os("BORROWCHECKER_CONFIG");
-        let old_data = std::env::var_os("XDG_DATA_HOME");
-        // SAFETY: tests hold ENV_LOCK, so no other thread reads these vars
-        // concurrently within this test process.
-        unsafe {
-            std::env::set_var("BORROWCHECKER_CONFIG", dir.join("config.json"));
-            std::env::set_var("XDG_DATA_HOME", dir.join("data"));
-        }
-        EnvGuard {
-            dir,
-            old_config,
-            old_data,
-        }
-    }
-}
-
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        // SAFETY: tests hold ENV_LOCK, as above.
-        unsafe {
-            match &self.old_config {
-                Some(value) => std::env::set_var("BORROWCHECKER_CONFIG", value),
-                None => std::env::remove_var("BORROWCHECKER_CONFIG"),
-            }
-            match &self.old_data {
-                Some(value) => std::env::set_var("XDG_DATA_HOME", value),
-                None => std::env::remove_var("XDG_DATA_HOME"),
-            }
-        }
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
 
 #[test]
 fn remote_uninitialized_on_established_store_recovers_through_the_ui() {
     init_no_event_loop();
-    let _lock = ENV_LOCK.lock().unwrap();
     let env = EnvGuard::new("remote-uninitialized");
     let remote = env.dir.join("remote.git");
     repo::init_bare(&remote).unwrap();
