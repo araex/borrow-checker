@@ -79,9 +79,16 @@ when the payer is the selected identity of the group, the member's name
 otherwise. Each phrase keeps its own tap target and opens a bottom sheet.
 There are no currency or time inputs in the shipped editor.
 
-- Equal split: participant chips and one per-person preview such as
-  "6.00 EUR each", shown once a positive amount and at least one picked
-  participant produce a preview; the empty-selection warning stays.
+- Equal split: one actionable summary — "Everyone (N)" when every participant
+  is picked, "N of M selected" for a subset, "No one selected" when empty —
+  with one per-person preview such as "6.00 EUR each", shown once a positive
+  amount and at least one picked participant produce a preview; the
+  empty-selection warning stays. The summary and the "and split [equally ▾]"
+  chip open the same split sheet, which hosts the mode choices and the
+  participant checklist (invalid members keep their inline impact note
+  there). Checklist toggles stage inside the sheet: Done applies them to the
+  draft, Back or the scrim restores the sheet-entry state. Custom and
+  Remainder editors stay inline on the form.
 - Custom split: one share field per person, the helper line, and the live
   remainder.
 - Save is disabled when no participant is picked or a picked member is no

@@ -6844,6 +6844,35 @@ mod tests {
     }
 
     #[test]
+    fn editor_equal_summary_title_tracks_selection() {
+        let core = setup_two_members();
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        core.process_event(Event::OpenExpenseForm(None));
+        // Default equal selection picks every member.
+        assert_eq!(core.view().editor.equal_summary_title, "Everyone (2)");
+        core.process_event(Event::ToggleDraftParticipant {
+            id: bo,
+            checked: false,
+        });
+        assert_eq!(core.view().editor.equal_summary_title, "1 of 2 selected");
+        core.process_event(Event::ToggleDraftParticipant {
+            id: ana,
+            checked: false,
+        });
+        assert_eq!(core.view().editor.equal_summary_title, "No one selected");
+        core.process_event(Event::ToggleDraftParticipant {
+            id: ana,
+            checked: true,
+        });
+        core.process_event(Event::ToggleDraftParticipant {
+            id: bo,
+            checked: true,
+        });
+        assert_eq!(core.view().editor.equal_summary_title, "Everyone (2)");
+    }
+
+    #[test]
     fn delete_expense_removes_it_from_balances_but_keeps_history_event() {
         let core = setup_two_members();
         let created = add_expense(&core, "12");

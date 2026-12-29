@@ -1174,6 +1174,7 @@ component BottomSheet inherits Rectangle {
     in property <string> payer-id;
     in property <string> mode: "equal";
     in property <[ParticipantItem]> payer-options: [];
+    in property <[ParticipantItem]> equal-participants: [];
     in property <[LedgerItem]> ledgers: [];
     in property <string> groups-title: "Groups";
     in property <string> new-group-action-label: "New group";
@@ -1224,6 +1225,8 @@ component BottomSheet inherits Rectangle {
     callback dismiss();
     callback payer-selected(id: string, name: string);
     callback mode-selected(mode: string);
+    callback split-participant-toggled(id: string, checked: bool);
+    callback split-done();
     callback ledger-selected(id: string);
     callback new-group-clicked();
     callback group-settings-clicked();
@@ -1243,7 +1246,7 @@ component BottomSheet inherits Rectangle {
     callback dismiss-settlement-plan();
     background: Colors.scrim;
     accessible-role: groupbox;
-    accessible-label: root.kind == "payer" ? "Choose payer" : root.kind == "mode" ? "Choose split mode" : root.kind == "settle" ? "Settle up" : root.kind == "member" ? root.member.label : root.kind == "add-member" ? "Add member" : root.groups-title;
+    accessible-label: root.kind == "payer" ? "Choose payer" : root.kind == "split" ? "Split" : root.kind == "settle" ? "Settle up" : root.kind == "member" ? root.member.label : root.kind == "add-member" ? "Add member" : root.groups-title;
     accessible-description: root.kind == "member" && root.member.is_self ? root.member.label : "";
     TouchArea { clicked => { root.dismiss(); } }
     sheet-focus := FocusScope {
@@ -1253,7 +1256,7 @@ component BottomSheet inherits Rectangle {
             x: root.safe-left;
             y: root.height - max(root.safe-bottom, root.keyboard-height) - self.height;
             width: root.width - root.safe-left - root.safe-right;
-            height: min(root.kind == "add-member" ? 640px : root.kind == "member" ? 440px : root.kind == "ledger" ? 440px : root.kind == "settle" ? 440px : 320px, max(0px, root.height - root.safe-top - max(root.safe-bottom, root.keyboard-height) - Metrics.s4));
+            height: min(root.kind == "add-member" ? 640px : root.kind == "member" ? 440px : root.kind == "ledger" ? 440px : root.kind == "settle" ? 440px : root.kind == "split" ? 440px : 320px, max(0px, root.height - root.safe-top - max(root.safe-bottom, root.keyboard-height) - Metrics.s4));
             background: Colors.sheet;
             border-color: Colors.outline;
             border-width: 1px;
@@ -1267,10 +1270,10 @@ component BottomSheet inherits Rectangle {
                     height: sheet-heading-text.preferred-height;
                     vertical-stretch: 0;
                     accessible-role: groupbox;
-                    accessible-label: root.kind == "payer" ? "Choose payer" : root.kind == "mode" ? "Choose split mode" : root.kind == "settle" ? "Settle up" : root.kind == "member" ? root.member.label : root.kind == "add-member" ? "Add member" : root.groups-title;
+                    accessible-label: root.kind == "payer" ? "Choose payer" : root.kind == "split" ? "Split" : root.kind == "settle" ? "Settle up" : root.kind == "member" ? root.member.label : root.kind == "add-member" ? "Add member" : root.groups-title;
                     init => { self.focus(); }
                     sheet-heading-text := Heading {
-                        text: root.kind == "payer" ? "Choose payer" : root.kind == "mode" ? "Choose split mode" : root.kind == "settle" ? "Settle up" : root.kind == "member" ? root.member.label : root.kind == "add-member" ? "Add member" : root.groups-title;
+                        text: root.kind == "payer" ? "Choose payer" : root.kind == "split" ? "Split" : root.kind == "settle" ? "Settle up" : root.kind == "member" ? root.member.label : root.kind == "add-member" ? "Add member" : root.groups-title;
                         accessible-label: self.text;
                     }
                 }
@@ -1323,7 +1326,7 @@ component BottomSheet inherits Rectangle {
                                 }
                             }
                         }
-                        if root.kind == "mode": VerticalLayout {
+                        if root.kind == "split": VerticalLayout {
                             spacing: Metrics.s2;
                             for entry in [["Equally", "equal"], ["Custom", "custom"], ["Remainder", "remainder"]]: Target {
                                 background: Colors.card;
@@ -1338,6 +1341,67 @@ component BottomSheet inherits Rectangle {
                                     Body { text: entry[0]; horizontal-stretch: 1; }
                                     Icon { kind: "check"; color: Colors.positive; visible: root.mode == entry[1]; width: 14px; height: 14px; horizontal-stretch: 0; vertical-stretch: 0; }
                                 }
+                            }
+                            if root.mode == "equal": VerticalLayout {
+                                spacing: Metrics.s2;
+                                accessible-role: groupbox;
+                                accessible-label: "Participants";
+                                // Row 03: equal participation lives here now.
+                                // Toggles stage locally (split-participant-toggled);
+                                // Done applies them, Back/scrim restores the
+                                // sheet-entry state.
+                                for participant in root.equal-participants: VerticalLayout {
+                                    spacing: Metrics.s1;
+                                    Target {
+                                        background: Colors.card;
+                                        border-color: !participant.valid ? Colors.negative : participant.checked ? Colors.positive : Colors.outline;
+                                        border-width: 1px;
+                                        border-radius: Metrics.radius-card;
+                                        enabled: !root.write-locked;
+                                        accessible-label: participant.accessible_label;
+                                        accessible-description: participant.impact;
+                                        accessible-checkable: true;
+                                        accessible-checked: participant.checked;
+                                        clicked => {
+                                            participant.checked = !participant.checked;
+                                            root.split-participant-toggled(participant.id, participant.checked);
+                                        }
+                                        HorizontalLayout {
+                                            padding: Metrics.s3;
+                                            spacing: Metrics.s3;
+                                            Body {
+                                                text: participant.name;
+                                                horizontal-stretch: 1;
+                                                overflow: elide;
+                                                accessible-label: participant.name;
+                                            }
+                                            Icon {
+                                                kind: "check";
+                                                color: participant.valid ? Colors.positive : Colors.error;
+                                                visible: participant.checked;
+                                                width: 14px;
+                                                height: 14px;
+                                                horizontal-stretch: 0;
+                                                vertical-stretch: 0;
+                                            }
+                                        }
+                                    }
+                                    if !participant.valid: Small {
+                                        text: participant.impact;
+                                        color: Colors.error;
+                                        accessible-label: participant.impact;
+                                        accessible-live-region: AccessibleLiveness.polite;
+                                    }
+                                }
+                            }
+                            split-done-button := Btn {
+                                text: "Done";
+                                filled: true;
+                                enabled: !root.write-locked;
+                                focus-id: "split-done";
+                                requested-focus-id: root.requested-focus-id;
+                                focus-generation: root.focus-generation;
+                                clicked => { root.split-done(); }
                             }
                         }
                         if root.kind == "ledger": VerticalLayout {
@@ -1852,6 +1916,11 @@ export component AppWindow inherits Window {
     in-out property <string> editor-error: "";
     in-out property <string> split-summary: "";
     in-out property <bool> equal-preview-visible: false;
+    // Collapsed equal-participation summary (row 03): the form shows this
+    // actionable title instead of participant chips; tapping it (or the split
+    // mode chip) opens the split sheet.
+    in-out property <string> equal-summary-title: "";
+    in-out property <string> equal-summary-accessible-label: "";
     in-out property <string> remainder-text: "";
     in-out property <bool> remainder-ok: false;
     in-out property <bool> preview-valid: false;
@@ -1889,13 +1958,15 @@ export component AppWindow inherits Window {
     callback retry-ledger-load();
     callback recover-remote-clicked();
     callback open-payer();
-    callback open-mode();
+    callback open-split();
     callback open-ledger();
     callback dismiss-sheet();
     callback payer-selected(id: string, name: string);
     callback change-mode(mode: string);
     callback ledger-selected(id: string);
-    callback participant-toggled(id: string, checked: bool);
+    callback split-participant-toggled(id: string, checked: bool);
+    callback split-sheet-done();
+    callback split-sheet-cancelled();
     callback description-changed(text: string);
     callback amount-changed(text: string);
     callback currency-picked(currency: string);
@@ -2102,6 +2173,11 @@ export component AppWindow inherits Window {
             root.hide-ime();
             true
         } else if root.sheet != "" {
+            if root.sheet == "split" {
+                // Back on the split sheet restores the sheet-entry state;
+                // this must run before close-sheet clears the kind.
+                root.split-sheet-cancelled();
+            }
             root.close-sheet();
             root.dismiss-sheet();
             true
@@ -3288,50 +3364,57 @@ export component AppWindow inherits Window {
                                         focus-id: "mode";
                                         requested-focus-id: root.focus-target;
                                         focus-generation: root.focus-generation;
-                                        clicked => { root.record-event("open_mode"); root.show-sheet("mode", "mode"); root.open-mode(); }
+                                        clicked => { root.record-event("open_split"); root.show-sheet("split", "mode"); root.open-split(); }
                                     }
                                 }
                             }
                         }
                         if root.equal-split: VerticalLayout {
-                            spacing: Metrics.s3;
+                            spacing: Metrics.s2;
                             accessible-role: groupbox;
                             accessible-label: "Split equally";
-                            FlexboxLayout {
-                                flex-wrap: wrap;
-                                spacing-horizontal: Metrics.s2;
-                                spacing-vertical: Metrics.s2;
-                                for participant in root.equal-participants: VerticalLayout {
-                                    spacing: Metrics.s1;
-                                    horizontal-stretch: 0;
-                                    vertical-stretch: 0;
-                                    Btn {
-                                        text: participant.name;
-                                        leading-icon: "check";
-                                        leading-icon-visible: participant.checked;
-                                        chip: true;
-                                        filled: participant.checked && participant.valid;
-                                        negative: !participant.valid;
-                                        enabled: !root.write-locked;
-                                        horizontal-stretch: 0;
-                                        accessible-label: participant.accessible_label;
-                                        accessible-description: participant.impact;
-                                        accessible-checkable: true;
-                                        accessible-checked: participant.checked;
-                                        clicked => {
-                                            participant.checked = !participant.checked;
-                                            root.participant-toggled(participant.id, participant.checked);
+                            // Row 03: the participant chips moved into the split
+                            // sheet; the form keeps one actionable summary that
+                            // opens the same sheet as the split mode chip.
+                            split-summary-button := Target {
+                                background: Colors.card;
+                                border-color: Colors.outline;
+                                border-width: 1px;
+                                border-radius: Metrics.radius-card;
+                                enabled: !root.write-locked;
+                                accessible-label: root.equal-summary-accessible-label;
+                                focus-id: "split-summary";
+                                requested-focus-id: root.focus-target;
+                                focus-generation: root.focus-generation;
+                                clicked => { root.record-event("open_split"); root.show-sheet("split", "split-summary"); root.open-split(); }
+                                HorizontalLayout {
+                                    padding: Metrics.s3;
+                                    spacing: Metrics.s3;
+                                    VerticalLayout {
+                                        spacing: Metrics.s1;
+                                        horizontal-stretch: 1;
+                                        alignment: center;
+                                        Body {
+                                            text: root.equal-summary-title;
+                                            horizontal-stretch: 1;
+                                            accessible-label: root.equal-summary-title;
+                                        }
+                                        if root.equal-preview-visible: Small {
+                                            text: root.split-summary;
+                                            color: Colors.ink;
+                                            accessible-label: root.split-summary;
                                         }
                                     }
-                                    if !participant.valid: Small {
-                                        text: participant.impact;
-                                        color: Colors.error;
-                                        accessible-label: participant.impact;
-                                        accessible-live-region: AccessibleLiveness.polite;
+                                    Icon {
+                                        kind: "chevron-down";
+                                        color: Colors.muted;
+                                        width: 14px;
+                                        height: 14px;
+                                        horizontal-stretch: 0;
+                                        vertical-stretch: 0;
                                     }
                                 }
                             }
-                            if root.equal-preview-visible: Small { text: root.split-summary; color: Colors.ink; accessible-label: root.split-summary; }
                             if root.empty-split: Small { text: root.save-hint; color: Colors.error; accessible-label: root.save-hint; }
                         }
                         if !root.equal-split: VerticalLayout {
@@ -3480,6 +3563,7 @@ export component AppWindow inherits Window {
             payer-id: root.form-payer-id;
             mode: root.split-mode;
             payer-options: root.payer-options;
+            equal-participants: root.equal-participants;
             ledgers: root.ledgers;
             groups-title: root.groups-sheet-title;
             new-group-action-label: root.new-group-action-label;
@@ -3524,7 +3608,16 @@ export component AppWindow inherits Window {
             safe-bottom: root.safe-area-insets.bottom;
             keyboard-height: root.keyboard-height;
             reduced-motion: root.reduced-motion;
-            dismiss => { root.close-sheet(); root.record-event("dismiss_sheet"); root.dismiss-sheet(); }
+            dismiss => {
+                if root.sheet == "split" {
+                    // Back/scrim on the split sheet restores the sheet-entry
+                    // state; this must run before close-sheet clears the kind.
+                    root.split-sheet-cancelled();
+                }
+                root.close-sheet();
+                root.record-event("dismiss_sheet");
+                root.dismiss-sheet();
+            }
             payer-selected(id, name) => {
                 root.form-payer-id = id;
                 root.form-payer = name;
@@ -3540,6 +3633,15 @@ export component AppWindow inherits Window {
                 root.close-sheet();
                 root.record-event("set_draft_split_mode");
                 root.change-mode(mode);
+            }
+            split-participant-toggled(id, checked) => {
+                root.record-event("stage_split_participant");
+                root.split-participant-toggled(id, checked);
+            }
+            split-done => {
+                root.close-sheet();
+                root.record-event("split_sheet_done");
+                root.split-sheet-done();
             }
             ledger-selected(id) => {
                 root.close-sheet();

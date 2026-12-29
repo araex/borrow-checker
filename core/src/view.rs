@@ -348,6 +348,12 @@ pub struct EditorVm {
     pub split_mode: SplitMode,
     pub split_mode_label: String,
     pub equal_participants: Vec<ParticipantVm>,
+    /// Collapsed equal-participation summary shown on the form in place of
+    /// the participant chips: "Everyone (N)" when every participant is
+    /// picked, "N of M selected" for a subset, "No one selected" when the
+    /// selection is empty. The actionable summary opens the split sheet.
+    #[serde(default)]
+    pub equal_summary_title: String,
     pub custom_shares: Vec<CustomShareVm>,
     #[serde(default)]
     pub custom_hint: String,
@@ -1608,6 +1614,17 @@ fn build_editor(model: &Model) -> EditorVm {
         "Select at least one participant.".to_string()
     };
     let previews = editor_previews(draft, &equal_participants, &custom_shares);
+    let picked_count = equal_participants
+        .iter()
+        .filter(|participant| participant.checked)
+        .count();
+    let equal_summary_title = if picked_count == 0 {
+        "No one selected".to_string()
+    } else if picked_count == equal_participants.len() {
+        format!("Everyone ({})", equal_participants.len())
+    } else {
+        format!("{picked_count} of {} selected", equal_participants.len())
+    };
     let custom_hint = if custom_shares.iter().any(|share| !share.valid) {
         "Remove stale rows and review the split before saving.".to_string()
     } else if draft.split_mode == SplitMode::Remainder {
@@ -1641,6 +1658,7 @@ fn build_editor(model: &Model) -> EditorVm {
         }
         .to_string(),
         equal_participants,
+        equal_summary_title,
         custom_shares,
         custom_hint,
         each_text: previews.each_text,

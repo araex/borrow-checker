@@ -220,6 +220,13 @@ fn editor_fixture_labels_save_payer_and_inline_splits() {
     assert_label(&app, "Split equally");
     assert_label(&app, "6.00 EUR each");
     assert_label(&app, "Select at least one participant.");
+    // Row 03: the participant chips are replaced by one actionable summary
+    // that opens the split sheet. This fixture checks both participants.
+    assert_eq!(app.get_equal_summary_title(), "Everyone (2)");
+    assert_label(
+        &app,
+        "Split equally: Everyone (2), 6.00 EUR each. Open the split sheet",
+    );
     assert_eq!(button(&app, "Save").accessible_enabled(), Some(false));
     assert!(app.get_preview_valid());
     assert!(app.get_assigned_ok());
@@ -238,7 +245,7 @@ fn editor_fixture_labels_save_payer_and_inline_splits() {
     assert_eq!(app.get_sheet(), "");
 
     click(&button(&app, "and split equally"));
-    assert_eq!(app.get_sheet(), "mode");
+    assert_eq!(app.get_sheet(), "split");
     let modes = Rc::new(RefCell::new("equal".to_string()));
     let modes_clone = modes.clone();
     app.on_change_mode(move |mode| *modes_clone.borrow_mut() = mode.to_string());
@@ -258,7 +265,7 @@ fn editor_fixture_labels_save_payer_and_inline_splits() {
     assert_label(&app, "0.00 EUR remaining");
 
     click(&button(&app, "and split custom"));
-    assert_eq!(app.get_sheet(), "mode");
+    assert_eq!(app.get_sheet(), "split");
     click(&button(&app, "Mode Equally"));
     assert_eq!(&*modes.borrow(), "equal");
     assert!(app.get_equal_split());
@@ -501,9 +508,11 @@ fn editor_equal_preview_hidden_until_a_real_preview_exists() {
             .next()
             .is_none()
     );
+    // No participant is picked in this fixture: the collapsed summary says so.
+    assert_eq!(app.get_equal_summary_title(), "No one selected");
 
     click(&button(&app, "and split equally"));
-    assert_eq!(app.get_sheet(), "mode");
+    assert_eq!(app.get_sheet(), "split");
     click(&button(&app, "Mode Custom"));
     assert_eq!(app.get_sheet(), "");
     assert_label(&app, "Custom split");
@@ -518,6 +527,62 @@ fn editor_equal_preview_hidden_until_a_real_preview_exists() {
     assert_eq!(valid.get_sheet(), "");
     assert!(valid.get_equal_preview_visible());
     assert_label(&valid, "6.00 EUR each");
+}
+
+#[test]
+fn editor_split_sheet_summary_stages_toggles_and_done_or_back_close() {
+    i_slint_backend_testing::init_no_event_loop();
+    let app = fixture("editor.json");
+    let summary_label = "Split equally: Everyone (2), 6.00 EUR each. Open the split sheet";
+
+    // The collapsed summary opens the split sheet.
+    click(&button(&app, summary_label));
+    assert_eq!(app.get_sheet(), "split");
+    assert_eq!(app.get_last_event(), "open_split");
+    assert_label(&app, "Split");
+    assert_label(&app, "Mode Equally");
+    assert_label(&app, "Mode Custom");
+    assert_label(&app, "Mode Remainder");
+    assert_label(&app, "Participants");
+    let bo_row = button(&app, "Bo");
+    assert_eq!(bo_row.accessible_checked(), Some(true));
+
+    // Toggles inside the sheet stage locally and fire the staging callback.
+    let staged = Rc::new(RefCell::new(Vec::new()));
+    let staged_clone = staged.clone();
+    app.on_split_participant_toggled(move |id, checked| {
+        staged_clone.borrow_mut().push((id.to_string(), checked));
+    });
+    click(&bo_row);
+    assert_eq!(bo_row.accessible_checked(), Some(false));
+    assert_eq!(app.get_last_event(), "stage_split_participant");
+    assert_eq!(
+        &*staged.borrow(),
+        &vec![("20000000-0000-0000-0000-000000000002".to_string(), false)]
+    );
+    // The form behind the scrim keeps the entry-state summary.
+    assert_eq!(app.get_equal_summary_title(), "Everyone (2)");
+
+    // Done closes the sheet, fires the done callback and returns focus to
+    // the summary that opened it.
+    let dones = counter();
+    app.on_split_sheet_done(bump(&dones));
+    click(&button(&app, "Done"));
+    assert_eq!(dones.get(), 1);
+    assert_eq!(app.get_sheet(), "");
+    assert_eq!(app.get_last_event(), "split_sheet_done");
+    assert_eq!(app.get_focus_target(), "split-summary");
+
+    // The mode chip opens the same sheet; Back fires the cancel callback and
+    // returns focus to the chip that opened it.
+    click(&button(&app, "and split equally"));
+    assert_eq!(app.get_sheet(), "split");
+    let cancels = counter();
+    app.on_split_sheet_cancelled(bump(&cancels));
+    assert!(app.invoke_back_pressed());
+    assert_eq!(cancels.get(), 1);
+    assert_eq!(app.get_sheet(), "");
+    assert_eq!(app.get_focus_target(), "mode");
 }
 
 #[test]
@@ -1329,9 +1394,12 @@ fn shell_mode_switch_preserves_selection_text_and_save_semantics() {
     let ana_text = ana.to_string();
     let bo_text = bo.to_string();
 
-    fixture
-        .app
-        .invoke_participant_toggled(bo_text.clone().into(), false);
+    // Membership changes now reach core only through the split sheet's Done
+    // (row 03 staging); this test drives core mode-switch semantics directly.
+    fixture.dispatch(Event::ToggleDraftParticipant {
+        id: bo,
+        checked: false,
+    });
     fixture.app.invoke_change_mode("custom".into());
     assert_eq!(share_input(&fixture.app, &ana_text), "1/1");
     assert_eq!(share_input(&fixture.app, &bo_text), "");
@@ -1348,9 +1416,10 @@ fn shell_mode_switch_preserves_selection_text_and_save_semantics() {
     assert_eq!(share_input(&fixture.app, &ana_text), "6");
     assert_eq!(share_input(&fixture.app, &bo_text), "6");
 
-    fixture
-        .app
-        .invoke_participant_toggled(bo_text.clone().into(), false);
+    fixture.dispatch(Event::ToggleDraftParticipant {
+        id: bo,
+        checked: false,
+    });
     fixture.app.invoke_change_mode("custom".into());
     assert_eq!(share_input(&fixture.app, &ana_text), "1/1");
     assert_eq!(share_input(&fixture.app, &bo_text), "");
@@ -1378,10 +1447,69 @@ fn shell_mode_switch_preserves_selection_text_and_save_semantics() {
     assert!(fixture.app.get_save_enabled());
 
     fixture.app.invoke_change_mode("equal".into());
+    fixture.dispatch(Event::ToggleDraftParticipant {
+        id: ana,
+        checked: false,
+    });
+    assert!(!fixture.app.get_save_enabled());
+}
+
+#[test]
+fn shell_split_sheet_stages_until_done_and_cancel_restores() {
+    i_slint_backend_testing::init_no_event_loop();
+    let fixture = ShellFixture::new("split-sheet");
+    fixture.open_editor();
+    fixture.wire();
+    let ana = member_id(&fixture.core, "Ana");
+    let bo = member_id(&fixture.core, "Bo");
+    let bo_text = bo.to_string();
+
+    fn core_checked(core: &SharedCore, id: Uuid) -> bool {
+        core.borrow()
+            .view()
+            .editor
+            .equal_participants
+            .iter()
+            .find(|participant| participant.id == id)
+            .map(|participant| participant.checked)
+            .unwrap()
+    }
+
+    // The default draft splits between everyone; the collapsed summary says so.
+    assert_eq!(fixture.app.get_equal_summary_title(), "Everyone (2)");
+
+    // Opening the sheet snapshots the entry state.
+    fixture.app.invoke_open_split();
+    assert_eq!(fixture.app.get_sheet(), "split");
+
+    // A staged toggle moves neither core nor the summary...
     fixture
         .app
-        .invoke_participant_toggled(ana_text.clone().into(), false);
-    assert!(!fixture.app.get_save_enabled());
+        .invoke_split_participant_toggled(bo_text.clone().into(), false);
+    assert!(core_checked(&fixture.core, ana));
+    assert!(core_checked(&fixture.core, bo));
+    assert_eq!(fixture.app.get_equal_summary_title(), "Everyone (2)");
+    // ...only the rendered model row mirrors the staged flip.
+    assert!(!participant_checked(&fixture.app, &bo_text));
+
+    // Done applies the staged diff to the draft.
+    fixture.app.invoke_split_sheet_done();
+    assert!(core_checked(&fixture.core, ana));
+    assert!(!core_checked(&fixture.core, bo));
+    assert_eq!(fixture.app.get_equal_summary_title(), "1 of 2 selected");
+    assert!(fixture.app.get_save_enabled());
+
+    // Reopen, stage the opposite flip, then cancel: core never moved and the
+    // rendered model returns to the sheet-entry state.
+    fixture.app.invoke_open_split();
+    fixture
+        .app
+        .invoke_split_participant_toggled(bo_text.clone().into(), true);
+    assert!(!core_checked(&fixture.core, bo));
+    fixture.app.invoke_split_sheet_cancelled();
+    assert!(!core_checked(&fixture.core, bo));
+    assert!(!participant_checked(&fixture.app, &bo_text));
+    assert_eq!(fixture.app.get_equal_summary_title(), "1 of 2 selected");
 }
 
 #[test]
