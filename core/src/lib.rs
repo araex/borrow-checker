@@ -8537,6 +8537,50 @@ mod tests {
     }
 
     #[test]
+    fn header_shows_foreign_balance_instead_of_false_settled_message() {
+        // Regression (fx merge): the header only looked at the home-currency
+        // leg, so a viewer with a zero home leg but a nonzero foreign balance
+        // saw "Your balance is settled" (D11).
+        let core = setup_three_members();
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        let cleo = entity_id(&core, "Cleo");
+        core.process_event(select(&core, bo));
+        // EUR 12 paid by Ana, split Ana/Cleo only — Bo has no EUR balance.
+        core.process_event(Event::OpenExpenseForm(None));
+        core.process_event(Event::SetDraftAmount("12".into()));
+        core.process_event(Event::SetDraftPayer(Some(ana)));
+        core.process_event(Event::ToggleDraftParticipant {
+            id: bo,
+            checked: false,
+        });
+        persist_effects(&core, Event::SubmitExpense);
+        // USD 20 paid by Cleo, split Cleo/Bo — Bo owes 10 USD.
+        core.process_event(Event::OpenExpenseForm(None));
+        core.process_event(Event::SetDraftAmount("20".into()));
+        core.process_event(Event::SetDraftCurrency("USD".into()));
+        core.process_event(Event::SetDraftPayer(Some(cleo)));
+        core.process_event(Event::ToggleDraftParticipant {
+            id: ana,
+            checked: false,
+        });
+        persist_effects(&core, Event::SubmitExpense);
+
+        let group = core.view().group.unwrap();
+        // Home derives from the first expense (EUR); Bo's EUR leg is zero but
+        // the USD leg must render as its own line, not a settled message.
+        assert_eq!(group.header.kind, HeaderKind::Owe);
+        assert_eq!(group.header.text, "You owe 10.00 USD");
+        let texts: Vec<&str> = group
+            .header
+            .lines
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect();
+        assert_eq!(texts, vec!["You owe 10.00 USD"]);
+    }
+
+    #[test]
     fn payer_outside_split_lends_the_full_total() {
         let core = setup_two_members();
         let ana = entity_id(&core, "Ana");

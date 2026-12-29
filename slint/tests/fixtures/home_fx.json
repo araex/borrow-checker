@@ -26,6 +26,11 @@
   ],
   "balance-amount": "You are owed 47.60 EUR",
   "balance-direction": 1,
+  "balance-lines": [
+    { "text": "You are owed 47.60 EUR", "direction": 1 },
+    { "text": "You are owed 20.00 USD", "direction": 1 },
+    { "text": "You owe 5.00 JPY", "direction": -1 }
+  ],
   "pending": 0,
   "debug": false,
   "expenses": [],
