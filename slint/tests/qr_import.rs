@@ -6,67 +6,24 @@
 //! staged open, and every failure surfaces on the setup page's error line.
 //!
 //! These tests point the app-state at per-test directories via process
-//! environment and install the debug frame source, so they serialize on a
-//! file-local lock.
+//! environment and install the debug frame source, serialized by the shared
+//! `EnvGuard` (tests/support/env_guard.rs).
+
+#[path = "support/env_guard.rs"]
+mod env_guard;
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use borrowchecker_slint::{
     AppWindow, FormContext, SharedCore, SharedStorage, config, invitation, scan, testing,
 };
+use env_guard::EnvGuard;
 use i_slint_backend_testing::init_no_event_loop;
 use slint::ComponentHandle as _;
 use uuid::Uuid;
-
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-struct EnvGuard {
-    dir: std::path::PathBuf,
-    old_config: Option<std::ffi::OsString>,
-    old_data: Option<std::ffi::OsString>,
-}
-
-impl EnvGuard {
-    fn new(tag: &str) -> Self {
-        let dir =
-            std::env::temp_dir().join(format!("borrowchecker-qr-import-{tag}-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let old_config = std::env::var_os("BORROWCHECKER_CONFIG");
-        let old_data = std::env::var_os("XDG_DATA_HOME");
-        // SAFETY: tests hold ENV_LOCK, so no other thread reads these vars
-        // concurrently within this test process.
-        unsafe {
-            std::env::set_var("BORROWCHECKER_CONFIG", dir.join("config.json"));
-            std::env::set_var("XDG_DATA_HOME", dir.join("data"));
-        }
-        EnvGuard {
-            dir,
-            old_config,
-            old_data,
-        }
-    }
-}
-
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        // SAFETY: tests hold ENV_LOCK, as above.
-        unsafe {
-            match &self.old_config {
-                Some(value) => std::env::set_var("BORROWCHECKER_CONFIG", value),
-                None => std::env::remove_var("BORROWCHECKER_CONFIG"),
-            }
-            match &self.old_data {
-                Some(value) => std::env::set_var("XDG_DATA_HOME", value),
-                None => std::env::remove_var("XDG_DATA_HOME"),
-            }
-        }
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
 
 /// Clears the debug frame source on drop so one test's camera never leaks
 /// into the next.
@@ -133,7 +90,6 @@ impl ScanApp {
 
 #[test]
 fn scan_button_follows_capture_availability() {
-    let _lock = ENV_LOCK.lock().unwrap();
     let _env = EnvGuard::new("availability");
     let _source = SourceGuard;
     init_no_event_loop();
@@ -162,7 +118,6 @@ fn scan_button_follows_capture_availability() {
 
 #[test]
 fn scan_overlay_opens_and_cancel_closes_it() {
-    let _lock = ENV_LOCK.lock().unwrap();
     let _env = EnvGuard::new("cancel");
     let _source = SourceGuard;
     init_no_event_loop();
@@ -185,7 +140,6 @@ fn scan_overlay_opens_and_cancel_closes_it() {
 
 #[test]
 fn malformed_invitation_qr_surfaces_the_codec_error() {
-    let _lock = ENV_LOCK.lock().unwrap();
     let _env = EnvGuard::new("malformed");
     let _source = SourceGuard;
     init_no_event_loop();
@@ -217,7 +171,6 @@ fn malformed_invitation_qr_surfaces_the_codec_error() {
 
 #[test]
 fn unscannable_frames_keep_the_session_running() {
-    let _lock = ENV_LOCK.lock().unwrap();
     let _env = EnvGuard::new("unscannable");
     let _source = SourceGuard;
     init_no_event_loop();
@@ -246,7 +199,6 @@ fn unscannable_frames_keep_the_session_running() {
 
 #[test]
 fn decoded_invitation_chain_reaches_a_backend_config() {
-    let _lock = ENV_LOCK.lock().unwrap();
     let _env = EnvGuard::new("chain");
     let _source = SourceGuard;
     init_no_event_loop();
@@ -283,7 +235,6 @@ fn decoded_invitation_chain_reaches_a_backend_config() {
 
 #[test]
 fn parsed_config_opens_through_the_import_seam() {
-    let _lock = ENV_LOCK.lock().unwrap();
     let _env = EnvGuard::new("seam");
     let _source = SourceGuard;
     init_no_event_loop();
@@ -322,7 +273,6 @@ fn parsed_config_opens_through_the_import_seam() {
 
 #[test]
 fn back_while_scanning_cancels_instead_of_navigating() {
-    let _lock = ENV_LOCK.lock().unwrap();
     let _env = EnvGuard::new("back");
     let _source = SourceGuard;
     init_no_event_loop();

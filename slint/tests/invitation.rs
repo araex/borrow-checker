@@ -6,62 +6,18 @@
 //! payload, and unshareable states surface an error instead of a QR.
 //!
 //! These tests point the app-state at per-test directories via process
-//! environment, so they serialize on a file-local lock.
+//! environment, serialized by the shared `EnvGuard` (tests/support/env_guard.rs).
+
+#[path = "support/env_guard.rs"]
+mod env_guard;
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::Mutex;
 
 use borrowchecker_slint::{AppWindow, SharedStorage, config, invitation, testing};
+use env_guard::EnvGuard;
 use i_slint_backend_testing::init_no_event_loop;
 use slint::ComponentHandle as _;
-use uuid::Uuid;
-
-static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-struct EnvGuard {
-    dir: std::path::PathBuf,
-    old_config: Option<std::ffi::OsString>,
-    old_data: Option<std::ffi::OsString>,
-}
-
-impl EnvGuard {
-    fn new(tag: &str) -> Self {
-        let dir =
-            std::env::temp_dir().join(format!("borrowchecker-invite-{tag}-{}", Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let old_config = std::env::var_os("BORROWCHECKER_CONFIG");
-        let old_data = std::env::var_os("XDG_DATA_HOME");
-        // SAFETY: tests hold ENV_LOCK, so no other thread reads these vars
-        // concurrently within this test process.
-        unsafe {
-            std::env::set_var("BORROWCHECKER_CONFIG", dir.join("config.json"));
-            std::env::set_var("XDG_DATA_HOME", dir.join("data"));
-        }
-        EnvGuard {
-            dir,
-            old_config,
-            old_data,
-        }
-    }
-}
-
-impl Drop for EnvGuard {
-    fn drop(&mut self) {
-        // SAFETY: tests hold ENV_LOCK, as above.
-        unsafe {
-            match &self.old_config {
-                Some(value) => std::env::set_var("BORROWCHECKER_CONFIG", value),
-                None => std::env::remove_var("BORROWCHECKER_CONFIG"),
-            }
-            match &self.old_data {
-                Some(value) => std::env::set_var("XDG_DATA_HOME", value),
-                None => std::env::remove_var("XDG_DATA_HOME"),
-            }
-        }
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
 
 struct InviteApp {
     app: AppWindow,
@@ -92,7 +48,6 @@ fn write_app_state(app_state: &config::BackendConfig) {
 
 #[test]
 fn invite_qr_export_renders_from_the_saved_app_state() {
-    let _lock = ENV_LOCK.lock().unwrap();
     let _env = EnvGuard::new("export");
     init_no_event_loop();
 
@@ -141,7 +96,6 @@ fn invite_qr_export_renders_from_the_saved_app_state() {
 
 #[test]
 fn invite_card_is_hidden_and_errors_for_unshareable_states() {
-    let _lock = ENV_LOCK.lock().unwrap();
     let _env = EnvGuard::new("unshareable");
     init_no_event_loop();
 
@@ -168,7 +122,6 @@ fn invite_card_is_hidden_and_errors_for_unshareable_states() {
 
 #[test]
 fn invite_export_without_app_state_errors_cleanly() {
-    let _lock = ENV_LOCK.lock().unwrap();
     let _env = EnvGuard::new("no-state");
     init_no_event_loop();
 
