@@ -2,7 +2,7 @@
 
 - **ID:** AUTH-1
 - **Date:** 2026-12-28, revised 2026-12-29
-- **Status:** Direct IAM accepted for GCP. Native sign-in, storage and authorship are awaiting [spike results](cloud-storage.md#spike-exit-criteria).
+- **Status:** Direct IAM accepted for GCP. Spike gate A BLOCKED at A.1 (Android, document review, 2026-12-29); storage and authorship cases NOT RUN — see [spike results](cloud-storage.md#spike-exit-criteria).
 - **Baseline:** `origin/main` at `d294b6dc1b10c3ffa0dc5569308533b466c09e05`
 - **Related:** [GCP storage plan](cloud-storage.md), [architecture](architecture.md), [storage contract](../storage/src/lib.rs), [history rules](spec/history.md)
 

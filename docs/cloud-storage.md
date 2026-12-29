@@ -1,6 +1,8 @@
 # GCP storage feasibility spike
 
-**Status: not run.** [AUTH-1](auth-decisions.md) selects direct IAM. Can a
+**Status: gate A BLOCKED at A.1 (Android, document review, 2026-12-29); all
+dependent cases NOT RUN — see [Spike exit criteria](#spike-exit-criteria).**
+[AUTH-1](auth-decisions.md) selects direct IAM. Can a
 member use BorrowChecker on Android and Linux, share a multi-group dataset
 without exposing credentials, and sync offline work with **no paid overage**?
 
@@ -196,6 +198,105 @@ spec flows before implementing the production adapter.
 needed to reconsider it and leave dependent cases `NOT RUN`. Missing evidence
 keeps implementation gated. Do not waive R6, accept charges or drop a platform
 as part of the spike.
+
+### Run 2026-12-29 — gate A blocked at A.1 (document review)
+
+Date/revision: 2026-12-29, `origin/main` at `9cfd21d`. Preconditions: none —
+no GCP resources were created, no accounts or credentials were used, and no
+personal data appears below. Evidence type for every observation: document
+review of current official sources, all accessed 2026-12-29.
+
+| Gate / case | Result | Evidence type |
+|---|---|---|
+| A.1 Android: supported FOSS authorization flow under R6 | **BLOCKED** | document review |
+| A.1 Linux (context only, not a case result) | NOT RUN | document review found a documented desktop flow; no live test — the plan stops at the first blocker |
+| A.2 on-device sign-in, restart, expiry, refresh | NOT RUN | — |
+| A.3 client registration, claims, scopes, edge cases | NOT RUN | — |
+| B billing and IAM | NOT RUN | — |
+| C trust decision | NOT RUN | — |
+| D storage prototype | NOT RUN | — |
+| E host and invitations | NOT RUN | — |
+
+**A.1 reproduction and observed result.** Expected per A.1: current Google
+documentation supporting the exact client type, redirect and token exchange
+for an Android flow that satisfies R6 (`technology-decisions.md:29`: no
+Google Play Services, Firebase or proprietary SDKs). Observed: no such
+documentation exists; every documented Android path requires Play Services
+or an excluded broker. Sources:
+
+- [Android authorization guide](https://developer.android.com/identity/authorization)
+  (last updated 2025-10-27 UTC) documents exactly one flow:
+  `Identity.getAuthorizationClient(...)` from
+  `com.google.android.gms:play-services-auth:22.0.0` — a Play Services
+  dependency R6 forbids. Its server-side variant sends `getServerAuthCode()`
+  to "your backend" and requires a "Web application" client ID "to identify
+  your backend server" (a broker, excluded by this plan and AUTH-1 decision
+  4); app-ownership verification requires Play Console admin.
+- [Loopback IP address flow migration guide](https://developers.google.com/identity/protocols/oauth2/resources/loopback-migration)
+  (last updated 2026-11-19 UTC): "The loopback IP address flow is being
+  deprecated for iOS, Android, and Chrome OAuth application types, but will
+  continue to be supported on desktop apps." Compliance dates include
+  "October 21, 2022 - all existing clients are blocked (including exempted
+  clients)", applicable to "Testing & In Production" and "Internal &
+  External". The documented Android migration target is the recommended SDK
+  (Google Identity Services Android library — Play Services).
+- [OAuth 2.0 for Desktop Apps](https://developers.google.com/identity/protocols/oauth2/native-app)
+  scopes itself to "applications running on Windows, macOS, or Linux, or
+  command-line interface (CLI) tools" and says "For mobile apps, see the
+  Android and iOS authorization guides." It documents loopback only as
+  "Loopback IP address (macOS, Linux, Windows desktop)", and its error
+  reference states "Custom URI scheme is not supported on Android or Chrome
+  apps".
+- [Custom URI scheme restrictions announcement](https://developers.googleblog.com/en/improving-user-safety-in-oauth-flows-through-new-oauth-custom-uri-scheme-restrictions/)
+  (2023-10-02): custom URI schemes "will no longer be supported for Android
+  apps by default"; the named alternative is the Google Identity Services for
+  Android SDK. It mentions an opt-in in the console's "Advanced Settings".
+- The older [Setting up OAuth 2.0](https://support.google.com/googleapi/answer/6158849)
+  article carries a "This page is no longer up-to-date" banner pointing to
+  Manage OAuth Clients; its "Advanced settings → Custom URI scheme" opt-in
+  text ("aren't recommended and are disabled by default on Android because
+  they are vulnerable to app impersonation") survives only in that deprecated
+  article and the 2023 announcement. The current
+  [Manage OAuth Clients](https://support.google.com/cloud/answer/15549257)
+  article (fetched in full) documents Android client creation (package name +
+  SHA-1 fingerprint) but contains no custom-scheme setting at all.
+- [OAuth 2.0 policies](https://developers.google.com/identity/protocols/oauth2/policies)
+  (last modified 2026-08-05): "You must choose the client type that best
+  matches the platform. For instance, you should not use a 'web' client type
+  for your native Android or iOS app", and "A developer must not direct a
+  Google OAuth 2.0 authorization request to an embedded user-agent under the
+  developer's control" — ruling out a desktop/web client type on Android and
+  embedded webviews.
+- [Making Google OAuth interactions safer](https://developers.googleblog.com/making-google-oauth-interactions-safer-by-using-more-secure-oauth-flows/)
+  (2022-02-16) deprecated loopback and OOB for Android; the only named
+  migration targets are the platform SDKs ("Android clients: Google Sign-In
+  for Android SDK").
+
+Caveats: the desktop guide's "App redirect methods" body subsections could
+not be read in full (page fetch truncated; archive access blocked) — the
+conclusion rests on the Android-specific sources above, which are decisive on
+their own. An untrusted search synthesis claimed HTTPS app links (claimed
+domains) are a supported Android redirect; no primary source fetched supports
+that claim, so it was not relied on. Context for the unrun A.3: external-user-type
+projects in "Testing" receive refresh tokens expiring in 7 days when scopes
+beyond name/email/profile are requested
+([expiration](https://developers.google.com/identity/protocols/oauth2#expiration)).
+
+**Linux context (not a case result).** Document review found a documented
+desktop flow — Desktop app client type, loopback IP redirect, PKCE, system
+browser — which the migration guide says "will continue to be supported on
+desktop apps". No live sign-in was attempted: A requires Android first and
+stops at the first blocker, and no resources may be created before provider
+support is established.
+
+**Decision.** No-go at gate A per the exit criteria above; implementation
+remains gated. Remaining risk/blocker: Android has no supported FOSS
+authorization path to Google APIs under R6 as documented today. Smallest
+change needed to reconsider: ratify the proposed GCP-specific R6 relaxation
+for Android (Google Play Services / Google Identity Services), noted as
+unratified in [AUTH-1](auth-decisions.md), or select a provider with a
+documented FOSS Android flow. Waiving R6 or dropping Android inside the spike
+is not permitted; either is a team decision outside it.
 
 ## Provider references
 
