@@ -30,7 +30,7 @@ use std::path::PathBuf;
 
 use borrowchecker_storage::{Reducer, Storage, StorageError};
 use borrowchecker_storage_git::creds::RemoteCredentials;
-use borrowchecker_storage_git::{GitConfig, GitStorage, creds};
+use borrowchecker_storage_git::{GitConfig, GitStorage, creds, store_lock};
 
 use crate::secret_store::{self, SecretStore};
 use borrowchecker_storage_json::JsonFile;
@@ -156,6 +156,34 @@ pub fn remove_app_state_with(
         tracing::warn!(%e, "could not delete the credential entry from the OS store");
     }
     Ok(())
+}
+
+/// Delete the backend's local data without a live `Storage` handle — the
+/// backend failed to open, so no adapter exists to `clear()`. Mirrors what
+/// `clear()` removes for each backend kind: the git clone directory (under
+/// the store lock, as `GitStorage::clear` does) or the JSON state file.
+/// Missing data is already clear: `Ok(())`.
+pub fn clear_local_data(config: &BackendConfig) -> Result<(), StorageError> {
+    match config {
+        BackendConfig::Git(git) => {
+            // `StoreLock::acquire` fails on a missing directory before the
+            // tolerant remove below is reached, so check first.
+            if !git.repo_dir.exists() {
+                return Ok(());
+            }
+            let _lock = store_lock::StoreLock::acquire(&git.repo_dir)?;
+            match std::fs::remove_dir_all(&git.repo_dir) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(StorageError::Io(e)),
+            }
+        }
+        BackendConfig::Json(json) => match std::fs::remove_file(&json.path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(StorageError::Io(e)),
+        },
+    }
 }
 
 pub fn write_app_state_to(
