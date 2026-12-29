@@ -43,7 +43,7 @@ Shipped row shapes:
 | `balances[]` | `BalanceRowVm` | `member_id`, `name`, `color_index`, `amount_text` (`+6.00 EUR`), `direction: Positive\|Negative\|Neutral`; hidden while this group is disputed |
 | `history[]` | `ActivityVm` | newest first: `version` (opaque row key), `actor`, `verb`, `summary`, `text` (fully formatted row), `pending` |
 | `disputes[]` | `DisputeVm` | `expense_id`, `picked`, `choices[]` (`ChoiceVm`): `version_id`, `author_name`, `color_index`, `time_text`, `summary`, `amount_text` (null = deletion; summary is `Deleted`) |
-| editor | `EditorVm` | `amount_text`, `description`, `currency`, `payer_options`, `paid_by`, `split_mode`, `equal_participants`, `custom_shares`, `each_text`, `assigned_text`, `remainder_text`, `bar`, `can_save`, `save_hint`, `error` |
+| editor | `EditorVm` | `amount_text`, `description`, `currency`, `payer_options`, `paid_by`, `split_mode`, `equal_participants`, `custom_shares`, `each_text`, `assigned_text`, `remainder_text`, `bar`, `equal_preview_visible`, `can_save`, `save_hint`, `error` |
 | `error` | string \| null | dismissible banner; the form or dispute stays open |
 
 PoC-era example (historical shape): `fixtures/screen.json` on

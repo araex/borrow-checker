@@ -2,7 +2,7 @@ import { Colors, Metrics } from "theme.slint";
 import {
     ActivityItem, BalanceItem, ChoiceItem, CustomShareItem, DisputeItem,
     EntityItem, ExpenseItem, HeaderLineItem, LedgerItem, NewGroupParticipantItem, ParticipantItem,
-    SettlementPlanErrorItem, SettlementTransferItem, SettingsMemberItem, SplitSegment, StagedPersonItem
+    SettlementPlanErrorItem, SettlementTransferItem, SettingsMemberItem, StagedPersonItem
 } from "model.slint";
 
 // Focus rings are a keyboard affordance: they appear once the user navigates or
@@ -869,25 +869,6 @@ component TextField inherits Rectangle {
         font-size: 12px;
         color: editor.has-focus ? Colors.focus : Colors.muted;
         accessible-label: root.label;
-    }
-}
-
-component SplitBar inherits Rectangle {
-    in property <[SplitSegment]> segments: [];
-    height: 16px;
-    border-radius: Metrics.radius-bar;
-    background: Colors.outline;
-    clip: true;
-    accessible-role: image;
-    accessible-label: "Split proportions";
-    HorizontalLayout {
-        spacing: 0px;
-        for segment in root.segments: Rectangle {
-            // Visual-only clamp; exact draft validation remains in core.
-            width: root.width * min(1.0, max(0.0, segment.fraction));
-            height: 100%;
-            background: segment.avatar_color;
-        }
     }
 }
 
@@ -1867,13 +1848,11 @@ export component AppWindow inherits Window {
     in-out property <string> save-hint: "Select at least one participant.";
     in-out property <string> editor-error: "";
     in-out property <string> split-summary: "";
-    in-out property <string> running-total: "";
+    in-out property <bool> equal-preview-visible: false;
     in-out property <string> remainder-text: "";
-    in-out property <bool> running-ok: false;
     in-out property <bool> remainder-ok: false;
     in-out property <bool> preview-valid: false;
     in-out property <bool> assigned-ok: false;
-    in-out property <[SplitSegment]> split-segments: [];
     in-out property <length> home-scroll-offset: 0px;
     in-out property <length> new-group-scroll-offset: 0px;
     in-out property <length> settings-scroll-offset: 0px;
@@ -3343,12 +3322,7 @@ export component AppWindow inherits Window {
                                     }
                                 }
                             }
-                            SplitBar {
-                                width: min(600px, editor-scroll.width - 32px);
-                                segments: root.split-segments;
-                            }
-                            Small { text: root.split-summary; color: Colors.ink; accessible-label: root.split-summary; }
-                            StatusLine { text: root.running-total; status-ok: root.running-ok; }
+                            if root.equal-preview-visible: Small { text: root.split-summary; color: Colors.ink; accessible-label: root.split-summary; }
                             if root.empty-split: Small { text: root.save-hint; color: Colors.error; accessible-label: root.save-hint; }
                         }
                         if !root.equal-split: VerticalLayout {

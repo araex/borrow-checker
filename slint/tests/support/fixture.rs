@@ -8,7 +8,7 @@ use std::path::Path;
 use borrowchecker_slint::{
     ActivityItem, AppWindow, BalanceAmountItem, BalanceItem, ChoiceItem, CustomShareItem,
     DisputeItem, EntityItem, ExpenseItem, HeaderLineItem, LedgerItem, NewGroupParticipantItem,
-    ParticipantItem, SettingsMemberItem, SplitSegment, StagedPersonItem,
+    ParticipantItem, SettingsMemberItem, StagedPersonItem,
 };
 use serde_json::Value;
 use slint::{ComponentHandle as _, Model as _, ModelRc, SharedString, VecModel};
@@ -303,13 +303,6 @@ fn custom_share(value: &Value) -> CustomShareItem {
     }
 }
 
-fn segment(value: &Value) -> SplitSegment {
-    SplitSegment {
-        avatar_color: color(value),
-        fraction: float(value, "fraction"),
-    }
-}
-
 pub(super) fn fixture(name: &str) -> AppWindow {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")
@@ -405,7 +398,7 @@ pub(super) fn fixture(name: &str) -> AppWindow {
     string_property!("save-hint", set_save_hint);
     string_property!("editor-error", set_editor_error);
     string_property!("split-summary", set_split_summary);
-    string_property!("running-total", set_running_total);
+    bool_property!("equal-preview-visible", set_equal_preview_visible);
     string_property!("remainder-text", set_remainder_text);
     string_property!("last-event", set_last_event);
     string_property!("toast", set_toast);
@@ -422,7 +415,6 @@ pub(super) fn fixture(name: &str) -> AppWindow {
     string_property!("split-mode", set_split_mode);
     bool_property!("empty-split", set_empty_split);
     bool_property!("save-enabled", set_save_enabled);
-    bool_property!("running-ok", set_running_ok);
     bool_property!("remainder-ok", set_remainder_ok);
     bool_property!("preview-valid", set_preview_valid);
     bool_property!("assigned-ok", set_assigned_ok);
@@ -672,14 +664,6 @@ pub(super) fn fixture(name: &str) -> AppWindow {
             items(&value, "custom-shares")
                 .iter()
                 .map(custom_share)
-                .collect(),
-        ));
-    }
-    if value.get("split-segments").is_some() {
-        app.set_split_segments(model(
-            items(&value, "split-segments")
-                .iter()
-                .map(segment)
                 .collect(),
         ));
     }

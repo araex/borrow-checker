@@ -54,13 +54,13 @@ Android converts logical px to physical pixels using density/160, so 48px is
 
 - Spacing on a 4-unit grid. Related items close, groups far apart; more space
   above a heading than below it.
-- Corner radius: cards and fields 16, split bar 8, buttons fully rounded.
+- Corner radius: cards and fields 16, buttons fully rounded.
 - Touch targets ≥ 48 dp, at least 8 dp apart.
 
 ## Components
 
 AppBar · BalanceHeader · SegmentedControl · ExpenseRow · BalanceRow ·
-ActivityRow · Avatar · Fab · TextField · BottomSheet · SplitBar ·
+ActivityRow · Avatar · Fab · TextField · BottomSheet ·
 DisputeBanner · ErrorBanner · EmptyState · PendingDot · PendingChip · ChoiceRow ·
 StatusLine · Card · Target · Btn · Icon · LoadingSpinner · InlineNameEditor ·
 SettingsMemberRow · EnsureVisible

@@ -218,21 +218,12 @@ fn editor_fixture_labels_save_payer_and_inline_splits() {
     assert_label(&app, "Paid by Ana");
     assert_label(&app, "and split equally");
     assert_label(&app, "Split equally");
-    assert_label(&app, "Split proportions");
     assert_label(&app, "6.00 EUR each");
-    assert_label(&app, "12.00 EUR of 12.00 EUR ✓");
     assert_label(&app, "Select at least one participant.");
     assert_eq!(button(&app, "Save").accessible_enabled(), Some(false));
     assert!(app.get_preview_valid());
     assert!(app.get_assigned_ok());
-    assert_eq!(
-        app.get_split_segments().row_data(0).unwrap().avatar_color,
-        slint::Color::from_rgb_u8(0xF2, 0xA6, 0x5A)
-    );
-    assert_eq!(
-        app.get_split_segments().row_data(1).unwrap().avatar_color,
-        slint::Color::from_rgb_u8(0x6C, 0xB4, 0xEE)
-    );
+    assert!(app.get_equal_preview_visible());
 
     click(&button(&app, "Paid by Ana"));
     assert_eq!(app.get_sheet(), "payer");
@@ -275,8 +266,7 @@ fn editor_fixture_labels_save_payer_and_inline_splits() {
     assert_label(&app, "Split equally");
     assert_label(&app, "Select at least one participant.");
     assert_label(&app, "6.00 EUR each");
-    assert_label(&app, "12.00 EUR of 12.00 EUR ✓");
-    assert_label(&app, "Split proportions");
+    assert!(app.get_equal_preview_visible());
     assert_eq!(app.get_form_currency(), "EUR");
 }
 
@@ -473,9 +463,9 @@ fn back_closes_sheet_then_uses_platform_default_on_home() {
 }
 
 #[test]
-fn editor_split_clamp_and_keyboard_viewport() {
+fn editor_keyboard_resizes_viewport() {
     i_slint_backend_testing::init_no_event_loop();
-    let app = fixture("editor_clamp.json");
+    let app = fixture("editor.json");
     let editor = ElementHandle::find_by_element_type_name(&app, "Flickable")
         .next()
         .unwrap();
@@ -486,58 +476,30 @@ fn editor_split_clamp_and_keyboard_viewport() {
         new_height < old_height,
         "keyboard must resize the editor viewport: {old_height} -> {new_height}"
     );
-
-    assert_eq!(app.get_sheet(), "");
-    app.window()
-        .set_size(slint::LogicalSize::new(430.0, 1400.0));
-    let bar = ElementHandle::find_by_accessible_label(&app, "Split proportions")
-        .next()
-        .unwrap();
-    let bar_width = bar.size().width;
-    let segment_widths: Vec<f32> = bar
-        .query_descendants()
-        .match_type_name("Rectangle")
-        .find_all()
-        .iter()
-        .map(|element| element.size())
-        .filter(|size| (size.height - 16.0).abs() < 0.01)
-        .map(|size| size.width)
-        .collect();
-    assert!(!segment_widths.is_empty());
-    assert!(
-        segment_widths
-            .iter()
-            .all(|width| *width >= 0.0 && *width <= bar_width + 0.01)
-    );
-    assert!(
-        segment_widths
-            .iter()
-            .any(|width| (*width - bar_width).abs() < 0.01),
-        "the >1 fraction is clamped to the full bar: {segment_widths:?} vs {bar_width}"
-    );
 }
 
 #[test]
-fn editor_empty_amount_uses_exact_em_dashes_and_valid_amount_has_color() {
+fn editor_equal_preview_hidden_until_a_real_preview_exists() {
     i_slint_backend_testing::init_no_event_loop();
     let app = fixture("editor_empty.json");
     assert_eq!(app.get_sheet(), "");
     app.window()
         .set_size(slint::LogicalSize::new(430.0, 1400.0));
     assert_label(&app, "Split equally");
-    assert_label(&app, "— each");
-    assert_label(&app, "— of —");
+    // The fixture still carries the placeholder text, but the equal editor
+    // hides the per-person preview until an amount and a picked participant
+    // produce a real preview.
+    assert!(!app.get_equal_preview_visible());
+    assert!(
+        ElementHandle::find_by_accessible_label(&app, "— each")
+            .next()
+            .is_none()
+    );
     assert_label(&app, "Select at least one participant.");
-    assert_label(&app, "Split proportions");
     assert!(
         ElementHandle::find_by_accessible_label(&app, "0.00 EUR of 0.00 EUR")
             .next()
             .is_none()
-    );
-    assert!(
-        app.get_split_segments()
-            .iter()
-            .all(|segment| segment.fraction == 0.0)
     );
 
     click(&button(&app, "and split equally"));
@@ -554,16 +516,8 @@ fn editor_empty_amount_uses_exact_em_dashes_and_valid_amount_has_color() {
 
     let valid = fixture("editor.json");
     assert_eq!(valid.get_sheet(), "");
-    assert!(
-        valid
-            .get_split_segments()
-            .iter()
-            .any(|segment| segment.fraction > 0.0)
-    );
-    assert_eq!(
-        valid.get_split_segments().row_data(0).unwrap().avatar_color,
-        slint::Color::from_rgb_u8(0xF2, 0xA6, 0x5A)
-    );
+    assert!(valid.get_equal_preview_visible());
+    assert_label(&valid, "6.00 EUR each");
 }
 
 #[test]

@@ -57,21 +57,10 @@
   "save-enabled": false,
   "save-hint": "Select at least one participant.",
   "split-summary": "— each",
-  "running-total": "— of —",
+  "equal-preview-visible": false,
   "remainder-text": "— remaining",
-  "running-ok": false,
   "remainder-ok": false,
   "preview-valid": false,
   "assigned-ok": false,
-  "split-segments": [
-    {
-      "color_index": 0,
-      "fraction": 0.0
-    },
-    {
-      "color_index": 1,
-      "fraction": 0.0
-    }
-  ],
   "empty-split": true
 }

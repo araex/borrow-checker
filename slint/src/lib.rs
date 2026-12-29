@@ -538,21 +538,11 @@ fn set_editor_view(ui: &AppWindow, vm: &ViewModel) {
         })
         .unwrap_or_default()));
     ui.set_split_summary(ss(editor.each_text.clone()));
-    ui.set_running_total(ss(editor.assigned_text.clone()));
+    ui.set_equal_preview_visible(editor.equal_preview_visible);
     ui.set_remainder_text(ss(editor.remainder_text.clone()));
-    ui.set_running_ok(editor.assigned_ok);
     ui.set_remainder_ok(editor.preview_valid);
     ui.set_preview_valid(editor.preview_valid);
     ui.set_assigned_ok(editor.assigned_ok);
-    ui.set_split_segments(mrc(editor
-        .bar
-        .iter()
-        .map(|segment| SplitSegment {
-            avatar_color: avatar_color(segment.color_index),
-            // Deliberately unclamped here: SplitBar performs the visual clamp.
-            fraction: segment.fraction,
-        })
-        .collect()));
 }
 
 fn has_new_group_draft(ui: &AppWindow, vm: &ViewModel) -> bool {

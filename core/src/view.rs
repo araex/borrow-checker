@@ -361,6 +361,10 @@ pub struct EditorVm {
     /// Whether the exact assigned amount equals the exact total. Display
     /// rounding never participates in this comparison.
     pub assigned_ok: bool,
+    /// Whether the equal editor renders its per-person preview line: a
+    /// positive amount and at least one checked participant. Always false
+    /// outside equal mode. Independent of `can_save`.
+    pub equal_preview_visible: bool,
     pub can_save: bool,
     pub save_hint: String,
     /// Optional fixed conversion rate to the home currency (fx design): the
@@ -1156,6 +1160,10 @@ struct EditorPreviews {
     bar: Vec<BarSegmentVm>,
     preview_valid: bool,
     assigned_ok: bool,
+    /// Whether the equal editor renders its per-person preview line: a
+    /// positive amount and at least one checked participant. Always false
+    /// outside equal mode. Independent of `can_save`.
+    equal_preview_visible: bool,
 }
 
 /// PoC-compatible empty/invalid amount preview. Keep one zero-width segment
@@ -1189,6 +1197,7 @@ fn invalid_amount_previews(
         bar,
         preview_valid: false,
         assigned_ok: false,
+        equal_preview_visible: false,
     }
 }
 
@@ -1225,6 +1234,9 @@ fn editor_previews(
                     // participant selection is deliberately left to can_save.
                     preview_valid: true,
                     assigned_ok: false,
+                    // No participant is picked, so there is no per-person
+                    // share to preview yet.
+                    equal_preview_visible: false,
                 };
             }
             let count = BigInt::from(picked.len() as u64);
@@ -1251,6 +1263,7 @@ fn editor_previews(
                     .collect(),
                 preview_valid: true,
                 assigned_ok: true,
+                equal_preview_visible: true,
             }
         }
         SplitMode::Custom => {
@@ -1270,6 +1283,7 @@ fn editor_previews(
                             bar: Vec::new(),
                             preview_valid: false,
                             assigned_ok: false,
+                            equal_preview_visible: false,
                         };
                     }
                 }
@@ -1340,6 +1354,7 @@ fn editor_previews(
                 // This comparison is exact and intentionally independent of
                 // whether ratio/fixed-share validation accepted the draft.
                 assigned_ok: allocated == total,
+                equal_preview_visible: false,
             }
         }
         SplitMode::Remainder => {
@@ -1363,6 +1378,7 @@ fn editor_previews(
                             bar: Vec::new(),
                             preview_valid: false,
                             assigned_ok: false,
+                            equal_preview_visible: false,
                         };
                     }
                 }
@@ -1385,6 +1401,7 @@ fn editor_previews(
                             bar: Vec::new(),
                             preview_valid: false,
                             assigned_ok: false,
+                            equal_preview_visible: false,
                         };
                     }
                     None => blank_count += 1,
@@ -1439,6 +1456,7 @@ fn editor_previews(
                 preview_valid: valid,
                 // Exact and intentionally independent of preview validity.
                 assigned_ok: allocated == total,
+                equal_preview_visible: false,
             }
         }
     }
@@ -1631,6 +1649,7 @@ fn build_editor(model: &Model) -> EditorVm {
         bar: previews.bar,
         preview_valid: previews.preview_valid,
         assigned_ok: previews.assigned_ok,
+        equal_preview_visible: previews.equal_preview_visible,
         can_save,
         save_hint,
         rate_text: draft.rate_text.clone(),
