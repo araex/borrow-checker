@@ -711,7 +711,13 @@ fn push_import_preview(ui: &AppWindow, vm: &ViewModel) {
                 preview.expense_count,
                 if preview.expense_count == 1 { "" } else { "s" }
             )));
-            ui.set_import_all_assigned(preview.rows.iter().all(|row| row.assigned));
+            ui.set_import_all_assigned(
+                preview
+                    .rows
+                    .iter()
+                    .filter(|row| row.involved)
+                    .all(|row| row.assigned),
+            );
             ui.set_import_map_rows(mrc(preview
                 .rows
                 .iter()
@@ -729,13 +735,19 @@ fn push_import_preview(ui: &AppWindow, vm: &ViewModel) {
                         index: i32::try_from(row.column.saturating_sub(1)).unwrap_or(0),
                         column: ss(format!("#{}", row.column)),
                         csv_name: ss(row.csv_name.clone()),
+                        involved: row.involved,
                         member_name: ss(member_name.clone()),
                         initial: ss(initial(&member_name)),
                         avatar_color: member
                             .map(|member| avatar_color(member.color_index))
                             .unwrap_or_else(|| avatar_color(0)),
                         assigned: row.assigned,
-                        accessible_label: ss(if row.assigned {
+                        accessible_label: ss(if !row.involved {
+                            format!(
+                                "Column {}: {} — not in any expense, skipped",
+                                row.column, row.csv_name
+                            )
+                        } else if row.assigned {
                             format!("Column {}: {} is {}", row.column, row.csv_name, member_name)
                         } else {
                             format!("Column {}: {} — choose member", row.column, row.csv_name)

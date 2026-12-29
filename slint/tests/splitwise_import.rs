@@ -297,6 +297,7 @@ fn splitwise_import_shows_inline_error_for_a_bad_file() {
 
     // A Splitwise export with a different number of people than the group
     // (2 members) is rejected, too.
+    // Three involved people, but the group has only two members.
     let three = dir.join("three.csv");
     fs::write(
         &three,
@@ -308,10 +309,40 @@ fn splitwise_import_shows_inline_error_for_a_bad_file() {
     click_button(&app, "Import file");
     let err = app.get_import_error();
     assert!(
-        err.contains("The export lists 3 people, but this group has 2 active members"),
+        err.contains(
+            "The export has 3 people involved in expenses, but this group has only 2 active members"
+        ),
         "unexpected error: {err}"
     );
+    assert_eq!(app.get_sheet(), "import", "still on the path step");
     assert_eq!(core.borrow().view().group.unwrap().expenses.len(), 0);
+
+    // A third person who is in no expense doesn't need a member: the mapping
+    // step opens with Cy marked as skipped and the confirm button enabled.
+    let with_idle = dir.join("with_idle.csv");
+    fs::write(
+        &with_idle,
+        "Datum,Beschreibung,Kategorie,Kosten,Währung,Ana,Bo,Cy\n\
+         2026-01-02,Dinner,Allgemein,12.50,EUR,6.25,-6.25,0.00\n\
+         2026-01-03,Taxi,Allgemein,20.00,EUR,-10.00,10.00,0.00\n",
+    )
+    .unwrap();
+    app.set_import_csv_path(with_idle.to_string_lossy().to_string().into());
+    click_button(&app, "Import file");
+    assert_eq!(app.get_sheet(), "import-map");
+    let ls = labels(&app);
+    assert!(
+        ls.iter().any(|l| l == "Column 1: Ana is Ana"),
+        "prefilled: {ls:?}"
+    );
+    assert!(
+        ls.iter()
+            .any(|l| l == "Column 3: Cy — not in any expense, skipped"),
+        "uninvolved row: {ls:?}"
+    );
+    click_button(&app, "Import 2 expenses");
+    assert_eq!(app.get_sheet(), "");
+    assert_eq!(core.borrow().view().group.unwrap().expenses.len(), 2);
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -1454,7 +1454,9 @@ component BottomSheet inherits Rectangle {
                                 border-color: Colors.outline;
                                 border-width: 1px;
                                 border-radius: Metrics.radius-card;
-                                enabled: !root.write-locked;
+                                // Uninvolved people (zero net in every row) are
+                                // skipped by the import and not tappable.
+                                enabled: row.involved && !root.write-locked;
                                 accessible-label: row.accessible-label;
                                 clicked => { root.import-map-row-tapped(row.index); }
                                 HorizontalLayout {
@@ -1468,8 +1470,16 @@ component BottomSheet inherits Rectangle {
                                     VerticalLayout {
                                         spacing: 0;
                                         horizontal-stretch: 1;
-                                        Body { text: row.csv-name; overflow: elide; }
-                                        if !row.assigned: Small {
+                                        Body {
+                                            text: row.csv-name;
+                                            overflow: elide;
+                                            color: row.involved ? Colors.ink : Colors.disabled;
+                                        }
+                                        if !row.involved: Small {
+                                            text: "not in any expense — skipped";
+                                            color: Colors.muted;
+                                        }
+                                        if row.involved && !row.assigned: Small {
                                             text: "Choose member…";
                                             color: Colors.warning-ink;
                                             accessible-label: "Choose member";
@@ -1484,7 +1494,7 @@ component BottomSheet inherits Rectangle {
                                         }
                                         Body { text: row.member-name; }
                                     }
-                                    Icon {
+                                    if row.involved: Icon {
                                         kind: "chevron-down";
                                         color: Colors.muted;
                                         width: 16px;

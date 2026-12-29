@@ -52,6 +52,16 @@
       "initial": "C",
       "color_index": 4,
       "assigned": true
+    },
+    {
+      "index": 5,
+      "column": "#6",
+      "csv-name": "Zoe",
+      "member-name": "",
+      "initial": "",
+      "color_index": 0,
+      "assigned": false,
+      "involved": false
     }
   ]
 }

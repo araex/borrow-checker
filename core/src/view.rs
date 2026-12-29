@@ -454,6 +454,9 @@ pub struct ImportMapRowVm {
     /// 1-based column number in the export.
     pub column: usize,
     pub csv_name: String,
+    /// False when the person has a zero net in every expense row — such
+    /// columns are skipped by the import and need no mapping.
+    pub involved: bool,
     pub member_id: Option<Uuid>,
     pub member_name: String,
     pub assigned: bool,
@@ -2209,6 +2212,7 @@ pub fn build(model: &Model) -> ViewModel {
         error: model.session.error.clone(),
         import_error: model.session.import_error.clone(),
         import_preview: model.session.pending_import.as_ref().map(|pending| {
+            let involved = pending.export.involved();
             let rows = pending
                 .export
                 .people
@@ -2222,6 +2226,7 @@ pub fn build(model: &Model) -> ViewModel {
                     ImportMapRowVm {
                         column: i + 1,
                         csv_name: csv_name.clone(),
+                        involved: involved.get(i).copied().unwrap_or(true),
                         member_id,
                         assigned: member_id.is_some(),
                         member_name,

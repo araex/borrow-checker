@@ -1975,14 +1975,17 @@ fn prepare_splitwise_import(
             "The export contains no expense rows to import.".to_string(),
         );
     }
-    if export.people.len() != members.len() {
-        let people = export.people.len();
+    // Only people involved in some transaction (non-zero net in some row) need
+    // a member; there must be enough active members for them, but the group
+    // may have more members than the export (they just aren't imported).
+    let involved = export.involved();
+    let involved_count = involved.iter().filter(|&&i| i).count();
+    if involved_count > members.len() {
         let active = members.len();
         return import_fail(
             model,
             format!(
-                "The export lists {people} {}, but this group has {active} active {}. The numbers must match.",
-                if people == 1 { "person" } else { "people" },
+                "The export has {involved_count} people involved in expenses, but this group has only {active} active {}.",
                 if active == 1 { "member" } else { "members" },
             ),
         );
@@ -1990,7 +1993,14 @@ fn prepare_splitwise_import(
     let member_names: Vec<String> = members.iter().map(|id| model.member_name(*id)).collect();
     let mapping: Vec<Option<Uuid>> = splitwise::suggest_mapping(&export.people, &member_names)
         .into_iter()
-        .map(|suggestion| suggestion.map(|member_index| members[member_index]))
+        .zip(involved.iter())
+        .map(|(suggestion, &is_involved)| {
+            if is_involved {
+                suggestion.map(|member_index| members[member_index])
+            } else {
+                None
+            }
+        })
         .collect();
     model.session.pending_import = Some(PendingImport {
         group_id,
@@ -2066,37 +2076,43 @@ fn import_splitwise_csv(model: &mut Model, group_id: Uuid) -> Command<Effect, Ev
         None => return import_fail(model, NO_IDENTITY.to_string()),
     };
     let export = &pending.export;
-    if export.people.len() != members.len() {
-        let people = export.people.len();
+    let involved = export.involved();
+    let involved_count = involved.iter().filter(|&&i| i).count();
+    if involved_count > members.len() {
         let active = members.len();
         return import_fail(
             model,
             format!(
-                "The export lists {people} {}, but this group has {active} active {}. The numbers must match.",
-                if people == 1 { "person" } else { "people" },
+                "The export has {involved_count} people involved in expenses, but this group has only {active} active {}.",
                 if active == 1 { "member" } else { "members" },
             ),
         );
     }
-    // Column i maps to mapping[i]; every column must be assigned and the
-    // mapping must be a bijection onto the group's active members.
-    let mut column_member: Vec<Uuid> = Vec::with_capacity(members.len());
-    for slot in &pending.mapping {
+    // Column i maps to mapping[i]. Only involved columns need a mapping; they
+    // must be assigned to distinct active members (an injection — members not
+    // matched to any export person are simply not part of the import).
+    let mut column_member: Vec<Option<Uuid>> = Vec::with_capacity(export.people.len());
+    for (i, slot) in pending.mapping.iter().enumerate() {
+        if !involved[i] {
+            column_member.push(None);
+            continue;
+        }
         match slot {
-            Some(id) if members.contains(id) => column_member.push(*id),
+            Some(id) if members.contains(id) => column_member.push(Some(*id)),
             _ => {
                 return import_fail(
                     model,
-                    "Match every person in the export to a member first.".to_string(),
+                    "Match every person involved in expenses to a member first.".to_string(),
                 );
             }
         }
     }
-    let distinct: std::collections::BTreeSet<Uuid> = column_member.iter().copied().collect();
-    if distinct.len() != column_member.len() {
+    let assigned: std::collections::BTreeSet<Uuid> =
+        column_member.iter().flatten().copied().collect();
+    if assigned.len() != column_member.iter().flatten().count() {
         return import_fail(
             model,
-            "Match every person in the export to a member first.".to_string(),
+            "Match every person involved in expenses to a different member.".to_string(),
         );
     }
     let expenses = match export.expenses(group_id, &column_member) {

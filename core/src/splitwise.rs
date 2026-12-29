@@ -267,10 +267,24 @@ pub fn suggest_mapping(people: &[String], member_names: &[String]) -> Vec<Option
 }
 
 impl SplitwiseExport {
+    /// Per person column: true when the person's net is non-zero in at least
+    /// one expense row, i.e. they are involved in some transaction. Columns
+    /// that are never involved don't need a member mapping.
+    pub fn involved(&self) -> Vec<bool> {
+        (0..self.people.len())
+            .map(|c| self.rows.iter().any(|row| row.nets[c] != 0))
+            .collect()
+    }
+
     /// Build one expense per row. `column_member[c]` is the member ID for
-    /// people column `c` — a purely positional mapping (column 1 →
+    /// people column `c` (`None` for uninvolved columns, which never appear
+    /// as payer or split participant) — a purely positional mapping (column 1 →
     /// `column_member[0]`, …), regardless of the column names.
-    pub fn expenses(&self, group_id: Uuid, column_member: &[Uuid]) -> Result<Vec<Expense>, String> {
+    pub fn expenses(
+        &self,
+        group_id: Uuid,
+        column_member: &[Option<Uuid>],
+    ) -> Result<Vec<Expense>, String> {
         if column_member.len() != self.people.len() {
             return Err(format!(
                 "The export lists {} people, but {} members were provided.",
@@ -288,7 +302,7 @@ impl SplitwiseExport {
     fn expense(
         &self,
         group_id: Uuid,
-        column_member: &[Uuid],
+        column_member: &[Option<Uuid>],
         row: &SplitwiseRow,
     ) -> Result<Expense, String> {
         let label = if row.description.is_empty() {
@@ -359,6 +373,16 @@ impl SplitwiseExport {
                 ));
             }
         }
+        // The payer and every split participant are involved columns, so their
+        // mapping entry must be present.
+        let member_of = |i: usize| -> Result<Uuid, String> {
+            column_member[i].ok_or_else(|| {
+                format!(
+                    "{label}: {} is not matched to a member of the group.",
+                    self.people[i]
+                )
+            })
+        };
         let n = participants.len();
         let first_share = shares[participants[0]].clone().normalized();
         let (split_mode, splits) = if participants
@@ -372,22 +396,26 @@ impl SplitwiseExport {
                 SplitMode::Equal,
                 participants
                     .iter()
-                    .map(|&i| Split {
-                        member_id: column_member[i],
-                        kind: SplitKind::Ratio(ratio.clone()),
+                    .map(|&i| {
+                        Ok(Split {
+                            member_id: member_of(i)?,
+                            kind: SplitKind::Ratio(ratio.clone()),
+                        })
                     })
-                    .collect(),
+                    .collect::<Result<Vec<_>, String>>()?,
             )
         } else {
             (
                 SplitMode::Custom,
                 participants
                     .iter()
-                    .map(|&i| Split {
-                        member_id: column_member[i],
-                        kind: SplitKind::Fixed(shares[i].clone().normalized()),
+                    .map(|&i| {
+                        Ok(Split {
+                            member_id: member_of(i)?,
+                            kind: SplitKind::Fixed(shares[i].clone().normalized()),
+                        })
                     })
-                    .collect(),
+                    .collect::<Result<Vec<_>, String>>()?,
             )
         };
         let datetime = row
@@ -399,7 +427,7 @@ impl SplitwiseExport {
             id: Uuid::new_v4(),
             group_id,
             description: row.description.clone(),
-            paid_by: column_member[payer],
+            paid_by: member_of(payer)?,
             currency: row.currency.clone(),
             datetime,
             money: MoneySplit {
@@ -447,9 +475,9 @@ mod tests {
         parse(SAMPLE).expect("sample parses")
     }
 
-    /// Map the five people columns to fixed member IDs.
-    fn member_ids(export: &SplitwiseExport) -> Vec<Uuid> {
-        export.people.iter().map(|_| Uuid::new_v4()).collect()
+    /// Map the people columns to fixed member IDs.
+    fn member_ids(export: &SplitwiseExport) -> Vec<Option<Uuid>> {
+        export.people.iter().map(|_| Some(Uuid::new_v4())).collect()
     }
 
     #[test]
@@ -530,7 +558,7 @@ mod tests {
 
         // 🚇 41.00 paid by serafin, split equally among all five.
         let e = &expenses[0];
-        assert_eq!(e.paid_by, members[0]);
+        assert_eq!(e.paid_by, members[0].unwrap());
         assert_eq!(e.money.amount.to_string(), "41");
         assert_eq!(e.money.split_mode, SplitMode::Equal);
         assert_eq!(e.money.splits.len(), 5);
@@ -545,11 +573,11 @@ mod tests {
         // ticket ccc: serafin paid 460, split 230/230 between serafin and
         // lukas — equal shares, and the zero-net people are excluded.
         let e = &expenses[1];
-        assert_eq!(e.paid_by, members[0]);
+        assert_eq!(e.paid_by, members[0].unwrap());
         assert_eq!(e.money.split_mode, SplitMode::Equal);
         assert_eq!(e.money.splits.len(), 2);
-        assert_eq!(e.money.splits[0].member_id, members[0]);
-        assert_eq!(e.money.splits[1].member_id, members[3]);
+        assert_eq!(e.money.splits[0].member_id, members[0].unwrap());
+        assert_eq!(e.money.splits[1].member_id, members[3].unwrap());
         assert!(
             e.money
                 .splits
@@ -560,7 +588,7 @@ mod tests {
         // max: thomas paid 210; shares 45/45/45/45/30 — custom fixed split
         // summing exactly to the cost.
         let e = &expenses[4];
-        assert_eq!(e.paid_by, members[2]);
+        assert_eq!(e.paid_by, members[2].unwrap());
         assert_eq!(e.money.split_mode, SplitMode::Custom);
         let sum: BigDecimal = e
             .money
@@ -577,18 +605,18 @@ mod tests {
         // 🎟️ 220.00: thomas paid, nicholas owes the whole amount — the payer
         // is outside the split (allowed by the domain model).
         let e = &expenses[7];
-        assert_eq!(e.paid_by, members[2]);
+        assert_eq!(e.paid_by, members[2].unwrap());
         assert_eq!(e.money.splits.len(), 1);
-        assert_eq!(e.money.splits[0].member_id, members[1]);
+        assert_eq!(e.money.splits[0].member_id, members[1].unwrap());
         assert_eq!(e.money.split_mode, SplitMode::Equal);
         assert!(matches!(&e.money.splits[0].kind, SplitKind::Ratio(r) if r.to_string() == "1/1"));
 
         // 💸 40.00: serafin paid, colin owes the whole amount — a single
         // participant with the full cost as their share.
         let e = &expenses[9];
-        assert_eq!(e.paid_by, members[0]);
+        assert_eq!(e.paid_by, members[0].unwrap());
         assert_eq!(e.money.splits.len(), 1);
-        assert_eq!(e.money.splits[0].member_id, members[4]);
+        assert_eq!(e.money.splits[0].member_id, members[4].unwrap());
         assert_eq!(e.money.split_mode, SplitMode::Equal);
     }
 
@@ -652,7 +680,7 @@ mod tests {
     fn expenses_rejects_a_mismatched_member_slice() {
         let export = sample_export();
         let err = export
-            .expenses(Uuid::new_v4(), &[Uuid::new_v4()])
+            .expenses(Uuid::new_v4(), &[Some(Uuid::new_v4())])
             .expect_err("too few members");
         assert!(
             err.contains("5 people, but 1 members were provided"),
@@ -700,6 +728,36 @@ mod tests {
     }
 
     #[test]
+    fn involved_marks_only_columns_with_nonzero_nets() {
+        // Zoe never appears in any expense (all nets zero).
+        let csv = "Datum,Beschreibung,Kategorie,Kosten,Währung,Ana,Bo,Zoe\n\
+                   2026-01-02,Dinner,Allgemein,10.00,EUR,5.00,-5.00,0.00\n\
+                   2026-01-03,Taxi,Allgemein,8.00,EUR,-4.00,4.00,0.00\n";
+        let export = parse(csv).unwrap();
+        assert_eq!(export.involved(), vec![true, true, false]);
+
+        // Uninvolved columns need no member mapping: they never are payer or
+        // participant, so None is fine and the expenses build normally.
+        let members: Vec<Option<Uuid>> = vec![Some(Uuid::new_v4()), Some(Uuid::new_v4()), None];
+        let expenses = export.expenses(Uuid::new_v4(), &members).expect("builds");
+        assert_eq!(expenses.len(), 2);
+        for e in &expenses {
+            assert!(
+                e.money
+                    .splits
+                    .iter()
+                    .all(|s| s.member_id != members[2].unwrap_or_default())
+            );
+        }
+        // An involved column without a mapping is an error.
+        let bad: Vec<Option<Uuid>> = vec![None, Some(Uuid::new_v4()), None];
+        let err = export
+            .expenses(Uuid::new_v4(), &bad)
+            .expect_err("Ana unmapped");
+        assert!(err.contains("Ana is not matched"), "{err}");
+    }
+
+    #[test]
     fn rejects_multi_payer_rows() {
         let csv = "Datum,Beschreibung,Kategorie,Kosten,Währung,Ana,Bo,Cy\n\
                    2026-01-02,Dinner,Allgemein,10.00,EUR,3.00,2.00,-5.00\n";
@@ -721,7 +779,7 @@ mod tests {
         let members = member_ids(&export);
         let expenses = export.expenses(Uuid::new_v4(), &members).unwrap();
         let e = &expenses[0];
-        assert_eq!(e.paid_by, members[0]);
+        assert_eq!(e.paid_by, members[0].unwrap());
         let sum: BigDecimal = e
             .money
             .splits

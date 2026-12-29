@@ -93,10 +93,16 @@ fn import_map_row(value: &Value) -> ImportMapRow {
     let csv_name = text(value, "csv-name");
     let member_name = text(value, "member-name");
     let assigned = boolean(value, "assigned");
+    let involved = if at(value, "involved").is_null() {
+        true
+    } else {
+        boolean(value, "involved")
+    };
     ImportMapRow {
         index: int(value, "index"),
         column: text(value, "column"),
         csv_name: csv_name.clone(),
+        involved,
         member_name: member_name.clone(),
         initial: text(value, "initial"),
         avatar_color: color(value),
@@ -104,7 +110,13 @@ fn import_map_row(value: &Value) -> ImportMapRow {
         accessible_label: text_or(
             value,
             "accessible-label",
-            if assigned {
+            if !involved {
+                format!(
+                    "Column {}: {} — not in any expense, skipped",
+                    text(value, "column"),
+                    csv_name
+                )
+            } else if assigned {
                 format!(
                     "Column {}: {} is {}",
                     text(value, "column"),

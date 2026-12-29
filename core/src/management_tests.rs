@@ -2060,7 +2060,8 @@ fn confirm_import(harness: &Harness) -> PersistOperation {
     assert_eq!(
         operations.len(),
         1,
-        "expected exactly one persist operation"
+        "expected exactly one persist operation, import_error: {:?}",
+        harness.view().import_error
     );
     operations.pop().unwrap()
 }
@@ -2201,32 +2202,67 @@ fn splitwise_mapping_selection_reassigns_columns_as_a_bijection() {
 }
 
 #[test]
-fn splitwise_import_rejects_unassigned_mapping_without_persisting() {
+fn splitwise_import_rejects_more_involved_people_than_members() {
     let (harness, _creation) = setup_group_with_sample_people();
-    // An export with 2 people vs 5 members: the count check fires first.
-    let csv = "Datum,Beschreibung,Kategorie,Kosten,Währung,Xy,Zz\n\
-               2026-01-02,D,Allgemein,10.00,EUR,5.00,-5.00\n";
+    // Six people involved in expenses, but the group has only five members.
+    let csv = "Datum,Beschreibung,Kategorie,Kosten,Währung,A,B,C,D,E,F\n\
+               2026-01-02,D,Allgemein,12.00,EUR,2.00,2.00,2.00,2.00,2.00,2.00\n";
     let effects = prepare(&harness, csv);
     assert!(persist_operations(effects).is_empty());
     assert!(harness.view().import_preview.is_none());
+    assert_eq!(
+        harness.view().import_error.as_deref(),
+        Some(
+            "The export has 6 people involved in expenses, but this group has only 5 active members."
+        )
+    );
+}
+
+#[test]
+fn splitwise_import_skips_people_not_involved_in_any_expense() {
+    let (harness, _creation) = setup_group_with_sample_people();
+    // Same five people as the sample, plus "Zoe" who has a zero net in
+    // every row: she is not involved and needs no mapping. The group has
+    // exactly five members, so only the involved columns must map.
+    let csv = "Datum,Beschreibung,Kategorie,Kosten,Währung,serafin,Nicholas Wright,Thomas Fitze,lukas.beyeler,Colin Berner,Zoe\n\
+               2026-12-26,Dinner,Allgemein,10.00,EUR,8.00,-2.00,-2.00,-2.00,-2.00,0.00\n";
+    let effects = prepare(&harness, csv);
+    assert!(persist_operations(effects).is_empty());
+    let preview = harness.view().import_preview.clone().expect("staged");
+    assert_eq!(preview.rows.len(), 6);
+    assert!(!preview.rows[5].involved, "Zoe is uninvolved");
     assert!(
-        harness
-            .view()
-            .import_error
-            .as_deref()
-            .unwrap_or("")
-            .contains("The export lists 2 people, but this group has 5 active members"),
-        "unexpected import error: {:?}",
-        harness.view().import_error
+        !preview.rows[5].assigned,
+        "uninvolved columns stay unmapped"
+    );
+    assert!(
+        preview.rows[..5]
+            .iter()
+            .all(|row| row.involved && row.assigned),
+        "involved columns are pre-filled by name: {:?}",
+        preview.rows
     );
 
-    // Same count, but unmatchable names: prepare succeeds with unassigned
-    // rows, and confirming fails without persisting.
+    // Confirming works with the uninvolved column unmapped.
+    let operation = confirm_import(&harness);
+    assert_eq!(operation.events.len(), 1);
+    harness.ack(&operation);
+    let vm = harness.view();
+    assert_eq!(vm.group.unwrap().expenses.len(), 1);
+    let zoe_absent = vm.members.iter().all(|m| m.display_name != "Zoe");
+    assert!(zoe_absent, "no member is created for Zoe");
+}
+
+#[test]
+fn splitwise_import_rejects_unassigned_mapping_without_persisting() {
+    let (harness, _creation) = setup_group_with_sample_people();
+    // Five involved people whose names match no member: prepare succeeds with
+    // unassigned rows, and confirming fails without persisting.
     let csv = "Datum,Beschreibung,Kategorie,Kosten,Währung,Xy1,Xy2,Xy3,Xy4,Xy5\n\
                2026-01-02,Dinner,Allgemein,10.00,EUR,2.00,2.00,2.00,2.00,2.00\n";
     prepare(&harness, csv);
     let preview = harness.view().import_preview.clone().expect("staged");
-    assert!(preview.rows.iter().all(|row| !row.assigned));
+    assert!(preview.rows.iter().all(|row| row.involved && !row.assigned));
     let group_id = harness.view().groups[0].id;
     let effects = harness.raw(Event::ImportSplitwiseCsv { group_id });
     assert!(
@@ -2235,7 +2271,7 @@ fn splitwise_import_rejects_unassigned_mapping_without_persisting() {
     );
     assert_eq!(
         harness.view().import_error.as_deref(),
-        Some("Match every person in the export to a member first.")
+        Some("Match every person involved in expenses to a member first.")
     );
 }
 
