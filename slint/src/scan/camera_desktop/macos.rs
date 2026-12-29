@@ -275,7 +275,8 @@ fn to_gray(buffer: &Buffer) -> Result<GrayFrame, String> {
 
 /// The frame layouts a desktop camera can deliver, as labeled by the capture
 /// backend. (No UYVY variant: nokhwa's `FrameFormat` cannot express it, so
-/// the macOS path never sees one; V4L2 UYVY is handled in `linux.rs`.)
+/// the macOS path never sees one; the Linux portal backend offers YUY2/NV12/
+/// BGRx only.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FrameLayout {
     /// Packed 4:2:2, luma at even byte offsets (`Y0 U0 Y1 V0 …`).

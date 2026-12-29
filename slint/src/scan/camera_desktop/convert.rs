@@ -54,6 +54,10 @@ fn validate_geometry(
 /// Used for NV12 (full-resolution luma plane first, chroma after — only the
 /// luma plane is read) and for 8-bit grayscale frames, which already are
 /// luma. `stride` must be at least `width`.
+// Only the macOS backend uses this (the Linux GStreamer pipeline negotiates
+// GRAY8 directly), so it is dead code on Linux non-test builds — but it stays
+// here, platform-independent, so its unit tests run on every desktop host.
+#[allow(dead_code)]
 pub fn copy_luma_plane(
     width: usize,
     height: usize,
@@ -71,6 +75,9 @@ pub fn copy_luma_plane(
 
 /// Packed 4:2:2 with luma at even byte offsets (`Y0 U0 Y1 V0 …`): V4L2
 /// `YUYV`, AVFoundation `yuvs`.
+// Only the macOS backend uses this (the Linux GStreamer pipeline negotiates
+// GRAY8 directly), so it is dead code on Linux non-test builds.
+#[allow(dead_code)]
 pub fn yuyv_to_gray(
     width: usize,
     height: usize,
@@ -113,6 +120,9 @@ fn packed422_to_gray(
 }
 
 /// Packed RGB24 (`swapped = false`) or BGR24 (`swapped = true`) to luma.
+// Only the macOS backend uses this (the Linux GStreamer pipeline negotiates
+// GRAY8 directly), so it is dead code on Linux non-test builds.
+#[allow(dead_code)]
 pub fn rgb_to_gray(
     width: usize,
     height: usize,
@@ -142,6 +152,11 @@ pub fn rgb_to_gray(
 /// the luma approximation is applied; grayscale-encoded JPEGs (L8) pass
 /// through directly. Dimensions come from the JPEG header, not the stream
 /// negotiation.
+// Only the macOS backend negotiates MJPEG (the Linux portal backend offers
+// raw formats only), so this is dead code on Linux non-test builds — but it
+// stays here, platform-independent, so its unit tests run on every desktop
+// host.
+#[allow(dead_code)]
 pub fn mjpeg_to_gray(data: &[u8]) -> Result<GrayFrame, String> {
     let mut decoder = jpeg_decoder::Decoder::new(Cursor::new(data));
     let pixels = decoder

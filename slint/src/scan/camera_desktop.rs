@@ -3,9 +3,11 @@
 //! The pipeline in [`super`] is platform-independent; this module provides
 //! the desktop [`FrameSource`] implementations behind one entry point,
 //! mirroring `camera_android` on Android. macOS captures through
-//! AVFoundation via the nokhwa crate; Linux captures through V4L2 with
-//! hand-rolled ioctls (see the `linux` module docs for why not the `v4l`
-//! crate). Frame-layout conversion lives in [`convert`], shared by both.
+//! AVFoundation via the nokhwa crate; Linux captures through the XDG Camera
+//! portal (permission grant + PipeWire fd) and GStreamer's pipewiresrc
+//! (the same approach GNOME Snapshot uses). Frame-layout conversion lives
+//! in [`convert`], used by the macOS backend; the Linux GStreamer pipeline
+//! negotiates GRAY8 directly so no manual conversion is needed there.
 
 use std::sync::atomic::AtomicBool;
 
@@ -16,10 +18,6 @@ mod convert;
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
-#[cfg(target_os = "linux")]
-mod v4l2;
-#[cfg(target_os = "linux")]
-mod v4l2_bindings;
 
 /// Open the platform desktop camera, after ensuring any required permission.
 ///
@@ -36,8 +34,10 @@ pub fn open_with_permission(
     }
     #[cfg(target_os = "linux")]
     {
-        // V4L2 has no runtime permission flow; the sandbox (flatpak
-        // --device=all) is the gate. `stop` is unused here.
+        // The Camera portal shows the system permission dialog; the user's
+        // grant is the gate. GStreamer's pipewiresrc handles capture. No
+        // flatpak --device=all needed. `stop` is unused here — the scan
+        // loop checks it between next_frame() calls.
         let _ = stop;
         linux::open(sink).map(|camera| Some(Box::new(camera) as Box<dyn FrameSource>))
     }
