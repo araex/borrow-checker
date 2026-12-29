@@ -399,11 +399,6 @@ pub(super) fn fixture(name: &str) -> AppWindow {
     string_property!("save-hint", set_save_hint);
     string_property!("editor-error", set_editor_error);
     string_property!("split-summary", set_split_summary);
-    string_property!("equal-summary-title", set_equal_summary_title);
-    string_property!(
-        "equal-summary-accessible-label",
-        set_equal_summary_accessible_label
-    );
     bool_property!("equal-preview-visible", set_equal_preview_visible);
     string_property!("remainder-text", set_remainder_text);
     string_property!("last-event", set_last_event);
@@ -665,36 +660,27 @@ pub(super) fn fixture(name: &str) -> AppWindow {
                 .collect(),
         ));
     }
-    // Default the collapsed equal-participation summary from the fixture's
-    // participant list, mirroring core/src/view.rs build_editor, so existing
-    // fixtures keep working without carrying the derived strings.
-    if value.get("equal-summary-title").is_none() {
+    if value.get("split-pills").is_some() {
+        app.set_split_pills(model(
+            items(&value, "split-pills")
+                .iter()
+                .map(participant)
+                .collect(),
+        ));
+    } else if value.get("equal-participants").is_some() {
+        // Default: pills mirror the equal-participant list (Equal mode).
+        // Custom/Remainder fixtures that need participation derived from
+        // share inputs carry an explicit "split-pills" array.
         let participants = app.get_equal_participants();
-        let total = participants.row_count();
-        let picked = participants
-            .iter()
-            .filter(|participant| participant.checked)
-            .count();
-        let title = if picked == 0 {
-            "No one selected".to_string()
-        } else if picked == total {
-            format!("Everyone ({total})")
-        } else {
-            format!("{picked} of {total} selected")
-        };
-        app.set_equal_summary_title(SharedString::from(title));
+        let mut pills = Vec::new();
+        for index in 0..participants.row_count() {
+            if let Some(pill) = participants.row_data(index) {
+                pills.push(pill);
+            }
+        }
+        app.set_split_pills(model(pills));
     }
-    if value.get("equal-summary-accessible-label").is_none() {
-        let each_clause = if app.get_equal_preview_visible() {
-            format!(", {}", app.get_split_summary())
-        } else {
-            String::new()
-        };
-        app.set_equal_summary_accessible_label(SharedString::from(format!(
-            "Split equally: {}{each_clause}. Open the split sheet",
-            app.get_equal_summary_title()
-        )));
-    }
+    bool_property!("split-screen-open", set_split_screen_open);
     if value.get("custom-shares").is_some() {
         app.set_custom_shares(model(
             items(&value, "custom-shares")

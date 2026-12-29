@@ -76,19 +76,24 @@ the currency prefix — then Description. Then the split sentence on one line
 when it fits, in two phrases that wrap between phrases, never inside one:
 "Paid by [Ana ▾]" and "and split [equally ▾]". The payer phrase shows "You"
 when the payer is the selected identity of the group, the member's name
-otherwise. Each phrase keeps its own tap target and opens a bottom sheet.
+otherwise. Each phrase keeps its own tap target: the payer phrase opens a
+bottom sheet, the split phrase opens the split screen.
 There are no currency or time inputs in the shipped editor.
 
-- Equal split: one actionable summary — "Everyone (N)" when every participant
-  is picked, "N of M selected" for a subset, "No one selected" when empty —
-  with one per-person preview such as "6.00 EUR each", shown once a positive
-  amount and at least one picked participant produce a preview; the
-  empty-selection warning stays. The summary and the "and split [equally ▾]"
-  chip open the same split sheet, which hosts the mode choices and the
-  participant checklist (invalid members keep their inline impact note
-  there). Checklist toggles stage inside the sheet: Done applies them to the
-  draft, Back or the scrim restores the sheet-entry state. Custom and
-  Remainder editors stay inline on the form.
+- Splits: the member pills stay on the form in every mode. Equal mode: pills
+  toggle membership inline, with one per-person preview such as
+  "6.00 EUR each", shown once a positive amount and at least one picked
+  participant produce a preview; the empty-selection warning stays. Custom
+  and Remainder: pills show who participates (checked) and open the split
+  screen, with a live status line such as "0.00 EUR remaining" below them.
+- The "and split [equally ▾]" chip and the Custom/Remainder pills open the
+  split screen: a full screen with its own top bar (Back, "Split", Done),
+  the Equally/Custom/Remainder selector, and per-mode editors — the member
+  checklist for Equal, per-person share fields with the live remaining
+  amount for Custom and Remainder. Edits apply to the draft live; Done
+  returns keeping them, Back returns discarding that visit's changes (core
+  restores the snapshot taken when the screen opened). Invalid members keep
+  their impact note on the form pills and in the screen list.
 - Custom split: one share field per person, the helper line, and the live
   remainder.
 - Save is disabled when no participant is picked or a picked member is no

@@ -60,7 +60,7 @@ Android converts logical px to physical pixels using density/160, so 48px is
 ## Components
 
 AppBar · BalanceHeader · SegmentedControl · ExpenseRow · BalanceRow ·
-ActivityRow · Avatar · Fab · TextField · BottomSheet ·
+ActivityRow · Avatar · Fab · TextField · BottomSheet · SplitScreen ·
 DisputeBanner · ErrorBanner · EmptyState · PendingDot · PendingChip · ChoiceRow ·
 StatusLine · Card · Target · Btn · Icon · LoadingSpinner · InlineNameEditor ·
 SettingsMemberRow · EnsureVisible
@@ -85,6 +85,18 @@ keyboard. Placeholders are examples, never labels.
 One sheet at a time. Tap the scrim, press Back, or navigate away to close.
 Content scrolls and respects safe areas including the keyboard. Closing
 returns focus to the control that opened the sheet. Sheet kinds
-(slint/ui/app.slint `BottomSheet`): "Choose payer", "Choose split mode"
-(options: Equally, Custom), "Groups" (the group chooser, kind `ledger`),
-member details, "Add member", and "Settle up" (with "Record payments").
+(slint/ui/app.slint `BottomSheet`): "Choose payer", "Groups" (the group
+chooser, kind `ledger`), member details, "Add member", and "Settle up"
+(with "Record payments").
+
+### Split screen
+
+Split configuration is a full screen (`SplitScreen` in slint/ui/app.slint),
+not a sheet: its own top bar (Back, "Split", Done), the
+Equally/Custom/Remainder selector, and per-mode editors — the member
+checklist for Equal, per-person share fields with the live remaining amount
+for Custom and Remainder. Opened from the expense form's split chip or its
+Custom/Remainder pills; closing returns focus to the opener. Edits apply to
+the draft live: Done keeps them, Back restores the core-side snapshot taken
+when the screen opened (`Event::SnapshotSplitDraft` /
+`Event::CloseSplitScreen`).

@@ -457,6 +457,11 @@ pub struct Session {
     pub current_group: Option<Uuid>,
     pub editing_expense: Option<Uuid>,
     pub draft: ExpenseDraft,
+    /// Draft snapshot taken when the split screen opens. Transient: Back from
+    /// the split screen restores it (discarding that visit's changes), Done
+    /// drops it. Never persisted.
+    #[serde(skip)]
+    pub split_screen_snapshot: Option<ExpenseDraft>,
     pub settle: SettleDraft,
     /// Proposed settlement plans from `Event::ProposeSettlementPlan`, one per
     /// currency with nonzero balances. Transient: holds the computed plans
@@ -790,6 +795,17 @@ pub enum Event {
     /// Discard the in-progress expense draft or edit (back from the expense
     /// form), so it can no longer be resumed.
     DiscardDraft,
+    /// Snapshot the draft when the split screen opens, so Back from that
+    /// screen can restore it exactly (custom-row existence affects save
+    /// semantics, so the snapshot must be core-side, not rebuilt from
+    /// display models).
+    SnapshotSplitDraft,
+    /// Close the split screen. `restore: true` (Back) puts the snapshot back,
+    /// discarding the visit's changes; `restore: false` (Done) keeps the live
+    /// draft and drops the snapshot.
+    CloseSplitScreen {
+        restore: bool,
+    },
     UpdateDraft(ExpenseDraft),
     SetDraftDescription(String),
     SetDraftAmount(String),
@@ -3710,6 +3726,7 @@ impl App for BorrowChecker {
                 dedup_draft(&mut draft);
                 model.session.editing_expense = editing;
                 model.session.draft = draft;
+                model.session.split_screen_snapshot = None;
                 model.session.draft_open = None;
                 model.session.draft_group = Some(group_id);
                 model.session.revising_dispute = None;
@@ -3755,7 +3772,20 @@ impl App for BorrowChecker {
                 model.session.draft_open = None;
                 model.session.draft_group = None;
                 model.session.revising_dispute = None;
+                model.session.split_screen_snapshot = None;
                 bump_draft_revision(model);
+                render::render()
+            }
+            Event::SnapshotSplitDraft => {
+                model.session.split_screen_snapshot = Some(model.session.draft.clone());
+                render::render()
+            }
+            Event::CloseSplitScreen { restore } => {
+                let snapshot = model.session.split_screen_snapshot.take();
+                if restore && let Some(snapshot) = snapshot {
+                    model.session.draft = snapshot;
+                    bump_draft_revision(model);
+                }
                 render::render()
             }
             Event::UpdateDraft(mut draft) => {
@@ -6844,32 +6874,126 @@ mod tests {
     }
 
     #[test]
-    fn editor_equal_summary_title_tracks_selection() {
+    fn editor_split_pills_track_participation_per_mode() {
         let core = setup_two_members();
         let ana = entity_id(&core, "Ana");
         let bo = entity_id(&core, "Bo");
+        fn pill_checked(core: &TestCore, id: Uuid) -> bool {
+            core.view()
+                .editor
+                .split_pills
+                .iter()
+                .find(|pill| pill.id == id)
+                .map(|pill| pill.checked)
+                .unwrap()
+        }
         core.process_event(Event::OpenExpenseForm(None));
-        // Default equal selection picks every member.
-        assert_eq!(core.view().editor.equal_summary_title, "Everyone (2)");
+        core.process_event(Event::SetDraftAmount("12".into()));
+
+        // Equal mode: pills mirror the picked members.
+        assert!(pill_checked(&core, ana));
+        assert!(pill_checked(&core, bo));
         core.process_event(Event::ToggleDraftParticipant {
             id: bo,
             checked: false,
         });
-        assert_eq!(core.view().editor.equal_summary_title, "1 of 2 selected");
-        core.process_event(Event::ToggleDraftParticipant {
-            id: ana,
-            checked: false,
+        assert!(pill_checked(&core, ana));
+        assert!(!pill_checked(&core, bo));
+
+        // Custom mode: pills follow the share inputs, not the dormant equal
+        // selection (Bo is still picked in split_among).
+        core.process_event(Event::SetDraftSplitMode(SplitMode::Custom));
+        assert!(pill_checked(&core, ana));
+        assert!(!pill_checked(&core, bo));
+        core.process_event(Event::SetCustomShare {
+            member_id: bo,
+            input: "6".into(),
         });
-        assert_eq!(core.view().editor.equal_summary_title, "No one selected");
-        core.process_event(Event::ToggleDraftParticipant {
-            id: ana,
-            checked: true,
+        assert!(pill_checked(&core, bo));
+        core.process_event(Event::SetCustomShare {
+            member_id: bo,
+            input: String::new(),
         });
+        assert!(!pill_checked(&core, bo));
+
+        // Remainder mode: blank rows participate, an explicit 0 excludes.
+        core.process_event(Event::SetDraftSplitMode(SplitMode::Remainder));
+        assert!(pill_checked(&core, ana));
+        assert!(pill_checked(&core, bo));
+        core.process_event(Event::SetCustomShare {
+            member_id: bo,
+            input: "0".into(),
+        });
+        assert!(!pill_checked(&core, bo));
+    }
+
+    #[test]
+    fn split_screen_snapshot_restores_the_draft_exactly() {
+        let core = setup_two_members();
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        type EditorState = (SplitMode, Vec<(Uuid, bool)>, Vec<(Uuid, String)>);
+        fn editor_state(core: &TestCore) -> EditorState {
+            let editor = core.view().editor;
+            (
+                editor.split_mode,
+                editor
+                    .equal_participants
+                    .iter()
+                    .map(|p| (p.id, p.checked))
+                    .collect(),
+                editor
+                    .custom_shares
+                    .iter()
+                    .map(|s| (s.member_id, s.input.clone()))
+                    .collect(),
+            )
+        }
+        core.process_event(Event::OpenExpenseForm(None));
+        core.process_event(Event::SetDraftAmount("12".into()));
+        core.process_event(Event::SetDraftDescription("Lunch".into()));
+        core.process_event(Event::SnapshotSplitDraft);
+
+        // The visit changes mode, membership and share inputs live.
+        core.process_event(Event::SetDraftSplitMode(SplitMode::Custom));
         core.process_event(Event::ToggleDraftParticipant {
             id: bo,
-            checked: true,
+            checked: false,
         });
-        assert_eq!(core.view().editor.equal_summary_title, "Everyone (2)");
+        core.process_event(Event::SetCustomShare {
+            member_id: ana,
+            input: "12".into(),
+        });
+        core.process_event(Event::SetCustomShare {
+            member_id: bo,
+            input: "0".into(),
+        });
+        assert_eq!(core.view().editor.split_mode, SplitMode::Custom);
+
+        // Done keeps the live draft and drops the snapshot: a later
+        // restore-style close changes nothing.
+        core.process_event(Event::CloseSplitScreen { restore: false });
+        let after_done = editor_state(&core);
+        core.process_event(Event::CloseSplitScreen { restore: true });
+        assert_eq!(editor_state(&core), after_done);
+
+        // A new visit snapshots again; Back restores the entry state exactly.
+        // The snapshot is a full draft clone, so custom-row existence is
+        // preserved too (a row absent at entry must not reappear as a blank
+        // row, which would enroll the member in a remainder split).
+        core.process_event(Event::SetDraftSplitMode(SplitMode::Equal));
+        core.process_event(Event::SnapshotSplitDraft);
+        let entry = editor_state(&core);
+        core.process_event(Event::SetDraftSplitMode(SplitMode::Remainder));
+        core.process_event(Event::SetCustomShare {
+            member_id: ana,
+            input: "4".into(),
+        });
+        core.process_event(Event::CloseSplitScreen { restore: true });
+        assert_eq!(editor_state(&core), entry);
+        let editor = core.view().editor;
+        assert_eq!(editor.amount_text, "12");
+        assert_eq!(editor.description, "Lunch");
     }
 
     #[test]

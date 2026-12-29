@@ -125,15 +125,6 @@ pub struct FormContext {
     group_id: String,
     custom_rows: Vec<String>,
     handled_management_outcome: Option<Uuid>,
-    /// Split-sheet staging (row 03): the equal-participant checked states when
-    /// the sheet opened (`split_sheet_entry`) and the live staged states
-    /// (`split_sheet_staged`). Toggles inside the sheet update only the staged
-    /// copy — no core event fires until Done dispatches the diff, so Back or
-    /// scrim restores the entry state exactly. Kept here (not only in the UI
-    /// model) because every push_view re-renders equal_participants from core
-    /// and would wipe model-only staging.
-    split_sheet_entry: Vec<(String, bool)>,
-    split_sheet_staged: Vec<(String, bool)>,
 }
 
 impl FormContext {
@@ -149,8 +140,6 @@ impl FormContext {
             group_id: String::new(),
             custom_rows: Vec::new(),
             handled_management_outcome: None,
-            split_sheet_entry: Vec::new(),
-            split_sheet_staged: Vec::new(),
         }
     }
 }
@@ -545,7 +534,9 @@ fn set_editor_view(ui: &AppWindow, vm: &ViewModel) {
             item
         })
         .collect()));
-    ui.set_empty_split(editor.split_mode == SplitMode::Equal && !editor.can_save);
+    // The empty-selection warning shows in every mode whenever the draft
+    // cannot be saved (no participation, or an unrepaired stale member).
+    ui.set_empty_split(!editor.can_save);
     ui.set_save_enabled(editor.can_save);
     ui.set_save_hint(ss(editor.save_hint.clone()));
     ui.set_custom_share_hint(ss(editor.custom_hint.clone()));
@@ -561,16 +552,33 @@ fn set_editor_view(ui: &AppWindow, vm: &ViewModel) {
         .unwrap_or_default()));
     ui.set_split_summary(ss(editor.each_text.clone()));
     ui.set_equal_preview_visible(editor.equal_preview_visible);
-    ui.set_equal_summary_title(ss(editor.equal_summary_title.clone()));
-    let each_clause = if editor.equal_preview_visible {
-        format!(", {}", editor.each_text)
-    } else {
-        String::new()
-    };
-    ui.set_equal_summary_accessible_label(ss(format!(
-        "Split equally: {}{each_clause}. Open the split sheet",
-        editor.equal_summary_title
-    )));
+    // Member pills are mode-aware (core EditorVm.split_pills): Equal mirrors
+    // the picked members; Custom/Remainder follow the share inputs. In
+    // Equal mode a pill toggles membership inline; in Custom/Remainder it
+    // opens the split screen, so its label says so.
+    let opens_screen = editor.split_mode != SplitMode::Equal;
+    ui.set_split_pills(mrc(editor
+        .split_pills
+        .iter()
+        .map(|pill| {
+            let mut item =
+                participant_item(pill.id, &pill.display_name, pill.checked, pill.color_index);
+            item.valid = pill.valid;
+            item.impact = ss(pill.impact.clone().unwrap_or_default());
+            if opens_screen {
+                item.accessible_label = ss(format!(
+                    "{}, {}. Open the split screen",
+                    pill.display_name,
+                    if pill.checked {
+                        "in the split"
+                    } else {
+                        "not in the split"
+                    }
+                ));
+            }
+            item
+        })
+        .collect()));
     ui.set_remainder_text(ss(editor.remainder_text.clone()));
     ui.set_remainder_ok(editor.preview_valid);
     ui.set_preview_valid(editor.preview_valid);
@@ -710,13 +718,8 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
     let page = page_for_screen(vm.screen);
     if ui.get_page().as_str() != page {
         ui.set_sheet(ss(""));
+        ui.set_split_screen_open(false);
         ui.set_balance_lines_expanded(false);
-        // Navigation forces any open sheet closed without a dismiss callback,
-        // so drop split-sheet staging here; the same render refreshes
-        // equal_participants from core.
-        let mut context = last_form_context.borrow_mut();
-        context.split_sheet_entry.clear();
-        context.split_sheet_staged.clear();
     }
     ui.set_page(ss(page));
     ui.set_pending(i32::try_from(vm.pending).unwrap_or(i32::MAX));
@@ -3265,22 +3268,21 @@ fn wire_callbacks(
     }
     {
         let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
         let last_form_context = last_form_context.clone();
-        ui.on_open_split(move || {
+        ui.on_open_split_screen(move || {
             if let Some(ui) = ui_handle.upgrade() {
-                // Snapshot the checked states the sheet opened with. Toggles
-                // inside the sheet stage against this copy; Done dispatches
-                // the diff, Back/scrim restores it without touching core.
-                let snapshot = ui
-                    .get_equal_participants()
-                    .iter()
-                    .map(|participant| (participant.id.to_string(), participant.checked))
-                    .collect::<Vec<_>>();
-                let mut context = last_form_context.borrow_mut();
-                context.split_sheet_entry = snapshot.clone();
-                context.split_sheet_staged = snapshot;
-                drop(context);
-                ui.set_sheet(ss("split"));
+                // Core snapshots the draft so Back from the split screen can
+                // restore it exactly (the shell cannot read the raw draft,
+                // and custom-row existence affects save semantics).
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::SnapshotSplitDraft,
+                    last_form_context.as_ref(),
+                );
             }
         });
     }
@@ -3372,14 +3374,6 @@ fn wire_callbacks(
                 };
                 ui.set_split_mode(ss(mode.as_str()));
                 ui.set_equal_split(split_mode == SplitMode::Equal);
-                // A mode pick closes the sheet and abandons any staged
-                // participant toggles: the dispatch re-renders the participant
-                // model from core, so only the staging copies need clearing.
-                {
-                    let mut context = last_form_context.borrow_mut();
-                    context.split_sheet_entry.clear();
-                    context.split_sheet_staged.clear();
-                }
                 dispatch(
                     &ui,
                     &core,
@@ -3392,21 +3386,26 @@ fn wire_callbacks(
     }
     {
         let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
         let last_form_context = last_form_context.clone();
-        ui.on_split_participant_toggled(move |id, checked| {
+        ui.on_participant_toggled(move |id, checked| {
             if let Some(ui) = ui_handle.upgrade() {
-                // Staged only: mirror the flip into the rendered model and the
-                // staging copy. No core event fires until Done.
+                // Live dispatch: form pills (Equal mode) and the split
+                // screen's checklist both apply to the draft immediately.
                 set_participant_local(&ui, &id, checked);
-                let mut context = last_form_context.borrow_mut();
-                if let Some(staged) = context
-                    .split_sheet_staged
-                    .iter_mut()
-                    .find(|(staged_id, _)| staged_id.as_str() == id.as_str())
-                {
-                    staged.1 = checked;
-                } else {
-                    context.split_sheet_staged.push((id.to_string(), checked));
+                let entity_id = parse_id(&id);
+                if let Some(entity_id) = entity_id {
+                    dispatch(
+                        &ui,
+                        &core,
+                        &storage,
+                        Event::ToggleDraftParticipant {
+                            id: entity_id,
+                            checked,
+                        },
+                        last_form_context.as_ref(),
+                    );
                 }
             }
         });
@@ -3416,66 +3415,35 @@ fn wire_callbacks(
         let core = core.clone();
         let storage = storage.clone();
         let last_form_context = last_form_context.clone();
-        ui.on_split_sheet_done(move || {
+        ui.on_split_screen_done(move || {
             if let Some(ui) = ui_handle.upgrade() {
-                // Done applies the staged membership to the draft: dispatch one
-                // toggle per participant whose staged state differs from the
-                // sheet-entry snapshot. Compute the whole diff up front — each
-                // dispatch re-renders the model from core.
-                let diff = {
-                    let context = last_form_context.borrow();
-                    context
-                        .split_sheet_staged
-                        .iter()
-                        .filter_map(|(id, staged)| {
-                            let entry = context
-                                .split_sheet_entry
-                                .iter()
-                                .find(|(entry_id, _)| entry_id == id)
-                                .map(|(_, checked)| *checked)
-                                .unwrap_or(*staged);
-                            (entry != *staged).then(|| (id.clone(), *staged))
-                        })
-                        .collect::<Vec<_>>()
-                };
-                {
-                    let mut context = last_form_context.borrow_mut();
-                    context.split_sheet_entry.clear();
-                    context.split_sheet_staged.clear();
-                }
-                for (id, checked) in diff {
-                    if let Some(entity_id) = parse_id(&id) {
-                        dispatch(
-                            &ui,
-                            &core,
-                            &storage,
-                            Event::ToggleDraftParticipant {
-                                id: entity_id,
-                                checked,
-                            },
-                            last_form_context.as_ref(),
-                        );
-                    }
-                }
+                // Done keeps the live draft and drops the snapshot.
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::CloseSplitScreen { restore: false },
+                    last_form_context.as_ref(),
+                );
             }
         });
     }
     {
         let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
         let last_form_context = last_form_context.clone();
-        ui.on_split_sheet_cancelled(move || {
+        ui.on_split_screen_cancelled(move || {
             if let Some(ui) = ui_handle.upgrade() {
-                // Back/scrim restores the sheet-entry state exactly: revert the
-                // rendered model rows from the snapshot and drop the staging
-                // copies. No core event fires, so the draft never moved.
-                let entry = {
-                    let mut context = last_form_context.borrow_mut();
-                    context.split_sheet_staged.clear();
-                    std::mem::take(&mut context.split_sheet_entry)
-                };
-                for (id, checked) in entry {
-                    set_participant_local(&ui, &id, checked);
-                }
+                // Back discards the visit: core restores the snapshot taken
+                // when the screen opened.
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::CloseSplitScreen { restore: true },
+                    last_form_context.as_ref(),
+                );
             }
         });
     }

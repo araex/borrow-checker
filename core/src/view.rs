@@ -348,12 +348,12 @@ pub struct EditorVm {
     pub split_mode: SplitMode,
     pub split_mode_label: String,
     pub equal_participants: Vec<ParticipantVm>,
-    /// Collapsed equal-participation summary shown on the form in place of
-    /// the participant chips: "Everyone (N)" when every participant is
-    /// picked, "N of M selected" for a subset, "No one selected" when the
-    /// selection is empty. The actionable summary opens the split sheet.
-    #[serde(default)]
-    pub equal_summary_title: String,
+    /// Member pills for the expense form, mode-aware: in Equal mode the picked
+    /// members (same as `equal_participants`); in Custom mode the members with
+    /// a non-blank share input; in Remainder mode the participating members
+    /// (blank rows share the remainder, an explicit 0 excludes). `valid` and
+    /// `impact` carry stale-member state independently of `checked`.
+    pub split_pills: Vec<ParticipantVm>,
     pub custom_shares: Vec<CustomShareVm>,
     #[serde(default)]
     pub custom_hint: String,
@@ -1614,16 +1614,31 @@ fn build_editor(model: &Model) -> EditorVm {
         "Select at least one participant.".to_string()
     };
     let previews = editor_previews(draft, &equal_participants, &custom_shares);
-    let picked_count = equal_participants
-        .iter()
-        .filter(|participant| participant.checked)
-        .count();
-    let equal_summary_title = if picked_count == 0 {
-        "No one selected".to_string()
-    } else if picked_count == equal_participants.len() {
-        format!("Everyone ({})", equal_participants.len())
-    } else {
-        format!("{picked_count} of {} selected", equal_participants.len())
+    let split_pills = match draft.split_mode {
+        SplitMode::Equal => equal_participants.clone(),
+        SplitMode::Custom => custom_shares
+            .iter()
+            .map(|share| ParticipantVm {
+                id: share.member_id,
+                display_name: share.name.clone(),
+                color_index: share.color_index,
+                checked: !share.input.trim().is_empty(),
+                valid: share.valid,
+                impact: share.impact.clone(),
+            })
+            .collect(),
+        SplitMode::Remainder => custom_shares
+            .iter()
+            .map(|share| ParticipantVm {
+                id: share.member_id,
+                display_name: share.name.clone(),
+                color_index: share.color_index,
+                // Blank rows share the remainder; an explicit 0 excludes.
+                checked: share.input.trim().is_empty() || !validation::is_zero_amount(&share.input),
+                valid: share.valid,
+                impact: share.impact.clone(),
+            })
+            .collect(),
     };
     let custom_hint = if custom_shares.iter().any(|share| !share.valid) {
         "Remove stale rows and review the split before saving.".to_string()
@@ -1658,7 +1673,7 @@ fn build_editor(model: &Model) -> EditorVm {
         }
         .to_string(),
         equal_participants,
-        equal_summary_title,
+        split_pills,
         custom_shares,
         custom_hint,
         each_text: previews.each_text,
