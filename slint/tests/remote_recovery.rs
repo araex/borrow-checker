@@ -97,6 +97,7 @@ fn remote_uninitialized_on_established_store_recovers_through_the_ui() {
     // Sync fails with RemoteUninitialized; the shell offers the recovery
     // action in the UI.
     testing::dispatch(&app, &core, &storage, Event::Sync, context.as_ref());
+    testing::wait_for_sync(&app, &core, &storage, context.as_ref());
     assert!(
         app.get_remote_recovery_visible(),
         "the recovery action must be offered"
@@ -110,6 +111,7 @@ fn remote_uninitialized_on_established_store_recovers_through_the_ui() {
     // Invoking the recovery action re-opens the configured backend, runs
     // the explicit initializer (manifest alone), and retries the sync.
     app.invoke_recover_remote_clicked();
+    testing::wait_for_sync(&app, &core, &storage, context.as_ref());
     assert!(
         !app.get_remote_recovery_visible(),
         "the offer clears after recovery"
@@ -137,5 +139,6 @@ fn remote_uninitialized_on_established_store_recovers_through_the_ui() {
     // The store is a plain established store again: a further sync is a
     // no-op success and offers no recovery.
     testing::dispatch(&app, &core, &storage, Event::Sync, context.as_ref());
+    testing::wait_for_sync(&app, &core, &storage, context.as_ref());
     assert!(!app.get_remote_recovery_visible());
 }

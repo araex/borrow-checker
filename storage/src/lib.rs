@@ -383,7 +383,9 @@ impl From<std::io::Error> for StorageError {
 /// The full backend contract. Implementations must keep the event log, the
 /// committed change receipts, and the dataset manifest together in one atomic
 /// commit. All methods are object-safe.
-pub trait Storage {
+/// Storage adapters are shared with the sync worker thread, so they must be
+/// `Send + Sync` (the shell holds them as `Arc<dyn Storage>`).
+pub trait Storage: Send + Sync {
     /// Load the persisted state, if any. `state` is always materialized through
     /// the adapter's [`Reducer`]; `pending` lists event IDs committed locally
     /// but not yet pushed (empty for local-only backends).

@@ -908,6 +908,13 @@ impl ShellFixture {
         );
     }
 
+    /// Dispatch a sync and pump the worker's report back in, so the in-flight
+    /// flag clears exactly like the production pump timer would.
+    fn sync(&self) {
+        self.dispatch(Event::Sync);
+        testing::wait_for_sync(&self.app, &self.core, &self.storage, self.context.as_ref());
+    }
+
     fn wire(&self) {
         testing::wire(&self.app, &self.core, &self.storage, &self.context);
     }
@@ -1164,7 +1171,7 @@ fn shell_failed_sync_shows_persistent_banner_until_next_attempt() {
     // A new sync attempt clears session.sync_error, so the banner goes away.
     // The shell runs the local JSON sync here; it succeeds and reports back
     // with no error, so the cleared state is what gets rendered.
-    fixture.dispatch(Event::Sync);
+    fixture.sync();
     assert_eq!(fixture.app.get_sync_error_text(), "");
     assert!(
         ElementHandle::find_by_accessible_label(&fixture.app, SYNC_ERROR)
