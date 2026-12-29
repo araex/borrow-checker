@@ -697,7 +697,7 @@ dependencies = [
 
 [[package]]
 name = "borrowchecker-core"
-version = "0.1.0"
+version = "0.99.0"
 dependencies = [
  "bigdecimal",
  "chrono",
@@ -713,7 +713,7 @@ dependencies = [
 
 [[package]]
 name = "borrowchecker-slint"
-version = "0.1.0"
+version = "0.99.0"
 dependencies = [
  "android-native-keyring-store",
  "apple-native-keyring-store",
@@ -751,7 +751,7 @@ dependencies = [
 
 [[package]]
 name = "borrowchecker-storage"
-version = "0.1.0"
+version = "0.99.0"
 dependencies = [
  "borrowchecker-storage",
  "serde",
@@ -762,7 +762,7 @@ dependencies = [
 
 [[package]]
 name = "borrowchecker-storage-git"
-version = "0.1.0"
+version = "0.99.0"
 dependencies = [
  "bigdecimal",
  "borrowchecker-core",
@@ -777,7 +777,7 @@ dependencies = [
 
 [[package]]
 name = "borrowchecker-storage-json"
-version = "0.1.0"
+version = "0.99.0"
 dependencies = [
  "borrowchecker-storage",
  "serde",

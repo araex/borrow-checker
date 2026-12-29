@@ -60,6 +60,12 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.99.0" date="2026-12-29">
+      <description>
+        <p>First public beta: identity, groups, expenses with equal and custom splits, balances, settlement plans, member management, activity history, and QR-code backend invitations. Storage via a local JSON file or a git remote (SSH/HTTPS).</p>
+        <p>Pre-1.0 warning: the on-disk storage format and backend configuration may still change before 1.0. Your ledger is a plain JSON file or git repository — back it up before upgrading.</p>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-12-27">
       <description>
         <p>Initial MVP: identity, groups, expenses with equal and custom splits, balances, settlement plans, member management and activity history. Storage via a local JSON file or a git remote (SSH/HTTPS).</p>
