@@ -799,13 +799,10 @@ pub enum Event {
     ImportMapRowTapped {
         row: usize,
     },
-    /// Assign a member to the column currently being mapped. By default
-    /// (`duplicate == false`) a member already used by another column moves
-    /// to this one (bijection); `duplicate == true` is the exceptional
-    /// opt-in that also assigns an already-used member to this column.
+    /// Assign a member to the column currently being mapped. The same member
+    /// may be assigned to several columns; their shares combine on import.
     ImportMappingSelected {
         member_id: Uuid,
-        duplicate: bool,
     },
     /// Clear the inline Splitwise import error and discard any prepared import
     /// (sheet opened / input edited / sheet dismissed).
@@ -2024,24 +2021,13 @@ fn import_map_row_tapped(model: &mut Model, row: usize) -> Command<Effect, Event
     render::render()
 }
 
-/// Assign a member to the column currently being mapped. Unless `duplicate`
-/// is set, a member already used by another column moves to this one, so the
-/// mapping stays a bijection by default.
-fn import_mapping_selected(
-    model: &mut Model,
-    member_id: Uuid,
-    duplicate: bool,
-) -> Command<Effect, Event> {
+/// Assign a member to the column currently being mapped. The same member may
+/// stay assigned to other columns as well — several export columns can map to
+/// one member and their shares combine on import.
+fn import_mapping_selected(model: &mut Model, member_id: Uuid) -> Command<Effect, Event> {
     if let Some(pending) = &mut model.session.pending_import
         && let Some(row) = pending.editing_row
     {
-        if !duplicate {
-            for (i, slot) in pending.mapping.iter_mut().enumerate() {
-                if i != row && *slot == Some(member_id) {
-                    *slot = None;
-                }
-            }
-        }
         pending.mapping[row] = Some(member_id);
         pending.editing_row = None;
     }
@@ -2099,10 +2085,9 @@ fn import_splitwise_csv(model: &mut Model, group_id: Uuid) -> Command<Effect, Ev
         );
     }
     // Column i maps to mapping[i]. Only involved columns need a mapping; they
-    // must be assigned to active members. Several columns may map to the
-    // same member (an explicit duplicate mapping) — their shares combine. The
-    // mapping is an injection: members not matched to any export person are
-    // simply not part of the import.
+    // must be assigned to active members. Several columns may map to the same
+    // member — their shares combine. The mapping is an injection: members not
+    // matched to any export person are simply not part of the import.
     let mut column_member: Vec<Option<Uuid>> = Vec::with_capacity(export.people.len());
     for (i, slot) in pending.mapping.iter().enumerate() {
         if !involved[i] {
@@ -3679,10 +3664,7 @@ impl App for BorrowChecker {
             }
             Event::ImportSplitwiseCsv { group_id } => import_splitwise_csv(model, group_id),
             Event::ImportMapRowTapped { row } => import_map_row_tapped(model, row),
-            Event::ImportMappingSelected {
-                member_id,
-                duplicate,
-            } => import_mapping_selected(model, member_id, duplicate),
+            Event::ImportMappingSelected { member_id } => import_mapping_selected(model, member_id),
             Event::DismissImportError => {
                 model.session.import_error = None;
                 model.session.pending_import = None;

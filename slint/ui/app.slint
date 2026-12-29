@@ -1214,7 +1214,6 @@ component BottomSheet inherits Rectangle {
     in property <bool> has-settlement-plan: false;
     in property <bool> settlement-plan-proven: false;
     in-out property <string> import-csv-path: "";
-    in-out property <bool> import-allow-duplicates: false;
     in property <string> import-error: "";
     in property <string> import-title: "Import Splitwise CSV";
     in property <string> import-pick-title: "";
@@ -1522,43 +1521,13 @@ component BottomSheet inherits Rectangle {
                         if root.kind == "import-pick": VerticalLayout {
                             spacing: Metrics.s2;
                             Small {
-                                text: "Members matched to another export column move when you pick them — unless you allow duplicates below.";
-                                accessible-label: "Members matched to another export column move when you pick them, unless you allow duplicates below.";
+                                text: "The same member can be picked for several export columns.";
+                                accessible-label: "The same member can be picked for several export columns.";
                                 wrap: word-wrap;
                             }
-                            Target {
-                                background: Colors.card;
-                                border-color: root.import-allow-duplicates ? Colors.positive : Colors.outline;
-                                border-width: 1px;
-                                border-radius: Metrics.radius-card;
-                                enabled: !root.write-locked;
-                                accessible-label: "Allow the same member for several columns";
-                                accessible-role: AccessibleRole.checkbox;
-                                accessible-checkable: true;
-                                accessible-checked: root.import-allow-duplicates;
-                                clicked => { root.import-allow-duplicates = !root.import-allow-duplicates; }
-                                HorizontalLayout {
-                                    padding: Metrics.s3;
-                                    spacing: Metrics.s3;
-                                    Body {
-                                        text: "Allow the same member for several columns";
-                                        color: root.import-allow-duplicates ? Colors.ink : Colors.muted;
-                                        horizontal-stretch: 1;
-                                        overflow: elide;
-                                    }
-                                    Icon {
-                                        kind: "check";
-                                        color: Colors.positive;
-                                        visible: root.import-allow-duplicates;
-                                        width: 14px;
-                                        height: 14px;
-                                        horizontal-stretch: 0;
-                                    }
-                                }
-                            }
                             for opt in root.import-pick-options: Target {
-                                // Taken members stay tappable: picking one moves it
-                                // here and frees its previous column.
+                                // Already-matched members stay tappable and keep
+                                // their other column: picking one adds this column.
                                 enabled: !root.write-locked;
                                 background: Colors.card;
                                 border-color: Colors.outline;
@@ -1576,7 +1545,7 @@ component BottomSheet inherits Rectangle {
                                         opacity: opt.valid ? 1 : 0.4;
                                     }
                                     Body {
-                                        text: opt.name + (opt.valid ? "" : "  (matched)");
+                                        text: opt.name;
                                         color: opt.valid ? Colors.ink : Colors.disabled;
                                         horizontal-stretch: 1;
                                         overflow: elide;
@@ -2015,7 +1984,6 @@ export component AppWindow inherits Window {
     in-out property <string> add-person-empty: "Everyone is already in this group.";
     in-out property <SettingsMemberItem> selected-member;
     in-out property <string> import-csv-path: "";
-    in-out property <bool> import-allow-duplicates: false;
     in property <string> import-error: "";
     in property <string> import-title: "Import Splitwise CSV";
     in property <string> import-pick-title: "";
@@ -3738,7 +3706,6 @@ export component AppWindow inherits Window {
             has-settlement-plan: root.has-settlement-plan;
             settlement-plan-proven: root.settlement-plan-proven;
             import-csv-path <=> root.import-csv-path;
-            import-allow-duplicates <=> root.import-allow-duplicates;
             import-error: root.import-error;
             import-title: root.import-title;
             import-pick-title: root.import-pick-title;

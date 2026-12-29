@@ -88,27 +88,6 @@ fn labels(app: &AppWindow) -> Vec<String> {
     out
 }
 
-/// Click the single checkbox whose accessible label contains `needle`.
-fn click_checkbox(app: &AppWindow, needle: &str) {
-    let needle = needle.to_string();
-    let in_closure = needle.clone();
-    let found: Vec<ElementHandle> = ElementQuery::from_root(app)
-        .match_predicate(move |e| {
-            e.accessible_role() == Some(AccessibleRole::Checkbox)
-                && e.accessible_label()
-                    .map(|l| l.to_string().contains(in_closure.as_str()))
-                    .unwrap_or(false)
-        })
-        .find_all();
-    assert_eq!(
-        found.len(),
-        1,
-        "expected exactly one element containing {needle:?}, found {}",
-        found.len()
-    );
-    found[0].mock_single_click(slint::platform::PointerEventButton::Left);
-}
-
 /// Set up a device with one group "Base" (members Ana, Bo — in that order)
 /// and the wired real UI.
 fn setup() -> (
@@ -223,12 +202,13 @@ fn splitwise_csv_import_through_the_real_ui_adds_expenses_to_the_current_group()
     );
     click_button(&app, "Match Ana to Bo");
     assert_eq!(app.get_sheet(), "import-map");
-    // Bo moved to column 1, so column 2 is now unassigned and the confirm
-    // button is disabled.
+    // Bo is now matched to both columns (duplicates are allowed); column 2
+    // still shows its old mapping until it is reassigned below.
     let ls = labels(&app);
+    assert!(ls.iter().any(|l| l == "Column 1: Ana is Bo"), "{ls:?}");
     assert!(
-        ls.iter().any(|l| l == "Column 2: Bo — choose member"),
-        "{ls:?}"
+        ls.iter().any(|l| l == "Column 2: Bo is Bo"),
+        "column 2 keeps Bo: {ls:?}"
     );
     click_button(&app, "Column 2:");
     assert_eq!(app.get_sheet(), "import-pick");
@@ -386,7 +366,7 @@ fn splitwise_import_shows_inline_error_for_a_bad_file() {
 }
 
 #[test]
-fn splitwise_import_can_assign_the_same_member_to_several_columns_via_the_opt_in_toggle() {
+fn splitwise_import_can_assign_the_same_member_to_several_columns() {
     init_no_event_loop();
     let (dir, _storage, app, core, _ctx) = setup_with_members(&["Ana", "Bo", "Cy"]);
 
@@ -410,15 +390,10 @@ fn splitwise_import_can_assign_the_same_member_to_several_columns_via_the_opt_in
     let ls = labels(&app);
     assert!(ls.iter().any(|l| l == "Column 2: Bo is Bo"), "{ls:?}");
 
-    // Open the picker for column 2. The duplicate opt-in is off by default.
+    // Pick Ana (already matched to column 1) for column 2 as well: the old
+    // column keeps its mapping.
     click_button(&app, "Column 2:");
     assert_eq!(app.get_sheet(), "import-pick");
-    assert!(!app.get_import_allow_duplicates(), "off by default");
-
-    // Without the toggle, picking Ana (already used by column 1) would move
-    // her. Enable the exceptional opt-in instead, then pick Ana.
-    click_checkbox(&app, "Allow the same member for several columns");
-    assert!(app.get_import_allow_duplicates(), "toggle is on");
     click_button(&app, "Match Bo to Ana");
     assert_eq!(app.get_sheet(), "import-map");
     let ls = labels(&app);
@@ -430,13 +405,6 @@ fn splitwise_import_can_assign_the_same_member_to_several_columns_via_the_opt_in
         ls.iter().any(|l| l == "Column 2: Bo is Ana"),
         "column 2 duplicates Ana: {ls:?}"
     );
-
-    // The toggle resets to off for the next pick.
-    click_button(&app, "Column 3:");
-    assert_eq!(app.get_sheet(), "import-pick");
-    assert!(!app.get_import_allow_duplicates(), "reset to off per pick");
-    click_button(&app, "Match Cy to Cy");
-    assert_eq!(app.get_sheet(), "import-map");
 
     // All involved columns are assigned, so the import can be confirmed.
     click_button(&app, "Import 1 expense");

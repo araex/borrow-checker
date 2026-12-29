@@ -3121,9 +3121,6 @@ fn wire_callbacks(
         ui.on_import_map_row_tapped(move |index| {
             if let Some(ui) = ui_handle.upgrade() {
                 ui.set_sheet(ss("import-pick"));
-                // Duplicating a member is the exceptional case: every pick
-                // starts from the default (members move, no duplicates).
-                ui.set_import_allow_duplicates(false);
                 dispatch(
                     &ui,
                     &core,
@@ -3150,16 +3147,12 @@ fn wire_callbacks(
             let Ok(member_id) = Uuid::parse_str(&id) else {
                 return;
             };
-            let duplicate = ui.get_import_allow_duplicates();
             ui.set_sheet(ss("import-map"));
             dispatch(
                 &ui,
                 &core,
                 &storage,
-                Event::ImportMappingSelected {
-                    member_id,
-                    duplicate,
-                },
+                Event::ImportMappingSelected { member_id },
                 last_form_context.as_ref(),
             );
         });

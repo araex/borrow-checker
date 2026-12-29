@@ -2152,37 +2152,32 @@ fn splitwise_import_adds_all_expense_rows_to_the_existing_group() {
 }
 
 #[test]
-fn splitwise_mapping_selection_reassigns_columns_as_a_bijection() {
+fn splitwise_mapping_selection_reassigns_a_column_and_allows_duplicates() {
     let (harness, _creation) = setup_group_with_sample_people();
     prepare(&harness, SAMPLE_CSV);
 
-    // Reassign column 1 (serafin) to "Colin Berner": the member moves, the
-    // row that previously held it becomes unassigned.
+    // Reassign column 1 (serafin) to "Colin Berner". Colin Berner is already
+    // assigned to column 5 and stays there: the same member may be mapped to
+    // several columns.
     let colin = entity_id(&harness.view(), "Colin Berner");
     harness.raw(Event::ImportMapRowTapped { row: 0 });
     assert_eq!(
         harness.view().import_preview.as_ref().unwrap().editing_row,
         Some(0)
     );
-    harness.raw(Event::ImportMappingSelected {
-        member_id: colin,
-        duplicate: false,
-    });
+    harness.raw(Event::ImportMappingSelected { member_id: colin });
     let preview = harness.view().import_preview.clone().unwrap();
     assert_eq!(preview.editing_row, None);
     assert_eq!(preview.rows[0].member_id, Some(colin));
     assert!(
-        !preview.rows[4].assigned,
-        "Colin Berner's old column is freed"
+        preview.rows[4].assigned,
+        "Colin Berner's other column keeps its mapping"
     );
 
-    // Complete the mapping: column 5 gets serafin back.
+    // Complete the mapping: column 5 gets serafin.
     let serafin = entity_id(&harness.view(), "serafin");
     harness.raw(Event::ImportMapRowTapped { row: 4 });
-    harness.raw(Event::ImportMappingSelected {
-        member_id: serafin,
-        duplicate: false,
-    });
+    harness.raw(Event::ImportMappingSelected { member_id: serafin });
     assert!(
         harness
             .view()
@@ -2208,7 +2203,7 @@ fn splitwise_mapping_selection_reassigns_columns_as_a_bijection() {
 }
 
 #[test]
-fn splitwise_mapping_can_duplicate_a_member_as_an_explicit_opt_in() {
+fn splitwise_mapping_can_assign_the_same_member_to_several_columns() {
     let (harness, _creation) = setup_group_with_sample_people();
     // Three export people whose names match no member, so nothing is pre-filled.
     let csv = "Datum,Beschreibung,Kategorie,Kosten,Währung,anna,bert,cy\n\
@@ -2219,17 +2214,10 @@ fn splitwise_mapping_can_duplicate_a_member_as_an_explicit_opt_in() {
 
     // Column 0 (anna) -> serafin.
     harness.raw(Event::ImportMapRowTapped { row: 0 });
-    harness.raw(Event::ImportMappingSelected {
-        member_id: serafin,
-        duplicate: false,
-    });
-    // Column 1 (bert) -> serafin as well, via the explicit duplicate opt-in:
-    // column 0 keeps its mapping instead of freeing it.
+    harness.raw(Event::ImportMappingSelected { member_id: serafin });
+    // Column 1 (bert) -> serafin as well: column 0 keeps its mapping.
     harness.raw(Event::ImportMapRowTapped { row: 1 });
-    harness.raw(Event::ImportMappingSelected {
-        member_id: serafin,
-        duplicate: true,
-    });
+    harness.raw(Event::ImportMappingSelected { member_id: serafin });
     let preview = harness.view().import_preview.clone().unwrap();
     assert_eq!(preview.rows[0].member_id, Some(serafin));
     assert_eq!(preview.rows[1].member_id, Some(serafin));
@@ -2237,7 +2225,6 @@ fn splitwise_mapping_can_duplicate_a_member_as_an_explicit_opt_in() {
     harness.raw(Event::ImportMapRowTapped { row: 2 });
     harness.raw(Event::ImportMappingSelected {
         member_id: nicholas,
-        duplicate: false,
     });
 
     // The import succeeds and the two columns' shares combine into one split
