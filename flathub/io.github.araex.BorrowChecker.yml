@@ -24,6 +24,11 @@ finish-args:
   - --share=network         # git sync: pull/push over HTTPS or SSH to any git server
   - --talk-name=org.freedesktop.secrets  # OS secret store (Secret Service) for git credentials
   - --device=dri            # femtovg renders via OpenGL
+  # QR invite scan captures from V4L2 camera nodes (/dev/video*). Flatpak
+  # has no device class narrower than "all" that covers video nodes, so this
+  # also grants input/kvm/usb etc. Cameras exposed only via PipeWire/libcamera
+  # (no /dev/video* node) are not reachable this way.
+  - --device=all
   # Reserved for git-over-SSH sync via the host ssh-agent. The app does not use
   # the agent yet (key-file auth today); HTTPS-token remotes need no extra access.
   # Note: a key FILE must live under ~/.var/app/<app-id>/ to be readable here.

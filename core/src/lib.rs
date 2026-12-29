@@ -735,6 +735,10 @@ pub enum Event {
         ok: bool,
         error: Option<String>,
     },
+    /// The shell's storage-removal attempt failed (guard rejection or an
+    /// I/O error). Surface the message on the setup screen's error line;
+    /// everything else stays untouched.
+    StorageRemoveFailed(String),
     // Groups
     SwitchGroup(Uuid),
     SetNewGroupName(String),
@@ -3152,6 +3156,10 @@ impl App for BorrowChecker {
                 } else {
                     model.session.setup_error = error;
                 }
+                render::render()
+            }
+            Event::StorageRemoveFailed(error) => {
+                model.session.setup_error = Some(error);
                 render::render()
             }
             Event::Navigate(screen) => {

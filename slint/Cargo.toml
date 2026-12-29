@@ -49,11 +49,21 @@ keyring-core = "1"
 [target.'cfg(target_os = "macos")'.dependencies]
 # macOS Keychain (login keychain) credential store.
 apple-native-keyring-store = { version = "1", features = ["keychain"] }
+# Desktop camera capture for QR import (scan/camera_desktop.rs): AVFoundation
+# via nokhwa.
+nokhwa = { version = "0.10.11", default-features = false, features = [
+    "input-avfoundation",
+] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # freedesktop Secret Service over D-Bus, pure-Rust zbus (no C libdbus).
 # crypto-rust: pure-Rust session crypto (no OpenSSL C dependency).
 zbus-secret-service-keyring-store = { version = "2", features = ["crypto-rust"] }
+# Desktop camera capture for QR import (scan/camera_desktop.rs): hand-rolled
+# V4L2 ioctls over libc — the v4l crate is deliberately NOT used: its bindgen
+# build needs libclang and kernel UAPI headers, which the flatpak SDK does not
+# provide (see scan/camera_desktop/linux.rs docs).
+libc = "0.2"
 
 # Desktop: winit + femtovg. Android: the android-activity backend with the
 # SOFTWARE renderer — the skia renderer's bindgen build is broken with the
@@ -90,12 +100,20 @@ jni = "0.21"
 # ndk-context initialization is not required (secret_store.rs).
 android-native-keyring-store = "2"
 
+# MJPEG frame decoding for desktop capture on both desktop OSes. Pure Rust,
+# no system libraries, so the offline flatpak build can vendor it.
+# Default features off: they only pull rayon for parallel decoding.
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+jpeg-decoder = { version = "0.3", default-features = false }
+
 [dev-dependencies]
 # Internal Slint crate, pinned to the exact runtime/compiler version so
 # ElementHandle and the generated AppWindow ABI stay in lockstep.
 i-slint-backend-testing = "=1.19.1"
 borrowchecker-storage = { path = "../storage", features = ["testkit"] }
-image = { version = "0.25.10", default-features = false, features = ["png"] }
+# png: fixture captures. jpeg: encodes test MJPEG frames for the desktop
+# capture conversion tests (scan/camera_desktop/convert.rs).
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 
 [build-dependencies]
 slint-build.workspace = true

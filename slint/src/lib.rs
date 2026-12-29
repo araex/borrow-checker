@@ -662,6 +662,12 @@ fn refresh_invite_available(ui: &AppWindow) {
     }
 }
 
+/// Refresh the setup screen's storage-removal zone from the saved app-state:
+/// the destructive action is offered exactly when a storage is configured.
+fn refresh_has_storage(ui: &AppWindow) {
+    ui.set_has_storage(config::read_app_state().is_some());
+}
+
 fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormContext>) {
     let verified_group_id = vm
         .group
@@ -1395,6 +1401,7 @@ fn open_parsed_backend(
             *core.borrow_mut() = Core::new_with(BorrowChecker, model);
             *last_form_context.borrow_mut() = FormContext::initial();
             refresh_secret_store_warning(ui);
+            refresh_has_storage(ui);
             dispatch(ui, core, shared, Event::LoadHistory, last_form_context);
         }
         Err(error) => {
@@ -1412,6 +1419,85 @@ fn open_parsed_backend(
             );
         }
     }
+}
+
+/// Execute the confirmed storage removal: unconfigure the device (delete the
+/// app-state) and delete the backend's local data. Every group lives in this
+/// one dataset, so all of them are removed with it. The remote is never
+/// touched; re-adding the same remote later re-downloads its data as an
+/// explicit user action.
+///
+/// Order matters: the app-state is deleted BEFORE the local data, so a failed
+/// clear can never leave a configured backend pointing at deleted data (the
+/// next sync would resurrect everything). A clear failure rolls the app-state
+/// back and retains the old handle and core untouched. Blocked while a save is
+/// unresolved, mirroring the backend-switch guard.
+fn remove_storage(
+    ui: &AppWindow,
+    core: &SharedCore,
+    storage: &SharedStorage,
+    last_form_context: &RefCell<FormContext>,
+) {
+    if core.borrow().view().save_state != SaveState::Idle {
+        dispatch(
+            ui,
+            core,
+            storage,
+            Event::StorageRemoveFailed(
+                "Wait for the current save to finish before removing the storage.".to_string(),
+            ),
+            last_form_context,
+        );
+        return;
+    }
+    let previous = config::read_app_state();
+    let description = previous.as_ref().map(|config| config.describe());
+    if let Err(error) = config::remove_app_state() {
+        tracing::error!("failed to remove the app-state: {error}");
+        dispatch(
+            ui,
+            core,
+            storage,
+            Event::StorageRemoveFailed(format!("Couldn't remove the storage: {error}")),
+            last_form_context,
+        );
+        return;
+    }
+    if let Some(backend) = storage.borrow().clone()
+        && let Err(error) = backend.clear()
+    {
+        tracing::error!("failed to clear the storage: {error}");
+        // Roll the config back so the device keeps a working backend.
+        if let Some(config) = &previous {
+            let _ = config::write_app_state(config);
+        }
+        dispatch(
+            ui,
+            core,
+            storage,
+            Event::StorageRemoveFailed(format!("Couldn't remove the storage: {error}")),
+            last_form_context,
+        );
+        return;
+    }
+    // Success: drop the handle, rebuild a fresh core (the old model held every
+    // group of the removed dataset), and land on first-run setup.
+    *storage.borrow_mut() = None;
+    *core.borrow_mut() = Core::new_with(BorrowChecker, borrowchecker_core::Model::default());
+    *last_form_context.borrow_mut() = FormContext::initial();
+    ui.set_remove_storage_armed(false);
+    refresh_has_storage(ui);
+    refresh_invite_available(ui);
+    if let Some(description) = description {
+        tracing::info!(backend = %description, "storage removed");
+    }
+    dispatch(
+        ui,
+        core,
+        storage,
+        Event::EnterBackendSetup,
+        last_form_context,
+    );
 }
 
 /// Scan-session state shared between the scan worker thread and the UI
@@ -2204,8 +2290,8 @@ fn wire_callbacks(
     }
 
     // The scan button shows only where a camera capture backend exists
-    // (Android today; desktop capture is a follow-up). Set here rather than
-    // in run() so UI tests that wire callbacks directly see it too.
+    // (Android, macOS, Linux). Set here rather than in run() so UI tests
+    // that wire callbacks directly see it too.
     ui.set_scan_available(scan::capture_available());
 
     wire!(on_sync_clicked, (), { Event::Sync });
@@ -2311,6 +2397,7 @@ fn wire_callbacks(
             // Entering storage settings afresh: the invite card reflects the
             // saved app-state and any previously shown QR is dropped.
             refresh_invite_available(&ui);
+            refresh_has_storage(&ui);
             ui.set_invite_qr_visible(false);
             ui.set_invite_qr_commands(ss(""));
             ui.set_invite_error(ss(""));
@@ -2349,6 +2436,20 @@ fn wire_callbacks(
                 Event::EnterBackendSetup,
                 last_form_context.as_ref(),
             );
+        });
+    }
+    // Storage removal (destructive): the setup screen's two-step confirm arms
+    // in pure UI state; the confirm press executes here — unconfigure plus
+    // local data wipe, remote untouched (see remove_storage).
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_confirm_remove_storage_clicked(move || {
+            if let Some(ui) = ui_handle.upgrade() {
+                remove_storage(&ui, &core, &storage, last_form_context.as_ref());
+            }
         });
     }
     // Storage invitation export (spec flow 9, `config.exported`): encode the
@@ -3447,6 +3548,7 @@ pub fn run() {
     // The invite card on the storage-settings page reflects the saved
     // app-state from the start (first run without one → not available).
     refresh_invite_available(&ui);
+    refresh_has_storage(&ui);
     // Backend selection from the local app-state; missing → setup screen.
     let shared: SharedStorage = Rc::new(RefCell::new(None));
     let (model, startup_error, needs_setup) = {
@@ -3532,7 +3634,17 @@ pub fn run() {
             let Some(ui) = ui_handle.upgrade() else {
                 return slint::CloseRequestResponse::HideWindow;
             };
-            if back_action(&ui, &core, &storage, last_form_context.as_ref()) {
+            let keep_window = back_action(&ui, &core, &storage, last_form_context.as_ref());
+            if !keep_window {
+                // The window is going away: stop any running scan so the
+                // camera does not keep running with no UI left to cancel it
+                // (back_action does not know about scans; the back-pressed
+                // handler covers in-window navigation only). No-op when no
+                // scan is running.
+                stop_scan_session();
+                close_scan_overlay(&ui);
+            }
+            if keep_window {
                 slint::CloseRequestResponse::KeepWindowShown
             } else {
                 slint::CloseRequestResponse::HideWindow
@@ -3697,6 +3809,17 @@ pub mod testing {
         context: &RefCell<FormContext>,
     ) {
         super::open_parsed_backend(ui, core, storage, config, context);
+    }
+
+    /// Execute the confirmed storage removal through the shell's own path —
+    /// the seam the setup screen's confirm button uses. Exposed for tests.
+    pub fn remove_storage(
+        ui: &AppWindow,
+        core: &SharedCore,
+        storage: &SharedStorage,
+        context: &RefCell<FormContext>,
+    ) {
+        super::remove_storage(ui, core, storage, context);
     }
 
     pub fn back(

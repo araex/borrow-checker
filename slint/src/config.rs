@@ -127,6 +127,37 @@ pub fn write_app_state(config: &BackendConfig) -> Result<(), StorageError> {
     write_app_state_to(&app_state_path(), config)
 }
 
+/// Delete the app-state file, unconfiguring the device (first-run setup on
+/// the next launch). A missing file is already unconfigured: `Ok(())`.
+/// The git credential entry referenced by the file is deleted from the OS
+/// secret store as well (best-effort, after the file removal), so removing
+/// the storage does not orphan the secret.
+pub fn remove_app_state() -> Result<(), StorageError> {
+    remove_app_state_with(&app_state_path(), secret_store::global())
+}
+
+/// [`remove_app_state`] with an explicit path and store (tests).
+pub fn remove_app_state_with(
+    path: &std::path::Path,
+    store: &SecretStore,
+) -> Result<(), StorageError> {
+    // Read the previous file first: it names the credential entry to delete.
+    let previous = std::fs::read(path).ok();
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(StorageError::Io(e)),
+    }
+    if let Some(bytes) = previous
+        && let Some(key) = git_credentials_key_in(&bytes)
+        && store.is_os_backed()
+        && let Err(e) = store.delete(&key)
+    {
+        tracing::warn!(%e, "could not delete the credential entry from the OS store");
+    }
+    Ok(())
+}
+
 pub fn write_app_state_to(
     path: &std::path::Path,
     config: &BackendConfig,
@@ -1175,6 +1206,29 @@ mod tests {
             }
             _ => panic!("expected git"),
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_app_state_deletes_the_file_and_the_store_entry() {
+        let dir =
+            std::env::temp_dir().join(format!("borrowchecker-config-test-{}", Uuid::new_v4()));
+        let path = dir.join("config.json");
+        let url = "https://example.com/group/repo.git";
+        let store = SecretStore::memory();
+        write_app_state_to_with(&path, &git_config_with_token(url, "test-token"), &store).unwrap();
+        let key = secret_store::credentials_key(Some(url));
+        assert!(store.get(&key).unwrap().is_some());
+
+        remove_app_state_with(&path, &store).unwrap();
+        assert!(!path.exists(), "app-state file deleted");
+        assert_eq!(
+            store.get(&key).unwrap(),
+            None,
+            "credential entry deleted from the store"
+        );
+        // A missing file is already unconfigured: not an error.
+        remove_app_state_with(&path, &store).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
