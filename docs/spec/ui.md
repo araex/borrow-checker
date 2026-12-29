@@ -100,9 +100,9 @@ and clear the old pick. Balances come back when the last dispute closes.
 - The amount field always has a visible label and gets focus first.
 - While a group is disputed, the header stays in place and shows the
   hidden-balances note — no layout jump.
-- Back keeps your draft. Saving returns to the group at the same scroll
-  spot. Long names cut off in rows; the full text is in the accessibility
-  name.
+- Back discards the expense draft or edit. Saving returns to the group at
+  the same scroll spot. Long names cut off in rows; the full text is in the
+  accessibility name.
 - Split-bar and total previews are draft-only estimates. Never copy formatted
   host text back into an input.
 - Icons are vector drawings in one style. Icon-only buttons have text names
