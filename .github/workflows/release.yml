@@ -220,6 +220,9 @@ jobs:
       - name: checksums + draft release
         env:
           GH_TOKEN: ${{ github.token }}
+          # This job has no actions/checkout, so gh cannot infer the repo
+          # from git context ("fatal: not a git repository") — pin it.
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
           cd release-assets
