@@ -449,6 +449,13 @@ pub(super) fn fixture(name: &str) -> AppWindow {
     string_property!("last-event", set_last_event);
     string_property!("toast", set_toast);
     string_property!("new-member-name", set_new_member_name);
+    string_property!("onboarding-title", set_onboarding_title);
+    string_property!("onboarding-subtitle", set_onboarding_subtitle);
+    string_property!(
+        "onboarding-existing-heading",
+        set_onboarding_existing_heading
+    );
+    string_property!("onboarding-action-label", set_onboarding_action_label);
     int_property!("tab", set_tab);
     int_property!("pending", set_pending);
     int_property!("balance-direction", set_balance_direction);
@@ -609,7 +616,6 @@ pub(super) fn fixture(name: &str) -> AppWindow {
     string_property!("add-person-consequence", set_add_person_consequence);
     string_property!("add-person-search", set_add_person_search);
     string_property!("add-person-no-match", set_add_person_no_match);
-    string_property!("add-person-empty", set_add_person_empty);
     int_property!("addable-people-count", set_addable_people_count);
     if value.get("home-scroll-offset").is_some() {
         app.set_home_scroll_offset(float(&value, "home-scroll-offset") as _);

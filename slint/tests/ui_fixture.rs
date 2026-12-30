@@ -448,6 +448,45 @@ fn onboarding_global_retries_and_identity_callbacks() {
 }
 
 #[test]
+fn onboarding_gate_fixture_shows_join_prompt_and_existing_members() {
+    i_slint_backend_testing::init_no_event_loop();
+    let app = fixture("onboarding_gate.json");
+    assert_label(&app, "Join Lisbon");
+    assert_label(
+        &app,
+        "Set your name to join as a new member, or pick your name below if you're already a member.",
+    );
+    assert_label(&app, "Already a member of Lisbon? Pick your name:");
+    assert_label(&app, "Display name");
+    assert_label(&app, "Join as new member");
+    assert_label(&app, "Ana");
+    assert_label(&app, "Bo");
+    // The join submit is disabled until a name is entered.
+    assert_eq!(
+        button(&app, "Join as new member").accessible_enabled(),
+        Some(false)
+    );
+    app.set_new_member_name("Cy".into());
+    assert_eq!(
+        button(&app, "Join as new member").accessible_enabled(),
+        Some(true)
+    );
+
+    let selections = counter();
+    app.on_select_entity({
+        let selections = selections.clone();
+        move |_| selections.set(selections.get() + 1)
+    });
+    click(&button(&app, "Ana"));
+    assert_eq!(selections.get(), 1);
+    let additions = Rc::new(RefCell::new(String::new()));
+    let additions_clone = additions.clone();
+    app.on_add_entity(move |name| *additions_clone.borrow_mut() = name.to_string());
+    click(&button(&app, "Join as new member"));
+    assert_eq!(&*additions.borrow(), "Cy");
+}
+
+#[test]
 fn back_closes_sheet_then_uses_platform_default_on_home() {
     i_slint_backend_testing::init_no_event_loop();
     let app = fixture("editor.json");

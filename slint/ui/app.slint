@@ -1198,7 +1198,6 @@ component BottomSheet inherits Rectangle {
     in property <int> addable-people-count: 0;
     in-out property <string> add-person-search: "";
     in property <string> add-person-subtitle: "";
-    in property <string> add-person-empty: "Everyone is already in this group.";
     in property <string> add-person-no-match: "";
     in property <bool> add-person-editor-open: false;
     in-out property <string> add-person-name: "";
@@ -1671,10 +1670,6 @@ component BottomSheet inherits Rectangle {
                                     }
                                 }
                             }
-                            if root.addable-people-count == 0 && root.add-person-search == "": Small {
-                                text: root.add-person-empty;
-                                accessible-label: root.add-person-empty;
-                            }
                             if root.addable-people.length == 0 && root.add-person-search != "": EnsureVisible {
                                 keyboard-height: root.keyboard-height;
                                 scroll-offset <=> root.scroll-offset;
@@ -1865,6 +1860,14 @@ export component AppWindow inherits Window {
     in-out property <bool> can-resume-draft: false;
     in-out property <[EntityItem]> entities: [];
     in-out property <string> selected-entity-name: "";
+    // Onboarding identity gate copy. With a current group the gate is a
+    // join prompt ("Join {group}", set a name to become a new member, or pick
+    // an existing member to join without creating one); without one it is
+    // the first-run "Who are you?".
+    in-out property <string> onboarding-title: "Who are you?";
+    in-out property <string> onboarding-subtitle: "Pick your name to continue, or create a new member.";
+    in-out property <string> onboarding-existing-heading: "";
+    in-out property <string> onboarding-action-label: "Create member";
     in-out property <[LedgerItem]> ledgers: [];
     in-out property <[ParticipantItem]> participants: [];
     in-out property <[ExpenseItem]> expenses: [];
@@ -1994,7 +1997,6 @@ export component AppWindow inherits Window {
     in-out property <string> add-person-consequence: "";
     in-out property <string> add-person-search: "";
     in-out property <string> add-person-no-match: "";
-    in-out property <string> add-person-empty: "Everyone is already in this group.";
     in-out property <SettingsMemberItem> selected-member;
     in-out property <string> import-csv-path: "";
     in property <string> import-error: "";
@@ -2256,7 +2258,6 @@ export component AppWindow inherits Window {
 
     public function show-add-member() {
         if root.add-person-group-id != root.settings-group-id {
-            root.add-person-editor-open = false;
             root.add-person-name = "";
             root.add-person-can-submit = false;
             root.add-person-error = "";
@@ -2269,9 +2270,9 @@ export component AppWindow inherits Window {
         }
         root.add-person-group-id = root.settings-group-id;
         root.show-sheet("add-member", "add-member");
-        if !root.add-person-editor-open {
-            root.add-person-name-changed(root.add-person-name);
-        }
+        // Open the name editor directly: the add-member sheet is the dialog,
+        // there is no intermediate list-only step.
+        root.open-add-person();
     }
 
     function open-add-person() {
@@ -2664,16 +2665,44 @@ export component AppWindow inherits Window {
                         padding: Metrics.s6;
                         spacing: Metrics.s4;
                         Heading {
-                            text: "Who are you?";
+                            text: root.onboarding-title;
                             font-size: 30px;
-                            accessible-label: "Who are you?";
+                            accessible-label: root.onboarding-title;
                         }
                         Body {
-                            text: "Pick your name to continue, or create a new member.";
+                            text: root.onboarding-subtitle;
                             color: Colors.muted;
+                            accessible-label: root.onboarding-subtitle;
                         }
-                        if root.entities.length == 0: EmptyState {
+                        // Joining a group (the identity gate with a current
+                        // group): set a name and become a new member — the
+                        // primary action, shown first.
+                        if root.has-group: VerticalLayout {
+                            spacing: Metrics.s4;
+                            new-join-name := TextField {
+                                label: "Display name";
+                                enabled: !root.identity-inputs-locked;
+                                value <=> root.new-member-name;
+                            }
+                            Btn {
+                                text: root.onboarding-action-label;
+                                filled: true;
+                                enabled: root.new-member-name != "" && !root.identity-inputs-locked;
+                                clicked => {
+                                    root.record-event("add_entity");
+                                    root.add-entity(root.new-member-name);
+                                }
+                            }
+                        }
+                        if root.entities.length == 0 && !root.has-group: EmptyState {
                             text: "No members yet. Create the first one below.";
+                        }
+                        // Joining without creating a member: pick an existing
+                        // member record of this group.
+                        if root.has-group && root.entities.length > 0: Small {
+                            text: root.onboarding-existing-heading;
+                            color: Colors.muted;
+                            accessible-label: root.onboarding-existing-heading;
                         }
                         for entity in root.entities: Target {
                             background: Colors.card;
@@ -2706,19 +2735,22 @@ export component AppWindow inherits Window {
                                 }
                             }
                         }
-                        Heading { text: "New member"; }
-                        new-name := TextField {
-                            label: "Display name";
-                            enabled: !root.identity-inputs-locked;
-                            value <=> root.new-member-name;
-                        }
-                        Btn {
-                            text: "Create member";
-                            filled: true;
-                            enabled: root.new-member-name != "" && !root.identity-inputs-locked;
-                            clicked => {
-                                root.record-event("add_entity");
-                                root.add-entity(root.new-member-name);
+                        if !root.has-group: VerticalLayout {
+                            spacing: Metrics.s4;
+                            Heading { text: "New member"; }
+                            new-name := TextField {
+                                label: "Display name";
+                                enabled: !root.identity-inputs-locked;
+                                value <=> root.new-member-name;
+                            }
+                            Btn {
+                                text: root.onboarding-action-label;
+                                filled: true;
+                                enabled: root.new-member-name != "" && !root.identity-inputs-locked;
+                                clicked => {
+                                    root.record-event("add_entity");
+                                    root.add-entity(root.new-member-name);
+                                }
                             }
                         }
                         // Never strand the user on this gate: with no members
@@ -3700,7 +3732,6 @@ export component AppWindow inherits Window {
             addable-people-count: root.addable-people-count;
             add-person-search <=> root.add-person-search;
             add-person-subtitle: root.settings-add-subtitle;
-            add-person-empty: root.add-person-empty;
             add-person-no-match: root.add-person-no-match;
             add-person-editor-open: root.add-person-editor-open;
             add-person-name <=> root.add-person-name;

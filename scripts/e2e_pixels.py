@@ -1784,25 +1784,13 @@ class Acceptance:
         self.dismiss_toast()
         self.open_group_settings()
         before = self.state()
+        # "Add member" opens the name dialog directly — no intermediate
+        # list-only screen.
         tap_text_retry(
             self.device,
             "Add member",
-            self.phrase_check("Everyone is already in this group.", ADD_MEMBER_SHEET),
-            SETTINGS_CONTENT,
-            psm=11,
-        )
-        image = self.device.capture()
-        if not ocr_phrase_present(image, "Everyone is already in this group.", ADD_MEMBER_SHEET):
-            raise E2EFailure("add-member sheet does not show the all-included empty state")
-        ledger = self.ledger(before, "Lisbon")
-        if set(ledger["participants"]) != {entity["id"] for entity in before["state"]["entities"]}:
-            raise E2EFailure("add-member empty state precondition failed: not every entity is a participant")
-
-        tap_text_retry(
-            self.device,
-            "New member",
             self.ocr_check("Name", ADD_MEMBER_SHEET, psm=6),
-            ADD_MEMBER_SHEET,
+            SETTINGS_CONTENT,
             psm=11,
         )
         self.device.hide_keyboard()

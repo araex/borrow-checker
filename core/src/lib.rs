@@ -324,6 +324,9 @@ pub enum ManagementOperationKind {
     RenameGroup,
     SetHomeCurrency,
     AddMember,
+    /// Identity-gate join: add a new member and select it as this device's
+    /// identity in the group in the same atomic change.
+    JoinAsNewMember,
     RemoveMember,
 }
 
@@ -819,6 +822,15 @@ pub enum Event {
     /// Add a new group-local member record by display name. Duplicate names
     /// are allowed; identity is the fresh member UUID.
     AddMember {
+        group_id: Uuid,
+        name: String,
+    },
+    /// Identity-gate join (invited to a group, no local identity selected
+    /// yet): atomically add a new member record by display name and select it
+    /// as this device's identity in the group. The change is self-authored by
+    /// the new member, like `CreateGroup`'s creator. With an identity already
+    /// selected this behaves like [`Event::AddMember`].
+    JoinGroupAsNewMember {
         group_id: Uuid,
         name: String,
     },
@@ -1328,6 +1340,7 @@ fn event_would_persist(event: &Event) -> bool {
             | Event::RenameGroup { .. }
             | Event::SetHomeCurrency { .. }
             | Event::AddMember { .. }
+            | Event::JoinGroupAsNewMember { .. }
             | Event::RenameMember { .. }
             | Event::RemoveMember { .. }
             | Event::SubmitExpense
@@ -1360,7 +1373,13 @@ fn identity_save_unresolved(model: &Model) -> bool {
             .session
             .pending_management
             .as_ref()
-            .is_some_and(|pending| pending.kind == ManagementOperationKind::SelectIdentity)
+            .is_some_and(|pending| {
+                matches!(
+                    pending.kind,
+                    ManagementOperationKind::SelectIdentity
+                        | ManagementOperationKind::JoinAsNewMember
+                )
+            })
 }
 
 fn save_error(model: &mut Model) -> Command<Effect, Event> {
@@ -2373,6 +2392,23 @@ fn acknowledge_save(
                     model.session.add_person_group = None;
                 }
                 announcement = Some(format!("{person_name} was added to {group_name}."));
+            }
+            ManagementOperationKind::JoinAsNewMember => {
+                // On a gate join the candidate carried the new identity
+                // (published above via `publish_staged_candidate`), so the new
+                // member is now this device's selected member; only navigation
+                // is deferred to the ack, like `SelectIdentity`. With a prior
+                // identity this was a plain AddMember: no navigation.
+                let joined =
+                    model.session.identities.get(&pending.target_id) == pending.member_id.as_ref();
+                if joined && pending.draft_revision == model.session.management_revision {
+                    model.session.screen = Screen::GroupDetail;
+                }
+                announcement = Some(if joined {
+                    format!("{person_name} joined {group_name}.")
+                } else {
+                    format!("{person_name} was added to {group_name}.")
+                });
             }
             ManagementOperationKind::RemoveMember => {
                 model.session.remove_rejection = None;
@@ -3811,6 +3847,56 @@ impl App for BorrowChecker {
                         display_name: name,
                     }],
                     Some(DeferredAction::Management(continuation)),
+                )
+                .0
+            }
+            Event::JoinGroupAsNewMember { group_id, name } => {
+                if !model.groups.iter().any(|group| group.id == group_id) {
+                    model.session.error = Some(
+                        "This group is no longer available. Choose another group.".to_string(),
+                    );
+                    return render::render();
+                }
+                let name = match validation::validate_person_name(&name) {
+                    Ok(name) => name,
+                    Err(error) => {
+                        model.session.error = Some(error);
+                        return render::render();
+                    }
+                };
+                model.session.error = None;
+                let member_id = Uuid::new_v4();
+                // On the identity gate (no valid local identity in this group)
+                // the new member authors the change itself, like CreateGroup's
+                // creator, and is selected as the identity in the same change.
+                // With an identity already present this is a plain AddMember.
+                let joining = model.selected_identity(group_id).is_none();
+                let by = model.selected_identity(group_id).unwrap_or(member_id);
+                let continuation = ManagementContinuation {
+                    change_id: Uuid::new_v4(),
+                    kind: ManagementOperationKind::JoinAsNewMember,
+                    target_id: group_id,
+                    member_id: Some(member_id),
+                    created_member_ids: vec![member_id],
+                    name: name.clone(),
+                    draft_revision: model.session.management_revision,
+                };
+                domain_change_with_id(
+                    model,
+                    group_id,
+                    by,
+                    vec![DomainEvent::MemberAdded {
+                        member_id,
+                        display_name: name,
+                    }],
+                    move |candidate| {
+                        if joining {
+                            candidate.session.identities.insert(group_id, member_id);
+                            candidate.session.screen = Screen::GroupDetail;
+                        }
+                    },
+                    Some(DeferredAction::Management(continuation)),
+                    None,
                 )
                 .0
             }
