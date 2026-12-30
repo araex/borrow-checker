@@ -36,10 +36,19 @@ frontends say the same thing.
 | Editor title | Add expense / Edit expense |
 | Editor buttons | Save · Delete expense (edit mode only) |
 | Editor fields | `Amount in {CURRENCY}` · Description (no currency or time inputs in the shipped editor) |
-| Split sentence | `Paid by {payer ▾}` and `and split {mode ▾}` (two phrases) |
-| Sheet titles | Choose payer · Choose split mode (Equally, Custom, Remainder) · Groups · Settle up · Add member |
-| Share helper (custom) | `Leave blank to exclude. Enter an amount (20 = {CURRENCY} 20.00) or a ratio (1/2 = half the remainder).` |
-| Share helper (remainder) | `Enter an amount to deduct it from the total (20 = {CURRENCY} 20.00), leave blank to share the remainder equally, or enter 0 to exclude.` |
+| Split sentence | `Paid by {payer ▾}` and `and split {equally \| custom ›}` (two phrases; both advanced choices read "custom") |
+| Sheet titles | Choose payer · Groups · Settle up · Add member |
+| Split screen tabs | Equally · Custom |
+| Split switch (Custom tab only) | `Split leftover equally` |
+| Share helper (equal) | `Select who shares this expense.` |
+| Share helper (switch on) | `Leave a field empty for Auto or enter a fixed amount.` |
+| Share helper (switch off) | `Enter amounts or fractions like 1/2. Fractions apply after fixed amounts.` |
+| Row field labels | `Amount` (switch on, placeholder `Auto`) · `Share` (switch off, placeholder `e.g. 1/2`) |
+| Unchecked row | `Excluded` |
+| Checked blank (switch off) | `Enter a share or uncheck {name}.` |
+| Typed zero on a checked row | `Uncheck {name} to exclude them.` |
+| Restore notice | `Restored your earlier selection for this split.` |
+| Stale row | `{name}` · `No longer in this group` · `Previous share · {amount}` · `Remove {name}` |
 | Review screen | Conflict review · Keep this version · Revise instead · Delete expense (Keep and Revise are enabled only when a version is picked and the pick is not a deletion; Delete is always enabled — slint/ui/app.slint) |
 | Pending tag | Pending |
 
@@ -77,8 +86,18 @@ The PoC had one generic validation message. Say why it failed
 | Fixed shares ≠ total | `Fixed shares add up to {sum}, but the total is {total}. Make them match exactly.` |
 | Ratios ≠ 1 | `The ratios add up to {sum}, but must total 1. Adjust them.` |
 | Nothing left for ratios | `The fixed shares already cover the total. Remove some or leave a remainder.` |
-| No participant picked | Save stays disabled; hint `Select at least one participant.` |
+| No participant picked | Save stays disabled; hint `Select at least one participant.`; split footer `Select at least one person.` |
 | No payer picked | `Choose who paid` |
+| Missing/invalid total (split footer) | `Enter an expense amount` / `Return to the expense to set a positive total.` |
+| Fixed shares over the total | `{excess} over` / `Reduce the fixed amounts to fit {total}.` |
+| Nothing left to share | `Nothing left to share` / `Reduce a fixed amount or exclude the others.` |
+| Fixed shares under the total | `{remainder} unassigned` / `Clear a field to split the rest automatically.` (switch on) or `Increase a share or include someone else.` (switch off) |
+| Fractions ≠ 1 | `{delta} over` / `{delta} unassigned` (sub-cent: `<0.01 {CURRENCY}`) / `Fractions of {remainder} must add up to 1.` |
+| Automatic shares (switch on) | `{remainder} left after fixed shares` (or `{remainder} shared equally` when no fixed) / `{N} people · {each} each` (one recipient: `{name} · {each}`) |
+| Equal shares | `{each} each` / `{N} people included` |
+| Fully assigned | `Fully assigned` / `{total} across {N} people` |
+| Form summary (advanced, valid) | `{N} people · Fully assigned` / up to three `Name amount` parts + ` {CURRENCY}` + ` · +N more` |
+| Removed member (footer) | `{name} left this group` / `Remove {name} from the split and review the shares.` |
 | Duplicate participant | `Duplicate participant in the split.` |
 | Unsupported currency | `Unsupported currency '{currency}'` (only EUR is supported) |
 | Bad time format | `The time must look like 2026-12-25 12:53` |

@@ -62,5 +62,40 @@
   "remainder-ok": false,
   "preview-valid": false,
   "assigned-ok": false,
-  "empty-split": true
+  "empty-split": true,
+  "split-context-total": "Set amount",
+  "custom-share-hint": "Select who shares this expense.",
+  "split-custom-tab-target": "remainder",
+  "split-switch-visible": false,
+  "split-switch-on": false,
+  "split-transition-notice": "",
+  "split-footer-title": "Select at least one person.",
+  "split-footer-detail": "",
+  "split-footer-ok": false,
+  "split-form-summary-title": "",
+  "split-form-summary-detail": "",
+  "split-rows": [
+    {
+      "entity_id": "20000000-0000-0000-0000-000000000001",
+      "name": "Ana",
+      "initial": "A",
+      "color_index": 0,
+      "included": false,
+      "computed_text": "Excluded",
+      "input": "",
+      "input_visible": false,
+      "accessible_label": "Ana, excluded"
+    },
+    {
+      "entity_id": "20000000-0000-0000-0000-000000000002",
+      "name": "Bo",
+      "initial": "B",
+      "color_index": 1,
+      "included": false,
+      "computed_text": "Excluded",
+      "input": "",
+      "input_visible": false,
+      "accessible_label": "Bo, excluded"
+    }
+  ]
 }

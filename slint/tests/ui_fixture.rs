@@ -15,10 +15,10 @@ use borrowchecker_core::{ChoiceVm, DisputeVm, Event, HeaderKind, Model, SaveStat
 use borrowchecker_slint::testing;
 use borrowchecker_slint::{
     AppWindow, DisputeItem, FormContext, HeaderLineItem, SettlementTransferItem, SharedCore,
-    SharedStorage,
+    SharedStorage, SplitRowItem,
 };
 use fixture_support::{fixture, model};
-use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementQuery};
 use slint::{ComponentHandle as _, Model as _, ModelRc, VecModel};
 use uuid::Uuid;
 
@@ -43,6 +43,42 @@ fn radio(app: &AppWindow, label: &str) -> ElementHandle {
         .unwrap_or_else(|| panic!("missing radio {label:?}"))
 }
 
+fn checkbox(app: &AppWindow, label: &str) -> ElementHandle {
+    ElementHandle::find_by_accessible_label(app, label)
+        .find(|element| element.accessible_role() == Some(AccessibleRole::Checkbox))
+        .unwrap_or_else(|| panic!("missing checkbox {label:?}"))
+}
+
+fn switch(app: &AppWindow, label: &str) -> ElementHandle {
+    ElementHandle::find_by_accessible_label(app, label)
+        .find(|element| element.accessible_role() == Some(AccessibleRole::Switch))
+        .unwrap_or_else(|| panic!("missing switch {label:?}"))
+}
+
+/// Find a split-screen row checkbox by member name: the accessible label
+/// starts with the name and continues with the computed share and state
+/// ("Ana, 6.00 EUR", "Bo, excluded", ...), so match by role + prefix.
+fn split_row_checkbox(app: &AppWindow, name: &str) -> ElementHandle {
+    let prefix = name.to_string();
+    ElementQuery::from_root(app)
+        .match_accessible_role(AccessibleRole::Checkbox)
+        .match_predicate(move |element| {
+            element
+                .accessible_label()
+                .is_some_and(|label| label.starts_with(prefix.as_str()))
+        })
+        .find_first()
+        .unwrap_or_else(|| panic!("missing split row checkbox for {name:?}"))
+}
+
+/// Read one row of the split screen's rows model by member id.
+fn split_row(app: &AppWindow, member_id: &str) -> SplitRowItem {
+    app.get_split_rows()
+        .iter()
+        .find(|row| row.entity_id == member_id)
+        .unwrap_or_else(|| panic!("missing split row {member_id:?}"))
+}
+
 fn click(element: &ElementHandle) {
     element.mock_single_click(slint::platform::PointerEventButton::Left);
 }
@@ -59,7 +95,9 @@ fn bump(counter: &Rc<Cell<usize>>) -> impl FnMut() + 'static {
 /// Simulate the shell/core roundtrip for split-mode picks in fixture tests:
 /// the picked mode becomes the draft mode and the view re-renders with it
 /// (mode property, equal-split flag and the chip label all follow), exactly
-/// like `set_editor_view` + `on_change_mode` do against a real core.
+/// like `set_editor_view` + `on_change_mode` do against a real core. Both
+/// advanced choices read "custom" on the form chip (core split_mode_label);
+/// the split-mode property keeps the exact choice for the screen's segments.
 fn wire_mode_roundtrip(app: &AppWindow) {
     let weak = app.as_weak();
     app.on_change_mode(move |mode| {
@@ -67,7 +105,7 @@ fn wire_mode_roundtrip(app: &AppWindow) {
             let name = if mode.as_str() == "equal" {
                 "equally"
             } else {
-                mode.as_str()
+                "custom"
             };
             let name = name.to_string();
             app.set_split_mode(mode);
@@ -241,8 +279,7 @@ fn editor_fixture_labels_save_payer_and_inline_splits() {
     assert_label(&app, "Split equally");
     assert_label(&app, "6.00 EUR each");
     assert_label(&app, "Select at least one participant.");
-    // The member pills stay on the form in every mode; in Equal mode they
-    // toggle membership inline. This fixture checks both participants.
+    // Equal mode renders the member pills inline; they toggle membership.
     assert_label(&app, "Ana");
     assert_label(&app, "Bo");
     assert_eq!(button(&app, "Save").accessible_enabled(), Some(false));
@@ -280,8 +317,8 @@ fn editor_fixture_labels_save_payer_and_inline_splits() {
     assert_eq!(app.get_form_payer(), "Bo");
     assert_eq!(app.get_sheet(), "");
 
-    // The split chip opens the full split screen (not a sheet), which
-    // carries the mode selector.
+    // The split chip opens the full split screen (not a sheet) with the
+    // reviewed two-segment selector — there is no "Remainder" tab anymore.
     wire_mode_roundtrip(&app);
     click(&button(&app, "and split equally"));
     assert_eq!(app.get_sheet(), "");
@@ -290,19 +327,42 @@ fn editor_fixture_labels_save_payer_and_inline_splits() {
     assert_label(&app, "Split");
     assert_label(&app, "Equally");
     assert_label(&app, "Custom");
-    assert_label(&app, "Remainder");
-    click(&button(&app, "Custom"));
-    assert_eq!(app.get_split_mode(), "custom");
-    assert!(!app.get_equal_split());
-    assert!(app.get_split_screen_open());
-    assert_label(&app, "Custom split");
-    assert_label(&app, "Ana share");
-    assert_label(&app, "Bo share");
-    assert_label(
-        &app,
-        "Leave blank to exclude. Enter an amount (20 = EUR 20.00) or a ratio (1/2 = half the remainder).",
+    assert!(
+        ElementHandle::find_by_accessible_label(&app, "Remainder")
+            .next()
+            .is_none(),
+        "the old Remainder tab is gone"
     );
-    assert_label(&app, "0.00 EUR remaining");
+    // Context row, equal hint, pinned footer and row checkboxes are
+    // fixture-driven properties of the reviewed screen.
+    assert_label(&app, "12.00 EUR");
+    assert_label(&app, "Select who shares this expense.");
+    assert_label(&app, "6.00 EUR each");
+    assert_label(&app, "2 people included");
+    assert_eq!(
+        checkbox(&app, "Ana, 6.00 EUR").accessible_checked(),
+        Some(true)
+    );
+    assert_eq!(
+        checkbox(&app, "Bo, 6.00 EUR").accessible_checked(),
+        Some(true)
+    );
+    // Equal mode: no leftover switch and no share inputs on the rows.
+    assert!(
+        ElementHandle::find_by_accessible_label(&app, "Split leftover equally")
+            .next()
+            .is_none()
+    );
+    assert!(app.get_split_rows().iter().all(|row| !row.input_visible));
+
+    // The Custom tab picks the last advanced choice (fixture default:
+    // remainder); the roundtrip moves the form chip to the advanced label.
+    click(&button(&app, "Custom"));
+    assert_eq!(app.get_last_event(), "set_draft_split_mode");
+    assert_eq!(app.get_split_mode(), "remainder");
+    assert!(!app.get_equal_split());
+    assert_eq!(app.get_split_mode_button_label(), "and split custom");
+    assert!(app.get_split_screen_open());
 
     // Done closes the screen and returns focus to the chip that opened it.
     let dones = counter();
@@ -312,7 +372,6 @@ fn editor_fixture_labels_save_payer_and_inline_splits() {
     assert!(!app.get_split_screen_open());
     assert_eq!(app.get_last_event(), "split_screen_done");
     assert_eq!(app.get_focus_target(), "mode");
-    assert_label(&app, "Custom split");
 
     // Back from the screen fires the cancel callback (core restores the
     // snapshot; fixture-level there is no core, so only the callback runs).
@@ -326,18 +385,63 @@ fn editor_fixture_labels_save_payer_and_inline_splits() {
     assert_eq!(app.get_last_event(), "split_screen_cancelled");
     assert_eq!(app.get_focus_target(), "mode");
 
-    // Back to Equal through the selector; the form pills are interactive
-    // again and the preview line returns.
-    click(&button(&app, "and split custom"));
-    click(&button(&app, "Equally"));
-    assert_eq!(app.get_split_mode(), "equal");
-    assert!(app.get_equal_split());
-    click(&button(&app, "Done"));
-    assert!(!app.get_split_screen_open());
-    assert_label(&app, "Split equally");
-    assert_label(&app, "6.00 EUR each");
-    assert!(app.get_equal_preview_visible());
-    assert_eq!(app.get_form_currency(), "EUR");
+    // Advanced-mode form rendering (fixture-driven): one summary card opens
+    // the split screen; no pills and no inline share editors anymore.
+    let advanced = fixture("editor_split_advanced.json");
+    assert_eq!(advanced.get_split_mode(), "remainder");
+    assert_label(&advanced, "and split custom");
+    assert_label(&advanced, "2 people · Fully assigned");
+    assert_label(&advanced, "Ana 6.00 · Bo 6.00 EUR");
+    assert!(
+        ElementHandle::find_by_accessible_label(&advanced, "Ana")
+            .all(|element| element.accessible_role() != Some(AccessibleRole::Button)),
+        "advanced modes render no member pills (the payer chip's inner text is not a pill)"
+    );
+    assert!(
+        ElementHandle::find_by_accessible_label(&advanced, "Ana share")
+            .next()
+            .is_none(),
+        "inline share editors moved to the split screen"
+    );
+    // The summary card opens the split screen and focus returns to it.
+    click(&button(
+        &advanced,
+        "2 people · Fully assigned. Ana 6.00 · Bo 6.00 EUR. Open the split screen",
+    ));
+    assert!(advanced.get_split_screen_open());
+    assert_eq!(advanced.get_split_screen_opener(), "split-summary");
+    assert_eq!(advanced.get_last_event(), "open_split_screen");
+    // The advanced screen: leftover switch ON, remainder hint, Amount/Auto
+    // inputs and the pinned two-line footer.
+    assert_eq!(
+        switch(&advanced, "Split leftover equally").accessible_checked(),
+        Some(true)
+    );
+    assert_label(
+        &advanced,
+        "Leave a field empty for Auto or enter a fixed amount.",
+    );
+    assert_label(&advanced, "6.00 EUR left after fixed shares");
+    assert_label(&advanced, "Bo · 6.00 EUR");
+    assert_eq!(
+        checkbox(&advanced, "Ana, 6.00 EUR").accessible_checked(),
+        Some(true)
+    );
+    assert_eq!(
+        checkbox(&advanced, "Bo, 6.00 EUR, automatic share").accessible_checked(),
+        Some(true)
+    );
+    let ana_row = split_row(&advanced, "20000000-0000-0000-0000-000000000001");
+    assert_eq!(ana_row.input, "6");
+    assert_eq!(ana_row.field_label, "Amount");
+    assert_eq!(ana_row.placeholder, "Auto");
+    assert!(ana_row.input_visible);
+    let bo_row = split_row(&advanced, "20000000-0000-0000-0000-000000000002");
+    assert_eq!(bo_row.input, "");
+    assert!(bo_row.input_visible);
+    click(&button(&advanced, "Done"));
+    assert!(!advanced.get_split_screen_open());
+    assert_eq!(advanced.get_focus_target(), "split-summary");
 }
 
 #[test]
@@ -617,31 +721,53 @@ fn editor_equal_preview_hidden_until_a_real_preview_exists() {
     assert_eq!(ana_pill.accessible_checked(), Some(false));
     assert_eq!(bo_pill.accessible_checked(), Some(false));
 
-    // The chip opens the split screen; picking Custom there switches the
-    // mode live (wire_mode_roundtrip simulates the shell/core roundtrip).
+    // The chip opens the split screen: two segments (no "Remainder" tab),
+    // the equal hint, the empty-selection footer and the "Set amount"
+    // context total — all fixture-driven labels of the reviewed screen.
     wire_mode_roundtrip(&app);
     click(&button(&app, "and split equally"));
     assert!(app.get_split_screen_open());
     assert_eq!(app.get_sheet(), "");
-    click(&button(&app, "Custom"));
-    assert_label(&app, "Custom split");
-    assert_label(&app, "— remaining");
+    assert_label(&app, "Equally");
+    assert_label(&app, "Custom");
     assert!(
-        ElementHandle::find_by_accessible_label(&app, "0.00 EUR remaining")
+        ElementHandle::find_by_accessible_label(&app, "Remainder")
             .next()
             .is_none()
     );
+    assert_label(&app, "Set amount");
+    assert_label(&app, "Select who shares this expense.");
+    assert_label(&app, "Select at least one person.");
+    // Every row is excluded and Equal mode shows no share inputs.
+    assert_eq!(
+        checkbox(&app, "Ana, excluded").accessible_checked(),
+        Some(false)
+    );
+    assert_eq!(
+        checkbox(&app, "Bo, excluded").accessible_checked(),
+        Some(false)
+    );
+    assert!(app.get_split_rows().iter().all(|row| !row.input_visible));
     click(&button(&app, "Done"));
     assert!(!app.get_split_screen_open());
-    // Back on the form, Custom mode shows the pills plus the live status
-    // line instead of the inline share editors.
-    assert_label(&app, "Custom split");
-    assert_label(&app, "— remaining");
+
+    // Picking the Custom tab moves the form to the advanced rendering: one
+    // summary card instead of the pills and the preview line.
+    click(&button(&app, "and split equally"));
+    click(&button(&app, "Custom"));
+    assert_eq!(app.get_split_mode(), "remainder");
+    click(&button(&app, "Done"));
+    assert!(!app.get_split_screen_open());
     assert!(
-        ElementHandle::find_by_accessible_label(&app, "Ana share")
+        ElementHandle::find_by_accessible_label(&app, "Ana")
+            .all(|element| element.accessible_role() != Some(AccessibleRole::Button)),
+        "advanced modes render no member pills (the payer chip's inner text is not a pill)"
+    );
+    assert!(
+        ElementHandle::find_by_accessible_label(&app, "— each")
             .next()
             .is_none(),
-        "share editors moved to the split screen"
+        "the equal preview line stays hidden"
     );
 
     let valid = fixture("editor.json");
@@ -654,86 +780,109 @@ fn editor_equal_preview_hidden_until_a_real_preview_exists() {
 #[test]
 fn editor_split_screen_checklist_toggles_live_and_focus_returns() {
     i_slint_backend_testing::init_no_event_loop();
-    let app = fixture("editor.json");
-    wire_mode_roundtrip(&app);
+    let fixture = ShellFixture::new("split-checklist");
+    fixture.open_editor();
+    fixture.wire();
+    fixture
+        .app
+        .window()
+        .set_size(slint::LogicalSize::new(800.0, 1400.0));
+    let ana = member_id(&fixture.core, "Ana");
+    let bo = member_id(&fixture.core, "Bo");
+    let ana_text = ana.to_string();
+    let bo_text = bo.to_string();
 
-    // The chip opens the split screen with the mode selector and the Equal
-    // checklist.
-    click(&button(&app, "and split equally"));
-    assert!(app.get_split_screen_open());
-    assert_eq!(app.get_sheet(), "");
-    assert_eq!(app.get_last_event(), "open_split_screen");
-    assert_label(&app, "Split");
-    assert_label(&app, "Equally");
-    assert_label(&app, "Custom");
-    assert_label(&app, "Remainder");
+    // The mode chip opens the split screen with the two reviewed segments.
+    click(&button(&fixture.app, "and split equally"));
+    assert!(fixture.app.get_split_screen_open());
+    assert_eq!(fixture.app.get_sheet(), "");
+    assert_eq!(fixture.app.get_last_event(), "open_split_screen");
+    assert_label(&fixture.app, "Split");
+    assert_label(&fixture.app, "Equally");
+    assert_label(&fixture.app, "Custom");
+    assert!(
+        ElementHandle::find_by_accessible_label(&fixture.app, "Remainder")
+            .next()
+            .is_none(),
+        "the old Remainder tab is gone"
+    );
 
-    // Checklist rows toggle live and fire the participant callback.
-    let toggles = Rc::new(RefCell::new(Vec::new()));
-    let toggles_clone = toggles.clone();
-    app.on_participant_toggled(move |id, checked| {
-        toggles_clone.borrow_mut().push((id.to_string(), checked));
-    });
-    let bo_row = button(&app, "Bo");
-    assert_eq!(bo_row.accessible_checked(), Some(true));
-    click(&bo_row);
-    assert_eq!(bo_row.accessible_checked(), Some(false));
-    assert_eq!(app.get_last_event(), "toggle_split_participant");
+    // The Custom tab opens the last advanced choice — remainder (switch ON)
+    // by default — materializing Auto rows from the Equal selection.
+    click(&button(&fixture.app, "Custom"));
+    assert_eq!(fixture.app.get_last_event(), "set_draft_split_mode");
+    assert_eq!(fixture.app.get_split_mode(), "remainder");
+    assert!(fixture.app.get_split_switch_visible());
+    assert!(fixture.app.get_split_switch_on());
+    assert_eq!(split_row(&fixture.app, &ana_text).input, "");
+    assert_eq!(split_row(&fixture.app, &bo_text).input, "");
+    assert_label(
+        &fixture.app,
+        "Leave a field empty for Auto or enter a fixed amount.",
+    );
+
+    // Checklist rows toggle live through the wiring: a real click on the row
+    // checkbox reaches core immediately and applies to the active choice.
     assert_eq!(
-        &*toggles.borrow(),
-        &vec![("20000000-0000-0000-0000-000000000002".to_string(), false)]
+        split_row_checkbox(&fixture.app, "Bo").accessible_checked(),
+        Some(true)
+    );
+    click(&split_row_checkbox(&fixture.app, "Bo"));
+    assert_eq!(fixture.app.get_last_event(), "toggle_split_participant");
+    assert_eq!(
+        split_row_checkbox(&fixture.app, "Bo").accessible_checked(),
+        Some(false)
+    );
+    {
+        let core = fixture.core.borrow();
+        let vm = core.view();
+        let row = vm
+            .editor
+            .split_rows
+            .iter()
+            .find(|row| row.member_id == bo)
+            .unwrap();
+        assert!(!row.included, "the toggle reached core live");
+        assert_eq!(row.computed_text, "Excluded");
+        assert_eq!(vm.editor.split_mode, SplitMode::Remainder);
+        // The Equal choice keeps its own memory: Bo is still included there.
+        assert!(
+            vm.editor
+                .equal_participants
+                .iter()
+                .find(|participant| participant.id == bo)
+                .unwrap()
+                .checked
+        );
+    }
+    // Rechecking restores the row (re-found: renders can rebuild rows).
+    click(&split_row_checkbox(&fixture.app, "Bo"));
+    assert_eq!(
+        split_row_checkbox(&fixture.app, "Bo").accessible_checked(),
+        Some(true)
     );
 
     // Done closes the screen, fires the done callback and returns focus to
     // the chip that opened it.
     let dones = counter();
-    app.on_split_screen_done(bump(&dones));
-    click(&button(&app, "Done"));
+    fixture.app.on_split_screen_done(bump(&dones));
+    click(&button(&fixture.app, "Done"));
     assert_eq!(dones.get(), 1);
-    assert!(!app.get_split_screen_open());
-    assert_eq!(app.get_last_event(), "split_screen_done");
-    assert_eq!(app.get_focus_target(), "mode");
+    assert!(!fixture.app.get_split_screen_open());
+    assert_eq!(fixture.app.get_last_event(), "split_screen_done");
+    assert_eq!(fixture.app.get_focus_target(), "mode");
 
-    // Switch to Custom through the screen selector; the form follows.
-    click(&button(&app, "and split equally"));
-    click(&button(&app, "Custom"));
-    assert_eq!(app.get_split_mode(), "custom");
-    click(&button(&app, "Done"));
-    assert!(!app.get_split_screen_open());
-
-    // In Custom mode the form pills open the screen instead of toggling,
-    // and focus returns to the pill that opened it.
-    let ana_pill = button(&app, "Ana");
-    click(&ana_pill);
-    assert!(app.get_split_screen_open());
-    assert_eq!(app.get_last_event(), "open_split_screen");
-    assert_eq!(
-        app.get_split_screen_opener(),
-        "split-pill-20000000-0000-0000-0000-000000000001"
-    );
-    assert_eq!(
-        toggles.borrow().len(),
-        1,
-        "the pill opened the screen instead of toggling"
-    );
-    click(&button(&app, "Done"));
-    assert!(!app.get_split_screen_open());
-    assert_eq!(
-        app.get_focus_target(),
-        "split-pill-20000000-0000-0000-0000-000000000001"
-    );
-
-    // Hardware Back from the screen fires the cancel callback and returns
-    // focus to the opener.
-    click(&button(&app, "and split custom"));
-    assert!(app.get_split_screen_open());
+    // The on-screen Back fires the cancel callback and returns focus to the
+    // opener (core restores the visit snapshot through the wiring).
+    click(&button(&fixture.app, "and split custom"));
+    assert!(fixture.app.get_split_screen_open());
     let cancels = counter();
-    app.on_split_screen_cancelled(bump(&cancels));
-    assert!(app.invoke_back_pressed());
+    fixture.app.on_split_screen_cancelled(bump(&cancels));
+    click(&button(&fixture.app, "Back"));
     assert_eq!(cancels.get(), 1);
-    assert!(!app.get_split_screen_open());
-    assert_eq!(app.get_last_event(), "split_screen_cancelled");
-    assert_eq!(app.get_focus_target(), "mode");
+    assert!(!fixture.app.get_split_screen_open());
+    assert_eq!(fixture.app.get_last_event(), "split_screen_cancelled");
+    assert_eq!(fixture.app.get_focus_target(), "mode");
 }
 
 #[test]
@@ -1193,14 +1342,6 @@ fn manual_dispute_vm(expense_id: Uuid, version_id: Uuid, summary: &str) -> Dispu
     }
 }
 
-fn share_input(app: &AppWindow, member_id: &str) -> String {
-    app.get_custom_shares()
-        .iter()
-        .find(|share| share.entity_id == member_id)
-        .map(|share| share.input.to_string())
-        .unwrap()
-}
-
 fn participant_checked(app: &AppWindow, member_id: &str) -> bool {
     app.get_equal_participants()
         .iter()
@@ -1550,64 +1691,126 @@ fn shell_mode_switch_preserves_selection_text_and_save_semantics() {
     let ana_text = ana.to_string();
     let bo_text = bo.to_string();
 
-    // Membership changes now reach core only through the split sheet's Done
-    // (row 03 staging); this test drives core mode-switch semantics directly.
-    fixture.dispatch(Event::ToggleDraftParticipant {
-        id: bo,
-        checked: false,
+    // SetCustomShare is a no-op while Equal is active: the share text
+    // applies to the active advanced choice only.
+    fixture.dispatch(Event::SetCustomShare {
+        member_id: ana,
+        input: "5".to_string(),
     });
+    assert_eq!(split_row(&fixture.app, &ana_text).input, "");
+    assert!(fixture.app.get_save_enabled());
+
+    // Equal → Custom (first visit) materializes literal 1/N fractions for
+    // the checked members.
     fixture.app.invoke_change_mode("custom".into());
-    assert_eq!(share_input(&fixture.app, &ana_text), "1/1");
-    assert_eq!(share_input(&fixture.app, &bo_text), "");
+    assert_eq!(fixture.app.get_split_mode(), "custom");
+    assert!(fixture.app.get_split_switch_visible());
+    assert!(!fixture.app.get_split_switch_on());
+    assert_eq!(fixture.app.get_split_custom_tab_target(), "custom");
+    assert_eq!(split_row(&fixture.app, &ana_text).input, "1/2");
+    assert_eq!(split_row(&fixture.app, &bo_text).input, "1/2");
+    assert_eq!(split_row(&fixture.app, &ana_text).field_label, "Share");
+    assert_eq!(split_row(&fixture.app, &ana_text).placeholder, "e.g. 1/2");
+    assert_eq!(fixture.app.get_split_footer_title(), "Fully assigned");
+    assert!(fixture.app.get_save_enabled());
 
-    fixture
-        .app
-        .invoke_custom_share_changed(ana_text.clone().into(), "6".into());
-    fixture
-        .app
-        .invoke_custom_share_changed(bo_text.clone().into(), "6".into());
-    fixture.app.invoke_change_mode("equal".into());
-    assert!(participant_checked(&fixture.app, &ana_text));
-    assert!(participant_checked(&fixture.app, &bo_text));
-    assert_eq!(share_input(&fixture.app, &ana_text), "6");
-    assert_eq!(share_input(&fixture.app, &bo_text), "6");
-
-    fixture.dispatch(Event::ToggleDraftParticipant {
-        id: bo,
-        checked: false,
-    });
-    fixture.app.invoke_change_mode("custom".into());
-    assert_eq!(share_input(&fixture.app, &ana_text), "1/1");
-    assert_eq!(share_input(&fixture.app, &bo_text), "");
-
+    // Editing the custom choice: a fixed 4 plus a 1/2 fraction leaves the
+    // fractions short of 1 — invalid math disables Save.
     fixture
         .app
         .invoke_custom_share_changed(ana_text.clone().into(), "4".into());
+    assert_eq!(fixture.app.get_split_footer_title(), "4.00 EUR unassigned");
+    assert_eq!(
+        fixture.app.get_split_footer_detail(),
+        "Fractions of 8.00 EUR must add up to 1."
+    );
+    assert!(!fixture.app.get_save_enabled());
+
+    // Custom → Remainder (first visit): the checked fixed amount copies
+    // verbatim, the fraction row becomes Auto (blank).
+    fixture.app.invoke_change_mode("remainder".into());
+    assert_eq!(fixture.app.get_split_mode(), "remainder");
+    assert!(fixture.app.get_split_switch_on());
+    assert_eq!(fixture.app.get_split_custom_tab_target(), "remainder");
+    assert_eq!(split_row(&fixture.app, &ana_text).input, "4");
+    assert_eq!(split_row(&fixture.app, &bo_text).input, "");
+    assert_eq!(split_row(&fixture.app, &ana_text).computed_text, "4.00 EUR");
+    assert_eq!(split_row(&fixture.app, &bo_text).computed_text, "8.00 EUR");
+    assert_eq!(
+        fixture.app.get_split_footer_title(),
+        "8.00 EUR left after fixed shares"
+    );
+    assert_eq!(fixture.app.get_split_footer_detail(), "Bo · 8.00 EUR");
+    assert!(fixture.app.get_save_enabled());
+
+    // Edit the remainder choice, then switch back: each choice restores its
+    // OWN memory exactly — custom keeps 4 + 1/2, not the remainder edits.
+    fixture
+        .app
+        .invoke_custom_share_changed(ana_text.clone().into(), "6".into());
+    assert_eq!(
+        fixture.app.get_split_footer_title(),
+        "6.00 EUR left after fixed shares"
+    );
+    fixture.app.invoke_change_mode("custom".into());
+    assert_eq!(split_row(&fixture.app, &ana_text).input, "4");
+    assert_eq!(split_row(&fixture.app, &bo_text).input, "1/2");
+    assert_eq!(
+        fixture.app.get_split_transition_notice(),
+        "",
+        "same included set on both sides: no transition notice"
+    );
+    assert_eq!(fixture.app.get_split_footer_title(), "4.00 EUR unassigned");
+    assert!(!fixture.app.get_save_enabled());
+
+    // Remainder restores its own edited memory (6 + Auto).
+    fixture.app.invoke_change_mode("remainder".into());
+    assert_eq!(split_row(&fixture.app, &ana_text).input, "6");
+    assert_eq!(split_row(&fixture.app, &bo_text).input, "");
+    assert!(fixture.app.get_save_enabled());
+
+    // Inclusion is per-choice memory too: unchecking Bo in Remainder does
+    // not touch the Equal choice, and the restore that changes the
+    // selection shows the transition notice.
+    fixture
+        .app
+        .invoke_participant_toggled(bo_text.clone().into(), false);
+    assert!(!split_row(&fixture.app, &bo_text).included);
+    assert_eq!(fixture.app.get_split_footer_title(), "6.00 EUR unassigned");
+    assert!(!fixture.app.get_save_enabled());
     fixture.app.invoke_change_mode("equal".into());
     assert!(participant_checked(&fixture.app, &ana_text));
-    assert!(!participant_checked(&fixture.app, &bo_text));
-    fixture.app.invoke_change_mode("custom".into());
+    assert!(
+        participant_checked(&fixture.app, &bo_text),
+        "the Equal choice never saw the remainder uncheck"
+    );
     assert_eq!(
-        share_input(&fixture.app, &ana_text),
-        "4",
-        "matching custom/equal sets keep custom text instead of re-materializing 1/N"
+        fixture.app.get_split_transition_notice(),
+        "Restored your earlier selection for this split."
+    );
+    assert!(fixture.app.get_save_enabled());
+    fixture.app.invoke_change_mode("remainder".into());
+    assert!(
+        !split_row(&fixture.app, &bo_text).included,
+        "the unchecked Bo does not rejoin his choice"
+    );
+    assert_eq!(split_row(&fixture.app, &bo_text).computed_text, "Excluded");
+    assert_eq!(
+        fixture.app.get_split_transition_notice(),
+        "Restored your earlier selection for this split."
     );
 
+    // Save semantics follow the active choice's math: clearing Ana's fixed
+    // amount makes the remainder valid again (Ana takes the whole total).
     fixture
         .app
         .invoke_custom_share_changed(ana_text.clone().into(), "".into());
-    assert!(!fixture.app.get_save_enabled());
-    fixture
-        .app
-        .invoke_custom_share_changed(ana_text.clone().into(), "1".into());
+    assert_eq!(
+        fixture.app.get_split_footer_title(),
+        "12.00 EUR shared equally"
+    );
+    assert_eq!(fixture.app.get_split_footer_detail(), "Ana · 12.00 EUR");
     assert!(fixture.app.get_save_enabled());
-
-    fixture.app.invoke_change_mode("equal".into());
-    fixture.dispatch(Event::ToggleDraftParticipant {
-        id: ana,
-        checked: false,
-    });
-    assert!(!fixture.app.get_save_enabled());
 }
 
 #[test]
@@ -1616,86 +1819,125 @@ fn shell_split_screen_live_edits_done_keeps_back_restores() {
     let fixture = ShellFixture::new("split-screen");
     fixture.open_editor();
     fixture.wire();
+    fixture
+        .app
+        .window()
+        .set_size(slint::LogicalSize::new(800.0, 1400.0));
     let ana = member_id(&fixture.core, "Ana");
     let bo = member_id(&fixture.core, "Bo");
+    let ana_text = ana.to_string();
     let bo_text = bo.to_string();
 
-    fn core_checked(core: &SharedCore, id: Uuid) -> bool {
-        core.borrow()
-            .view()
-            .editor
-            .equal_participants
-            .iter()
-            .find(|participant| participant.id == id)
-            .map(|participant| participant.checked)
-            .unwrap()
-    }
     fn core_mode(core: &SharedCore) -> SplitMode {
         core.borrow().view().editor.split_mode
     }
-    fn core_share(core: &SharedCore, id: Uuid) -> String {
+    fn core_row(core: &SharedCore, id: Uuid) -> borrowchecker_core::SplitRowVm {
         core.borrow()
             .view()
             .editor
-            .custom_shares
+            .split_rows
             .iter()
-            .find(|share| share.member_id == id)
-            .map(|share| share.input.clone())
+            .find(|row| row.member_id == id)
             .unwrap()
+            .clone()
     }
 
     // The default draft splits between everyone, in Equal mode.
-    assert!(core_checked(&fixture.core, ana));
-    assert!(core_checked(&fixture.core, bo));
     assert_eq!(core_mode(&fixture.core), SplitMode::Equal);
+    assert!(core_row(&fixture.core, ana).included);
+    assert!(core_row(&fixture.core, bo).included);
 
     // Opening the screen through the chip snapshots the draft in core.
     click(&button(&fixture.app, "and split equally"));
     assert!(fixture.app.get_split_screen_open());
+    assert_eq!(fixture.app.get_split_screen_opener(), "mode");
 
     // Edits apply LIVE: a checklist toggle moves core immediately.
-    fixture
-        .app
-        .invoke_participant_toggled(bo_text.clone().into(), false);
-    assert!(core_checked(&fixture.core, ana));
-    assert!(!core_checked(&fixture.core, bo));
+    click(&split_row_checkbox(&fixture.app, "Bo"));
+    assert!(!core_row(&fixture.core, bo).included);
+    assert!(core_row(&fixture.core, ana).included);
     assert!(fixture.app.get_save_enabled());
 
-    // Mode switches and share inputs are live too.
-    fixture.app.invoke_change_mode("custom".into());
-    assert_eq!(core_mode(&fixture.core), SplitMode::Custom);
+    // The Custom tab opens the remainder choice (switch ON) live; the
+    // excluded Bo stays excluded and materializes no Auto row.
+    click(&button(&fixture.app, "Custom"));
+    assert_eq!(core_mode(&fixture.core), SplitMode::Remainder);
+    assert!(fixture.app.get_split_switch_on());
+    assert!(core_row(&fixture.core, ana).included);
+    assert!(!core_row(&fixture.core, bo).included);
+
+    // Share inputs are live too; rechecking Bo enrolls him in this choice
+    // (re-found: the mode switch rebuilt the rows model).
+    click(&split_row_checkbox(&fixture.app, "Bo"));
+    assert!(core_row(&fixture.core, bo).included);
     fixture
         .app
-        .invoke_custom_share_changed(bo_text.clone().into(), "6".into());
-    assert_eq!(core_share(&fixture.core, bo), "6");
+        .invoke_custom_share_changed(ana_text.clone().into(), "6".into());
+    assert_eq!(core_row(&fixture.core, ana).input, "6");
+    assert_eq!(core_row(&fixture.core, bo).input, "");
+    assert!(fixture.app.get_save_enabled());
 
     // Done keeps the live draft (clicked, so the full Slint wiring runs:
     // close + focus return + the core close event).
     click(&button(&fixture.app, "Done"));
     assert!(!fixture.app.get_split_screen_open());
-    assert!(!core_checked(&fixture.core, bo));
-    assert_eq!(core_mode(&fixture.core), SplitMode::Custom);
-    assert_eq!(core_share(&fixture.core, bo), "6");
+    assert_eq!(fixture.app.get_focus_target(), "mode");
+    assert_eq!(core_mode(&fixture.core), SplitMode::Remainder);
+    assert_eq!(core_row(&fixture.core, ana).input, "6");
+    assert!(core_row(&fixture.core, bo).included);
 
-    // A new visit snapshots again; Back restores the entry state exactly.
+    // A new visit snapshots again; a same-mode text edit is live, and Back
+    // restores the entry state exactly — including the displayed raw text
+    // (the cancel path forces a full raw refresh).
     click(&button(&fixture.app, "and split custom"));
     assert!(fixture.app.get_split_screen_open());
-    let entry_mode = core_mode(&fixture.core);
-    let entry_bo_checked = core_checked(&fixture.core, bo);
-    let entry_bo_share = core_share(&fixture.core, bo);
-    fixture.app.invoke_change_mode("remainder".into());
     fixture
         .app
-        .invoke_participant_toggled(bo_text.clone().into(), true);
-    fixture
-        .app
-        .invoke_custom_share_changed(bo_text.clone().into(), "3".into());
-    assert_eq!(core_mode(&fixture.core), SplitMode::Remainder);
+        .invoke_custom_share_changed(ana_text.clone().into(), "abc".into());
+    assert_eq!(core_row(&fixture.core, ana).input, "abc");
+    assert_eq!(split_row(&fixture.app, &ana_text).input, "abc");
+    assert!(!fixture.app.get_save_enabled());
     click(&button(&fixture.app, "Back"));
     assert!(!fixture.app.get_split_screen_open());
-    assert_eq!(core_mode(&fixture.core), entry_mode);
-    assert_eq!(core_checked(&fixture.core, bo), entry_bo_checked);
-    assert_eq!(core_share(&fixture.core, bo), entry_bo_share);
+    assert_eq!(core_mode(&fixture.core), SplitMode::Remainder);
+    assert_eq!(core_row(&fixture.core, ana).input, "6");
+    assert_eq!(
+        split_row(&fixture.app, &ana_text).input,
+        "6",
+        "Back forces a raw refresh: the displayed text is restored too"
+    );
+    assert!(core_row(&fixture.core, bo).included);
+    assert!(fixture.app.get_save_enabled());
+
+    // Cross-mode Back restores every choice and the visited flags: the
+    // Custom visit below is rolled back, so re-entering Custom
+    // re-materializes instead of restoring the edited text.
+    click(&button(&fixture.app, "and split custom"));
+    click(&switch(&fixture.app, "Split leftover equally"));
+    assert_eq!(core_mode(&fixture.core), SplitMode::Custom);
+    assert_eq!(core_row(&fixture.core, bo).input, "1/1");
+    fixture
+        .app
+        .invoke_custom_share_changed(bo_text.clone().into(), "1/2".into());
+    assert_eq!(core_row(&fixture.core, bo).input, "1/2");
+    click(&button(&fixture.app, "Back"));
+    assert_eq!(core_mode(&fixture.core), SplitMode::Remainder);
+    assert_eq!(
+        fixture.app.get_split_custom_tab_target(),
+        "remainder",
+        "the visited flags and last advanced choice are restored too"
+    );
+    assert_eq!(core_row(&fixture.core, ana).input, "6");
+    click(&button(&fixture.app, "and split custom"));
+    click(&switch(&fixture.app, "Split leftover equally"));
+    assert_eq!(core_mode(&fixture.core), SplitMode::Custom);
+    assert_eq!(
+        core_row(&fixture.core, bo).input,
+        "1/1",
+        "the rolled-back Custom visit re-materializes instead of restoring 1/2"
+    );
+    click(&button(&fixture.app, "Back"));
+    assert!(!fixture.app.get_split_screen_open());
 }
 
 #[test]
@@ -1728,23 +1970,49 @@ fn shell_group_creation_maps_draft_and_navigates_only_after_ack() {
     );
 }
 #[test]
-fn shell_remainder_mode_switch_blanks_rows_and_keeps_save_enabled() {
+fn shell_remainder_first_visit_materializes_auto_rows_and_validates_input() {
     i_slint_backend_testing::init_no_event_loop();
-    let fixture = ShellFixture::new("mode-switch");
+    let fixture = ShellFixture::new("remainder-rows");
     fixture.open_editor();
     fixture.wire();
+    fixture
+        .app
+        .window()
+        .set_size(slint::LogicalSize::new(800.0, 1400.0));
     let ana = member_id(&fixture.core, "Ana");
     let bo = member_id(&fixture.core, "Bo");
     let ana_text = ana.to_string();
     let bo_text = bo.to_string();
 
-    fixture.app.invoke_change_mode("remainder".into());
+    // Equal → Custom tab opens the last advanced choice (remainder, switch
+    // ON) and materializes Auto (blank) rows for the checked members.
+    click(&button(&fixture.app, "and split equally"));
+    click(&button(&fixture.app, "Custom"));
     assert_eq!(fixture.app.get_split_mode(), "remainder");
     assert!(!fixture.app.get_equal_split());
-    // Equal → remainder blanks every row: all participants share the remainder.
-    assert_eq!(share_input(&fixture.app, &ana_text), "");
-    assert_eq!(share_input(&fixture.app, &bo_text), "");
-    // All-blank remainder is valid: everyone participates.
+    assert!(fixture.app.get_split_switch_visible());
+    assert!(fixture.app.get_split_switch_on());
+    assert_eq!(fixture.app.get_split_custom_tab_target(), "remainder");
+    let ana_row = split_row(&fixture.app, &ana_text);
+    let bo_row = split_row(&fixture.app, &bo_text);
+    assert_eq!(ana_row.input, "");
+    assert_eq!(bo_row.input, "");
+    assert!(ana_row.included && bo_row.included);
+    assert!(ana_row.input_visible && bo_row.input_visible);
+    assert_eq!(ana_row.field_label, "Amount");
+    assert_eq!(ana_row.placeholder, "Auto");
+    assert_eq!(ana_row.computed_text, "6.00 EUR");
+    assert_eq!(bo_row.computed_text, "6.00 EUR");
+    // All-blank remainder is valid: everyone shares the total.
+    assert_eq!(
+        fixture.app.get_split_footer_title(),
+        "12.00 EUR shared equally"
+    );
+    assert_eq!(
+        fixture.app.get_split_footer_detail(),
+        "2 people · 6.00 EUR each"
+    );
+    assert!(fixture.app.get_split_footer_ok());
     assert!(fixture.app.get_save_enabled());
 
     // An entered amount stays a fixed deduction; blanks keep the remainder.
@@ -1752,25 +2020,655 @@ fn shell_remainder_mode_switch_blanks_rows_and_keeps_save_enabled() {
         .app
         .invoke_custom_share_changed(ana_text.clone().into(), "6".into());
     assert!(fixture.app.get_save_enabled());
-    assert_eq!(share_input(&fixture.app, &ana_text), "6");
-    assert_eq!(share_input(&fixture.app, &bo_text), "");
+    assert_eq!(split_row(&fixture.app, &ana_text).input, "6");
+    assert_eq!(split_row(&fixture.app, &ana_text).computed_text, "6.00 EUR");
+    assert_eq!(split_row(&fixture.app, &bo_text).computed_text, "6.00 EUR");
+    assert_eq!(
+        fixture.app.get_split_footer_title(),
+        "6.00 EUR left after fixed shares"
+    );
+    assert_eq!(fixture.app.get_split_footer_detail(), "Bo · 6.00 EUR");
 
-    // An explicit 0 excludes the member but keeps the draft saveable.
+    // Exclusion happens through the checkbox, never through a typed "0":
+    // unchecking suspends the row and rechecking restores it.
+    click(&split_row_checkbox(&fixture.app, "Bo"));
+    assert_eq!(
+        split_row_checkbox(&fixture.app, "Bo").accessible_checked(),
+        Some(false)
+    );
+    let bo_row = split_row(&fixture.app, &bo_text);
+    assert!(!bo_row.included);
+    assert_eq!(bo_row.computed_text, "Excluded");
+    assert!(!bo_row.input_visible);
+    // Ana's fixed 6 alone leaves 6 unassigned: invalid math disables Save.
+    assert_eq!(fixture.app.get_split_footer_title(), "6.00 EUR unassigned");
+    assert_eq!(
+        fixture.app.get_split_footer_detail(),
+        "Clear a field to split the rest automatically."
+    );
+    assert!(!fixture.app.get_save_enabled());
+    click(&split_row_checkbox(&fixture.app, "Bo"));
+    assert_eq!(
+        split_row_checkbox(&fixture.app, "Bo").accessible_checked(),
+        Some(true)
+    );
+    assert!(split_row(&fixture.app, &bo_text).included);
+    assert!(fixture.app.get_save_enabled());
+
+    // A typed "0" on a checked row is an error, not a silent exclusion.
     fixture
         .app
         .invoke_custom_share_changed(bo_text.clone().into(), "0".into());
-    assert!(fixture.app.get_save_enabled());
-    assert_eq!(share_input(&fixture.app, &bo_text), "0");
+    let bo_row = split_row(&fixture.app, &bo_text);
+    assert!(bo_row.included, "a typed zero never excludes the row");
+    assert_eq!(bo_row.error_text, "Uncheck Bo to exclude them.");
+    assert_eq!(fixture.app.get_split_footer_title(), "Check Bo's share");
+    assert_eq!(
+        fixture.app.get_split_footer_detail(),
+        "Uncheck Bo to exclude them."
+    );
+    assert!(!fixture.app.get_save_enabled());
+    assert_label(&fixture.app, "Uncheck Bo to exclude them.");
     fixture
         .app
         .invoke_custom_share_changed(bo_text.clone().into(), "".into());
+    assert!(fixture.app.get_save_enabled());
 
-    // remainder → custom keeps the rows; remainder → equal picks every row.
+    // Over-total fixed amounts are invalid math: Save stays disabled and a
+    // direct SubmitExpense persists nothing.
+    fixture
+        .app
+        .invoke_custom_share_changed(ana_text.clone().into(), "20".into());
+    assert_eq!(fixture.app.get_split_footer_title(), "8.00 EUR over");
+    assert_eq!(
+        fixture.app.get_split_footer_detail(),
+        "Reduce the fixed amounts to fit 12.00 EUR."
+    );
+    assert!(!fixture.app.get_save_enabled());
+    fixture.dispatch(Event::SubmitExpense);
+    assert_eq!(fixture.app.get_page(), "editor");
+    assert!(
+        fixture
+            .core
+            .borrow()
+            .view()
+            .group
+            .as_ref()
+            .is_some_and(|group| group.expenses.is_empty()),
+        "invalid math persists nothing"
+    );
+    fixture
+        .app
+        .invoke_custom_share_changed(ana_text.clone().into(), "6".into());
+    assert!(fixture.app.get_save_enabled());
+}
+
+// ---------------------------------------------------------------------------
+// Split editor shell acceptance tests (reviewed two-tab + leftover-switch
+// behavior), driven through the real wiring with clicks and invokers.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn shell_split_screen_openers_and_focus_return() {
+    i_slint_backend_testing::init_no_event_loop();
+    let fixture = ShellFixture::new("split-openers");
+    fixture.open_editor();
+    fixture.wire();
+    fixture
+        .app
+        .window()
+        .set_size(slint::LogicalSize::new(800.0, 1400.0));
+
+    // The mode chip opens the screen; Done returns focus to the chip.
+    click(&button(&fixture.app, "and split equally"));
+    assert!(fixture.app.get_split_screen_open());
+    assert_eq!(fixture.app.get_split_screen_opener(), "mode");
+    assert_eq!(fixture.app.get_last_event(), "open_split_screen");
+    click(&button(&fixture.app, "Done"));
+    assert!(!fixture.app.get_split_screen_open());
+    assert_eq!(fixture.app.get_focus_target(), "mode");
+
+    // Move to an advanced choice so the form renders the summary card.
+    click(&button(&fixture.app, "and split equally"));
+    click(&button(&fixture.app, "Custom"));
+    click(&button(&fixture.app, "Done"));
+    assert_eq!(fixture.app.get_split_mode(), "remainder");
+    assert_eq!(
+        fixture.app.get_split_mode_button_label(),
+        "and split custom"
+    );
+
+    // The summary card opens the screen; Back returns focus to the card.
+    let card = button(
+        &fixture.app,
+        "2 people · Fully assigned. Ana 6.00 · Bo 6.00 EUR. Open the split screen",
+    );
+    click(&card);
+    assert!(fixture.app.get_split_screen_open());
+    assert_eq!(fixture.app.get_split_screen_opener(), "split-summary");
+    assert_eq!(fixture.app.get_last_event(), "open_split_screen");
+    click(&button(&fixture.app, "Back"));
+    assert!(!fixture.app.get_split_screen_open());
+    assert_eq!(fixture.app.get_last_event(), "split_screen_cancelled");
+    assert_eq!(fixture.app.get_focus_target(), "split-summary");
+
+    // Done from the card-opener returns focus to the card as well.
+    click(&button(
+        &fixture.app,
+        "2 people · Fully assigned. Ana 6.00 · Bo 6.00 EUR. Open the split screen",
+    ));
+    assert_eq!(fixture.app.get_split_screen_opener(), "split-summary");
+    click(&button(&fixture.app, "Done"));
+    assert!(!fixture.app.get_split_screen_open());
+    assert_eq!(fixture.app.get_focus_target(), "split-summary");
+
+    // The chip still opens the screen in advanced mode; Back returns there.
+    click(&button(&fixture.app, "and split custom"));
+    assert_eq!(fixture.app.get_split_screen_opener(), "mode");
+    click(&button(&fixture.app, "Back"));
+    assert!(!fixture.app.get_split_screen_open());
+    assert_eq!(fixture.app.get_focus_target(), "mode");
+}
+
+#[test]
+fn shell_custom_tab_and_switch_keep_per_choice_text() {
+    i_slint_backend_testing::init_no_event_loop();
+    let fixture = ShellFixture::new("split-switch");
+    fixture.open_editor();
+    fixture.wire();
+    fixture
+        .app
+        .window()
+        .set_size(slint::LogicalSize::new(800.0, 1400.0));
+    let ana = member_id(&fixture.core, "Ana");
+    let bo = member_id(&fixture.core, "Bo");
+    let ana_text = ana.to_string();
+    let bo_text = bo.to_string();
+
+    // The Custom tab from Equal opens the switch-ON choice (remainder by
+    // default) with Auto rows materialized.
+    click(&button(&fixture.app, "and split equally"));
+    click(&button(&fixture.app, "Custom"));
+    assert_eq!(fixture.app.get_split_mode(), "remainder");
+    assert!(fixture.app.get_split_switch_on());
+    assert_eq!(
+        switch(&fixture.app, "Split leftover equally").accessible_checked(),
+        Some(true)
+    );
+    assert_eq!(split_row(&fixture.app, &ana_text).input, "");
+    assert_eq!(split_row(&fixture.app, &bo_text).input, "");
+
+    // Type in the remainder choice, then flip the switch to Custom: the
+    // fixed amount copies verbatim, the Auto row materializes as 1/N.
+    fixture
+        .app
+        .invoke_custom_share_changed(ana_text.clone().into(), "6".into());
+    click(&switch(&fixture.app, "Split leftover equally"));
+    assert_eq!(fixture.app.get_split_mode(), "custom");
+    assert!(!fixture.app.get_split_switch_on());
+    assert_eq!(
+        switch(&fixture.app, "Split leftover equally").accessible_checked(),
+        Some(false)
+    );
+    assert_eq!(fixture.app.get_split_custom_tab_target(), "custom");
+    assert_eq!(split_row(&fixture.app, &ana_text).input, "6");
+    assert_eq!(split_row(&fixture.app, &bo_text).input, "1/1");
+    assert_eq!(split_row(&fixture.app, &bo_text).field_label, "Share");
+
+    // Type in the custom choice, then switch back: each choice keeps its
+    // OWN text — remainder still has Ana 6 + Auto, not the custom edit.
+    fixture
+        .app
+        .invoke_custom_share_changed(bo_text.clone().into(), "1/2".into());
+    assert_eq!(fixture.app.get_split_footer_title(), "3.00 EUR unassigned");
+    assert!(!fixture.app.get_save_enabled());
+    click(&switch(&fixture.app, "Split leftover equally"));
+    assert_eq!(fixture.app.get_split_mode(), "remainder");
+    assert_eq!(split_row(&fixture.app, &ana_text).input, "6");
+    assert_eq!(split_row(&fixture.app, &bo_text).input, "");
+    assert_eq!(
+        fixture.app.get_split_footer_title(),
+        "6.00 EUR left after fixed shares"
+    );
+    assert!(fixture.app.get_save_enabled());
+
+    // And forward again: the custom text (6 + 1/2) is restored exactly.
+    click(&switch(&fixture.app, "Split leftover equally"));
+    assert_eq!(fixture.app.get_split_mode(), "custom");
+    assert_eq!(split_row(&fixture.app, &ana_text).input, "6");
+    assert_eq!(split_row(&fixture.app, &bo_text).input, "1/2");
+    assert_eq!(fixture.app.get_split_footer_title(), "3.00 EUR unassigned");
+    assert!(!fixture.app.get_save_enabled());
+}
+
+#[test]
+fn shell_split_screen_back_restores_text_done_keeps_invalid() {
+    i_slint_backend_testing::init_no_event_loop();
+    let fixture = ShellFixture::new("split-back-restores");
+    fixture.open_editor();
+    fixture.wire();
+    fixture
+        .app
+        .window()
+        .set_size(slint::LogicalSize::new(800.0, 1400.0));
+    let ana = member_id(&fixture.core, "Ana");
+    let ana_text = ana.to_string();
+
+    fn core_input(core: &SharedCore, id: Uuid) -> String {
+        core.borrow()
+            .view()
+            .editor
+            .split_rows
+            .iter()
+            .find(|row| row.member_id == id)
+            .unwrap()
+            .input
+            .clone()
+    }
+
+    // Enter the remainder choice and keep it with Done.
+    click(&button(&fixture.app, "and split equally"));
+    click(&button(&fixture.app, "Custom"));
+    click(&button(&fixture.app, "Done"));
+    assert_eq!(fixture.app.get_split_mode(), "remainder");
+
+    // A same-mode text edit is live; Back restores the displayed text (the
+    // cancel path forces a raw refresh, not just the core draft).
+    click(&button(&fixture.app, "and split custom"));
+    fixture
+        .app
+        .invoke_custom_share_changed(ana_text.clone().into(), "abc".into());
+    assert_eq!(core_input(&fixture.core, ana), "abc");
+    assert_eq!(split_row(&fixture.app, &ana_text).input, "abc");
+    assert_eq!(fixture.app.get_split_footer_title(), "Check Ana's share");
+    assert!(!fixture.app.get_save_enabled());
+    click(&button(&fixture.app, "Back"));
+    assert!(!fixture.app.get_split_screen_open());
+    assert_eq!(core_input(&fixture.core, ana), "");
+    assert_eq!(
+        split_row(&fixture.app, &ana_text).input,
+        "",
+        "Back restores the displayed raw text, not only the core draft"
+    );
+    assert_eq!(fixture.app.get_split_mode(), "remainder");
+    assert!(fixture.app.get_save_enabled());
+
+    // Done keeps the draft even when the raw text is invalid.
+    click(&button(&fixture.app, "and split custom"));
+    fixture
+        .app
+        .invoke_custom_share_changed(ana_text.clone().into(), "abc".into());
+    click(&button(&fixture.app, "Done"));
+    assert!(!fixture.app.get_split_screen_open());
+    assert_eq!(core_input(&fixture.core, ana), "abc");
+    assert_eq!(split_row(&fixture.app, &ana_text).input, "abc");
+    assert!(!fixture.app.get_save_enabled());
+    assert_eq!(
+        fixture.app.get_split_form_summary_title(),
+        "Check Ana's share"
+    );
+
+    // Clean up: clear the invalid text so the draft is valid again.
+    click(&button(&fixture.app, "and split custom"));
+    fixture
+        .app
+        .invoke_custom_share_changed(ana_text.clone().into(), "".into());
+    click(&button(&fixture.app, "Done"));
+    assert!(fixture.app.get_save_enabled());
+}
+
+#[test]
+fn shell_split_footer_copy_covers_over_nothing_left_unassigned_assigned() {
+    i_slint_backend_testing::init_no_event_loop();
+    let fixture = ShellFixture::new("split-footer");
+    fixture.open_editor();
+    fixture.wire();
+    fixture
+        .app
+        .window()
+        .set_size(slint::LogicalSize::new(800.0, 1400.0));
+    let ana = member_id(&fixture.core, "Ana");
+    let bo = member_id(&fixture.core, "Bo");
+    let ana_text = ana.to_string();
+    let bo_text = bo.to_string();
+
+    fixture.dispatch(Event::SetDraftAmount("100".to_string()));
+    // Equal baseline: per-person footer.
+    assert_eq!(fixture.app.get_split_footer_title(), "50.00 EUR each");
+    assert_eq!(fixture.app.get_split_footer_detail(), "2 people included");
+    assert!(fixture.app.get_split_footer_ok());
+
+    click(&button(&fixture.app, "and split equally"));
+    assert_label(&fixture.app, "50.00 EUR each");
+    assert_label(&fixture.app, "2 people included");
+
+    // Custom tab → remainder with two Auto rows: the total shares equally.
+    click(&button(&fixture.app, "Custom"));
+    assert_eq!(
+        fixture.app.get_split_footer_title(),
+        "100.00 EUR shared equally"
+    );
+    assert_eq!(
+        fixture.app.get_split_footer_detail(),
+        "2 people · 50.00 EUR each"
+    );
+
+    // Over-total fixed amount.
+    fixture
+        .app
+        .invoke_custom_share_changed(ana_text.clone().into(), "150".into());
+    assert_eq!(fixture.app.get_split_footer_title(), "50.00 EUR over");
+    assert_eq!(
+        fixture.app.get_split_footer_detail(),
+        "Reduce the fixed amounts to fit 100.00 EUR."
+    );
+    assert!(!fixture.app.get_split_footer_ok());
+    assert!(!fixture.app.get_save_enabled());
+    assert_label(&fixture.app, "50.00 EUR over");
+
+    // Fixed amount exactly covering the total while an Auto row remains.
+    fixture
+        .app
+        .invoke_custom_share_changed(ana_text.clone().into(), "100".into());
+    assert_eq!(
+        fixture.app.get_split_footer_title(),
+        "Nothing left to share"
+    );
+    assert_eq!(
+        fixture.app.get_split_footer_detail(),
+        "Reduce a fixed amount or exclude the others."
+    );
+    assert!(!fixture.app.get_save_enabled());
+
+    // Valid remainder: fixed deduction plus one Auto.
+    fixture
+        .app
+        .invoke_custom_share_changed(ana_text.clone().into(), "20".into());
+    assert_eq!(
+        fixture.app.get_split_footer_title(),
+        "80.00 EUR left after fixed shares"
+    );
+    assert_eq!(fixture.app.get_split_footer_detail(), "Bo · 80.00 EUR");
+    assert!(fixture.app.get_save_enabled());
+
+    // Fixed-only with a remainder left: unassigned copy (remainder mode).
+    fixture
+        .app
+        .invoke_participant_toggled(bo_text.clone().into(), false);
+    assert_eq!(fixture.app.get_split_footer_title(), "80.00 EUR unassigned");
+    assert_eq!(
+        fixture.app.get_split_footer_detail(),
+        "Clear a field to split the rest automatically."
+    );
+    assert!(!fixture.app.get_save_enabled());
+    fixture
+        .app
+        .invoke_participant_toggled(bo_text.clone().into(), true);
+
+    // Fully assigned: exact fixed amounts in the custom choice.
+    click(&switch(&fixture.app, "Split leftover equally"));
+    assert_eq!(fixture.app.get_split_mode(), "custom");
+    fixture
+        .app
+        .invoke_custom_share_changed(bo_text.clone().into(), "80".into());
+    assert_eq!(fixture.app.get_split_footer_title(), "Fully assigned");
+    assert_eq!(
+        fixture.app.get_split_footer_detail(),
+        "100.00 EUR across 2 people"
+    );
+    assert!(fixture.app.get_split_footer_ok());
+    assert!(fixture.app.get_save_enabled());
+    assert_label(&fixture.app, "Fully assigned");
+
+    // Back to Equal: the equal choice kept its own memory all along.
+    click(&button(&fixture.app, "Equally"));
+    assert_eq!(fixture.app.get_split_mode(), "equal");
+    assert_eq!(fixture.app.get_split_footer_title(), "50.00 EUR each");
+    assert_eq!(fixture.app.get_split_footer_detail(), "2 people included");
+    assert_eq!(fixture.app.get_split_transition_notice(), "");
+    click(&button(&fixture.app, "Done"));
+}
+
+#[test]
+fn shell_stale_member_row_remove_repairs_and_back_restores() {
+    i_slint_backend_testing::init_no_event_loop();
+    let fixture = ShellFixture::new("split-stale");
+    fixture.open_editor();
+    fixture.wire();
+    fixture
+        .app
+        .window()
+        .set_size(slint::LogicalSize::new(800.0, 1400.0));
+    let ana = member_id(&fixture.core, "Ana");
+    let bo = member_id(&fixture.core, "Bo");
+    let ana_text = ana.to_string();
+    let group = fixture.current_group();
+
+    // Enter remainder with a fixed 6 for Ana and keep it with Done.
+    click(&button(&fixture.app, "and split equally"));
+    click(&button(&fixture.app, "Custom"));
+    fixture
+        .app
+        .invoke_custom_share_changed(ana_text.clone().into(), "6".into());
+    click(&button(&fixture.app, "Done"));
+    assert!(fixture.app.get_save_enabled());
+
+    // Removing Bo from the group leaves his UUID in the draft's choices:
+    // every visited choice projects an impact and Save is blocked.
+    fixture.dispatch(Event::RemoveMember {
+        group_id: group,
+        member_id: bo,
+    });
+    assert!(!fixture.app.get_save_enabled());
+    assert_eq!(
+        fixture.app.get_editor_error(),
+        "Bo is no longer in this group. Review the split before saving."
+    );
+    assert_eq!(fixture.app.get_split_footer_title(), "Bo left this group");
+    assert_eq!(
+        fixture.core.borrow().view().editor.draft_impacts.len(),
+        2,
+        "the equal and remainder choices both hold a stale Bo row"
+    );
+
+    // The split screen shows the stale row with its warning and Remove
+    // button instead of a checkbox.
+    click(&button(&fixture.app, "and split custom"));
+    assert!(fixture.app.get_split_screen_open());
+    assert_label(&fixture.app, "No longer in this group");
+    assert_label(&fixture.app, "Previous share · 6.00 EUR");
+    assert_label(&fixture.app, "Bo left this group");
+    assert_label(
+        &fixture.app,
+        "Remove Bo from the split and review the shares.",
+    );
+    assert_label(
+        &fixture.app,
+        "Remove stale rows and review the split before saving.",
+    );
+    assert!(
+        ElementQuery::from_root(&fixture.app)
+            .match_accessible_role(AccessibleRole::Checkbox)
+            .match_predicate(|element| {
+                element
+                    .accessible_label()
+                    .is_some_and(|label| label.starts_with("Bo"))
+            })
+            .find_first()
+            .is_none(),
+        "a stale row renders no checkbox"
+    );
+
+    // The explicit Remove repairs every choice at once.
+    click(&button(&fixture.app, "Remove Bo from the split."));
+    assert!(
+        fixture.core.borrow().view().editor.draft_impacts.is_empty(),
+        "RemoveDraftCustomRow repairs all choices"
+    );
+    assert_eq!(fixture.app.get_split_footer_title(), "6.00 EUR unassigned");
+    assert!(
+        ElementHandle::find_by_accessible_label(&fixture.app, "No longer in this group")
+            .next()
+            .is_none()
+    );
+
+    // Back restores the visit snapshot — the warning comes back.
+    click(&button(&fixture.app, "Back"));
+    assert!(!fixture.app.get_split_screen_open());
+    assert_eq!(fixture.app.get_split_footer_title(), "Bo left this group");
+    assert!(
+        !fixture.core.borrow().view().editor.draft_impacts.is_empty(),
+        "Back restores the stale snapshot"
+    );
+
+    // Reopen, remove again and keep the repair with Done.
+    click(&button(&fixture.app, "and split custom"));
+    click(&button(&fixture.app, "Remove Bo from the split."));
+    click(&button(&fixture.app, "Done"));
+    assert!(!fixture.app.get_split_screen_open());
+    assert!(fixture.core.borrow().view().editor.draft_impacts.is_empty());
+    assert_eq!(fixture.app.get_split_footer_title(), "6.00 EUR unassigned");
+
+    // With the stale row gone the draft can be made valid and saved.
+    click(&button(&fixture.app, "and split custom"));
+    fixture
+        .app
+        .invoke_custom_share_changed(ana_text.clone().into(), "".into());
+    assert_eq!(
+        fixture.app.get_split_footer_title(),
+        "12.00 EUR shared equally"
+    );
+    assert_eq!(fixture.app.get_split_footer_detail(), "Ana · 12.00 EUR");
+    assert!(fixture.app.get_save_enabled());
+    click(&button(&fixture.app, "Done"));
+    click(&button(&fixture.app, "Save"));
+    assert_eq!(fixture.app.get_page(), "home");
+    assert_eq!(
+        fixture
+            .core
+            .borrow()
+            .view()
+            .group
+            .as_ref()
+            .map(|group| group.expenses.len()),
+        Some(1)
+    );
+}
+
+#[test]
+fn shell_save_disabled_on_invalid_math_enabled_when_valid() {
+    i_slint_backend_testing::init_no_event_loop();
+    let fixture = ShellFixture::new("split-save-gate");
+    fixture.open_editor();
+    fixture.wire();
+    let ana = member_id(&fixture.core, "Ana");
+    let bo = member_id(&fixture.core, "Bo");
+    let ana_text = ana.to_string();
+    let bo_text = bo.to_string();
+
+    fn expense_count(core: &SharedCore) -> usize {
+        core.borrow()
+            .view()
+            .group
+            .as_ref()
+            .map(|group| group.expenses.len())
+            .unwrap_or(0)
+    }
+
+    // Valid equal draft: Save enabled.
+    assert!(fixture.app.get_save_enabled());
+
+    // Empty selection: footer copy, warning and Save disabled; a direct
+    // SubmitExpense persists nothing.
+    fixture
+        .app
+        .invoke_participant_toggled(ana_text.clone().into(), false);
+    fixture
+        .app
+        .invoke_participant_toggled(bo_text.clone().into(), false);
+    assert_eq!(
+        fixture.app.get_split_footer_title(),
+        "Select at least one person."
+    );
+    assert!(fixture.app.get_empty_split());
+    assert_eq!(
+        fixture.app.get_save_hint(),
+        "Select at least one participant."
+    );
+    assert!(!fixture.app.get_save_enabled());
+    fixture.dispatch(Event::SubmitExpense);
+    assert_eq!(fixture.app.get_page(), "editor");
+    assert_eq!(expense_count(&fixture.core), 0);
+
+    // One participant again: valid.
+    fixture
+        .app
+        .invoke_participant_toggled(ana_text.clone().into(), true);
+    assert_eq!(fixture.app.get_split_footer_title(), "12.00 EUR each");
+    assert_eq!(fixture.app.get_split_footer_detail(), "1 person included");
+    assert!(fixture.app.get_save_enabled());
+
+    // Custom first visit materializes 1/1 for the only checked member.
     fixture.app.invoke_change_mode("custom".into());
-    assert_eq!(share_input(&fixture.app, &ana_text), "6");
-    assert_eq!(share_input(&fixture.app, &bo_text), "");
-    fixture.app.invoke_change_mode("remainder".into());
-    fixture.app.invoke_change_mode("equal".into());
-    assert!(participant_checked(&fixture.app, &ana_text));
+    assert_eq!(split_row(&fixture.app, &ana_text).input, "1/1");
+    assert_eq!(fixture.app.get_split_footer_title(), "Fully assigned");
+    assert!(fixture.app.get_save_enabled());
+
+    // Invalid raw text disables Save and a direct SubmitExpense persists
+    // nothing.
+    fixture
+        .app
+        .invoke_custom_share_changed(ana_text.clone().into(), "abc".into());
+    assert_eq!(fixture.app.get_split_footer_title(), "Check Ana's share");
+    assert!(!fixture.app.get_save_enabled());
+    fixture.dispatch(Event::SubmitExpense);
+    assert_eq!(fixture.app.get_page(), "editor");
+    assert_eq!(expense_count(&fixture.core), 0);
+
+    // An exact fixed amount is fully assigned: Save enabled and the submit
+    // persists.
+    fixture
+        .app
+        .invoke_custom_share_changed(ana_text.clone().into(), "12".into());
+    assert_eq!(fixture.app.get_split_footer_title(), "Fully assigned");
+    assert_eq!(
+        fixture.app.get_split_footer_detail(),
+        "12.00 EUR across 1 person"
+    );
+    assert!(fixture.app.get_save_enabled());
+    fixture.dispatch(Event::SubmitExpense);
+    assert_eq!(fixture.app.get_page(), "home");
+    assert_eq!(expense_count(&fixture.core), 1);
+}
+
+#[test]
+fn shell_hardware_back_restores_split_visit_snapshot() {
+    i_slint_backend_testing::init_no_event_loop();
+    let fixture = ShellFixture::new("split-hw-back");
+    fixture.open_editor();
+    fixture.wire();
+    fixture
+        .app
+        .window()
+        .set_size(slint::LogicalSize::new(800.0, 1400.0));
+    let bo = member_id(&fixture.core, "Bo");
+    let bo_text = bo.to_string();
+    click(&button(&fixture.app, "and split equally"));
+    assert!(fixture.app.get_split_screen_open());
+    // Live edit during the visit: exclude Bo.
+    fixture
+        .app
+        .invoke_participant_toggled(bo_text.clone().into(), false);
+    assert!(!participant_checked(&fixture.app, &bo_text));
+    // Platform Back / Escape routes through the split-screen close path:
+    // the visit is discarded and the snapshot restored, exactly once.
+    fixture.app.invoke_back_pressed();
+    assert!(!fixture.app.get_split_screen_open());
+    assert_eq!(fixture.app.get_last_event(), "split_screen_cancelled");
+    assert_eq!(fixture.app.get_page(), "editor");
     assert!(participant_checked(&fixture.app, &bo_text));
+    assert_eq!(fixture.core.borrow().view().editor.amount_text, "12");
+    // Back again (screen closed) leaves the editor as usual.
+    fixture.app.invoke_back_pressed();
+    assert_eq!(fixture.app.get_page(), "home");
 }

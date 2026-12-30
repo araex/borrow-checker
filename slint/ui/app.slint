@@ -3,7 +3,7 @@ import {
     ActivityItem, BalanceItem, ChoiceItem, CustomShareItem, DisputeItem,
     EntityItem, ExpenseItem, HeaderLineItem, ImportMapRow, LedgerItem, NewGroupParticipantItem,
     ParticipantItem, SettlementPlanErrorItem, SettlementTransferItem, SettingsMemberItem,
-    StagedPersonItem
+    SplitRowItem, StagedPersonItem
 } from "model.slint";
 
 // Focus rings are a keyboard affordance: they appear once the user navigates or
@@ -748,6 +748,7 @@ component TextField inherits Rectangle {
     in property <string> label;
     in property <string> icon;
     in property <string> prefix;
+    in property <string> placeholder;
     in property <InputType> input-type: InputType.text;
     in property <bool> big: false;
     in property <bool> autofocus: false;
@@ -841,6 +842,15 @@ component TextField inherits Rectangle {
                 horizontal-stretch: 1;
                 clip: true;
                 min-width: 0px;
+                Text {
+                    text: root.placeholder;
+                    visible: root.placeholder != "" && root.value == "";
+                    color: Colors.muted;
+                    font-size: root.big ? 30px : 16px;
+                    vertical-alignment: center;
+                    width: parent.width;
+                    accessible-role: none;
+                }
                 editor := TextInput {
                     enabled: root.enabled;
                     text <=> root.value;
@@ -1760,25 +1770,25 @@ component BottomSheet inherits Rectangle {
     }
 }
 
-// Full-screen split editor. Opens from the expense form's split chip or its
-// Custom/Remainder pills; edits apply to the draft live — Done keeps them,
-// Back restores the snapshot core took when the screen opened. Hallmark
-// app-screen guidance applied within the project's locked design system:
-// the project's own top bar, one filled primary (Done), the accent only for
-// the current selection and state, sentence-case untracked copy, 48dp touch
-// targets, focus rings, and impact text so state is never color alone.
+// Full-screen split editor. Two tabs (Equally / Custom) plus the "Split
+// leftover equally" switch select between the three stored choices; each
+// choice keeps its own memory (core SplitChoicesDraft). Edits apply to the
+// draft live — Done keeps them, Back restores the snapshot core took when
+// the screen opened. The two-line result stays pinned outside the scrolling
+// rows, above the keyboard and safe area.
 component SplitScreen inherits Rectangle {
     in property <string> mode: "equal";
-    in property <[ParticipantItem]> members: [];
-    in property <[CustomShareItem]> custom-shares: [];
-    in property <string> context-line: "";
-    in property <string> each-text: "";
-    in property <bool> equal-preview-visible: false;
-    in property <string> remainder-text: "";
-    in property <bool> remainder-ok: false;
-    in property <string> custom-hint: "";
-    in property <string> save-hint: "";
-    in property <bool> can-save: false;
+    in property <[SplitRowItem]> rows: [];
+    in property <string> context-description: "";
+    in property <string> context-total: "";
+    in property <string> custom-tab-target: "remainder";
+    in property <bool> switch-visible: false;
+    in property <bool> switch-on: false;
+    in property <string> hint: "";
+    in property <string> transition-notice: "";
+    in property <string> footer-title: "";
+    in property <string> footer-detail: "";
+    in property <bool> footer-ok: false;
     in property <bool> write-locked: false;
     in property <length> keyboard-height: 0px;
     in property <length> safe-left: 0px;
@@ -1799,188 +1809,293 @@ component SplitScreen inherits Rectangle {
     accessible-role: groupbox;
     accessible-label: "Split";
 
-    // Top bar: the project's own shell (AppBar pattern), one filled primary.
-    HorizontalLayout {
+    VerticalLayout {
         x: root.safe-left;
         y: root.safe-top;
         width: root.width - root.safe-left - root.safe-right;
-        height: 64px;
+        height: root.height - root.safe-top - max(root.safe-bottom, root.keyboard-height);
         padding-left: Metrics.s1;
         padding-right: Metrics.s1;
         spacing: Metrics.s2;
-        Btn {
-            leading-icon: "back";
-            width: Metrics.touch;
-            horizontal-stretch: 0;
-            accessible-label: "Back";
-            focus-id: "split-back";
-            requested-focus-id: root.requested-focus-id;
-            focus-generation: root.focus-generation;
-            clicked => { root.back-clicked(); }
-        }
-        split-heading := FocusScope {
-            horizontal-stretch: 1;
-            init => { self.focus(); }
-            Heading {
-                text: "Split";
-                width: parent.width;
-                vertical-alignment: center;
-                accessible-label: "Split";
-            }
-        }
-        Btn {
-            text: "Done";
-            filled: true;
-            enabled: !root.write-locked;
-            width: 72px;
-            horizontal-stretch: 0;
-            focus-id: "split-done";
-            requested-focus-id: root.requested-focus-id;
-            focus-generation: root.focus-generation;
-            clicked => { root.done-clicked(); }
-        }
-    }
 
-    split-scroll := Flickable {
-        x: root.safe-left;
-        y: root.safe-top + 64px;
-        width: root.width - root.safe-left - root.safe-right;
-        height: root.height - self.y - max(root.safe-bottom, root.keyboard-height);
-        content-width: self.width;
-        content-height: split-body.preferred-height + Metrics.s8;
-        content-y <=> root.scroll-offset;
-        split-body := VerticalLayout {
-            x: (split-scroll.width - self.width) / 2;
-            y: Metrics.s4;
-            width: min(600px, split-scroll.width - 32px);
-            height: self.preferred-height;
-            spacing: Metrics.s4;
-            if root.context-line != "": Small {
-                text: root.context-line;
-                accessible-label: root.context-line;
+        // Top bar: the project's own shell (AppBar pattern), one filled primary.
+        HorizontalLayout {
+            height: 64px;
+            spacing: Metrics.s2;
+            Btn {
+                leading-icon: "back";
+                width: Metrics.touch;
+                horizontal-stretch: 0;
+                accessible-label: "Back";
+                focus-id: "split-back";
+                requested-focus-id: root.requested-focus-id;
+                focus-generation: root.focus-generation;
+                clicked => { root.back-clicked(); }
             }
-            SegmentedControl {
-                segments: ["Equally", "Custom", "Remainder"];
-                selected: root.mode == "equal" ? 0 : root.mode == "custom" ? 1 : 2;
-                tab-selected(index) => {
-                    root.mode-picked(index == 0 ? "equal" : index == 1 ? "custom" : "remainder");
+            split-heading := FocusScope {
+                horizontal-stretch: 1;
+                init => { self.focus(); }
+                Heading {
+                    text: "Split";
+                    width: parent.width;
+                    vertical-alignment: center;
+                    accessible-label: "Split";
                 }
             }
-            if root.mode == "equal": VerticalLayout {
-                spacing: Metrics.s2;
-                accessible-role: groupbox;
-                accessible-label: "Split equally";
-                for participant in root.members: VerticalLayout {
-                    spacing: Metrics.s1;
+            Btn {
+                text: "Done";
+                filled: true;
+                enabled: !root.write-locked;
+                width: 72px;
+                horizontal-stretch: 0;
+                focus-id: "split-done";
+                requested-focus-id: root.requested-focus-id;
+                focus-generation: root.focus-generation;
+                clicked => { root.done-clicked(); }
+            }
+        }
+
+        split-scroll := Flickable {
+            vertical-stretch: 1;
+            content-width: self.width;
+            content-height: split-body.preferred-height + Metrics.s8;
+            content-y <=> root.scroll-offset;
+            split-body := VerticalLayout {
+                x: (split-scroll.width - self.width) / 2;
+                y: Metrics.s4;
+                width: min(600px, split-scroll.width - 32px);
+                height: self.preferred-height;
+                spacing: Metrics.s4;
+
+                // Description left, formatted total right.
+                HorizontalLayout {
+                    spacing: Metrics.s2;
+                    Body {
+                        text: root.context-description != "" ? root.context-description : "Expense";
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                        vertical-alignment: center;
+                        accessible-label: root.context-description;
+                    }
+                    Body {
+                        text: root.context-total;
+                        font-weight: 600;
+                        horizontal-stretch: 0;
+                        horizontal-alignment: right;
+                        vertical-alignment: center;
+                        accessible-label: root.context-total;
+                    }
+                }
+
+                SegmentedControl {
+                    segments: ["Equally", "Custom"];
+                    selected: root.mode == "equal" ? 0 : 1;
+                    tab-selected(index) => {
+                        // The Custom tab opens the last advanced choice; a tap
+                        // on the already-selected tab is a core-side no-op.
+                        root.mode-picked(index == 0 ? "equal" : root.custom-tab-target);
+                    }
+                }
+
+                if root.switch-visible: HorizontalLayout {
+                    spacing: Metrics.s2;
+                    min-height: Metrics.touch;
+                    Body {
+                        text: "Split leftover equally";
+                        horizontal-stretch: 1;
+                        vertical-alignment: center;
+                        accessible-label: "Split leftover equally";
+                    }
                     Target {
-                        background: Colors.card;
-                        border-color: !participant.valid ? Colors.negative : participant.checked ? Colors.positive : Colors.outline;
-                        border-width: 1px;
-                        border-radius: Metrics.radius-card;
+                        width: 52px;
+                        horizontal-stretch: 0;
                         enabled: !root.write-locked;
-                        accessible-label: participant.accessible_label;
-                        accessible-description: participant.impact;
+                        accessible-role: switch;
+                        accessible-label: "Split leftover equally";
                         accessible-checkable: true;
-                        accessible-checked: participant.checked;
-                        clicked => {
-                            participant.checked = !participant.checked;
-                            root.participant-toggled(participant.id, participant.checked);
-                        }
-                        HorizontalLayout {
-                            padding: Metrics.s3;
-                            spacing: Metrics.s3;
-                            Avatar {
-                                name: participant.name;
-                                initial: participant.initial;
-                                avatar-color: participant.avatar_color;
-                            }
-                            Body {
-                                text: participant.name;
-                                horizontal-stretch: 1;
-                                overflow: elide;
-                                accessible-label: participant.name;
-                            }
+                        accessible-checked: root.switch-on;
+                        focus-id: "split-switch";
+                        requested-focus-id: root.requested-focus-id;
+                        focus-generation: root.focus-generation;
+                        clicked => { root.mode-picked(root.switch-on ? "custom" : "remainder"); }
+                        Rectangle {
+                            width: 44px;
+                            height: 26px;
+                            border-radius: 13px;
+                            background: root.switch-on ? Colors.positive : Colors.outline;
+                            x: (parent.width - self.width) / 2;
+                            y: (parent.height - self.height) / 2;
                             Rectangle {
-                                width: 24px;
-                                height: 24px;
-                                horizontal-stretch: 0;
-                                vertical-stretch: 0;
-                                Icon {
-                                    kind: "check";
-                                    color: participant.valid ? Colors.positive : Colors.error;
-                                    visible: participant.checked;
-                                    width: 14px;
-                                    height: 14px;
-                                    x: (parent.width - self.width) / 2;
-                                    y: (parent.height - self.height) / 2;
+                                width: 20px;
+                                height: 20px;
+                                border-radius: 10px;
+                                background: Colors.ink;
+                                x: root.switch-on ? parent.width - self.width - 3px : 3px;
+                                y: 3px;
+                            }
+                        }
+                    }
+                }
+
+                if root.hint != "": Small {
+                    text: root.hint;
+                    accessible-label: root.hint;
+                }
+
+                if root.transition-notice != "": Small {
+                    text: root.transition-notice;
+                    color: Colors.ink;
+                    accessible-label: root.transition-notice;
+                    accessible-live-region: AccessibleLiveness.polite;
+                }
+
+                VerticalLayout {
+                    spacing: Metrics.s2;
+                    accessible-role: groupbox;
+                    accessible-label: "Participants";
+                    for row in root.rows: VerticalLayout {
+                        spacing: Metrics.s1;
+                        if row.valid: HorizontalLayout {
+                            spacing: Metrics.s3;
+                            min-height: Metrics.touch;
+                            // The whole identity area is the checkbox target.
+                            Target {
+                                horizontal-stretch: 1;
+                                enabled: !root.write-locked;
+                                accessible-role: checkbox;
+                                accessible-label: row.accessible_label;
+                                accessible-checkable: true;
+                                accessible-checked: row.included;
+                                focus-id: "split-row-" + row.entity_id;
+                                requested-focus-id: root.requested-focus-id;
+                                focus-generation: root.focus-generation;
+                                clicked => { root.participant-toggled(row.entity_id, !row.included); }
+                                HorizontalLayout {
+                                    spacing: Metrics.s3;
+                                    padding: Metrics.s2;
+                                    Rectangle {
+                                        width: 24px;
+                                        height: 24px;
+                                        border-radius: 6px;
+                                        border-width: 2px;
+                                        border-color: row.included ? Colors.positive : Colors.outline;
+                                        background: row.included ? Colors.positive : Colors.card;
+                                        vertical-stretch: 0;
+                                        horizontal-stretch: 0;
+                                        if row.included: Icon {
+                                            kind: "check";
+                                            color: Colors.on-positive;
+                                            width: 14px;
+                                            height: 14px;
+                                            x: (parent.width - self.width) / 2;
+                                            y: (parent.height - self.height) / 2;
+                                        }
+                                    }
+                                    Avatar {
+                                        name: row.name;
+                                        initial: row.initial;
+                                        avatar-color: row.avatar_color;
+                                        vertical-stretch: 0;
+                                    }
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: Metrics.s1;
+                                        Body {
+                                            text: row.name;
+                                            overflow: elide;
+                                            accessible-label: row.name;
+                                        }
+                                        if root.mode != "equal" && row.computed_text != "": Small {
+                                            text: row.computed_text;
+                                            color: Colors.muted;
+                                            accessible-label: row.computed_text;
+                                        }
+                                        if row.error_text != "": Small {
+                                            text: row.error_text;
+                                            color: Colors.error;
+                                            accessible-label: row.error_text;
+                                            accessible-live-region: AccessibleLiveness.polite;
+                                        }
+                                    }
                                 }
                             }
-                        }
-                    }
-                    if !participant.valid: Small {
-                        text: participant.impact;
-                        color: Colors.error;
-                        accessible-label: participant.impact;
-                        accessible-live-region: AccessibleLiveness.polite;
-                    }
-                }
-                if root.equal-preview-visible: Small {
-                    text: root.each-text;
-                    color: Colors.ink;
-                    accessible-label: root.each-text;
-                }
-            }
-            if root.mode != "equal": VerticalLayout {
-                spacing: Metrics.s3;
-                accessible-role: groupbox;
-                accessible-label: root.mode == "remainder" ? "Remainder split" : "Custom split";
-                for share in root.custom-shares: VerticalLayout {
-                    spacing: Metrics.s1;
-                    HorizontalLayout {
-                        spacing: Metrics.s3;
-                        Avatar {
-                            name: share.name;
-                            initial: share.initial;
-                            avatar-color: share.avatar_color;
-                            vertical-stretch: 0;
-                        }
-                        VerticalLayout {
-                            horizontal-stretch: 1;
-                            spacing: Metrics.s1;
-                            TextField {
-                                label: share.field_label;
-                                value <=> share.input;
+                            if row.input_visible: TextField {
+                                label: row.field_label;
+                                placeholder: row.placeholder;
+                                value <=> row.input;
                                 enabled: !root.write-locked;
+                                input-type: row.field_label == "Amount" ? InputType.decimal : InputType.text;
+                                horizontal-stretch: 0;
+                                width: 148px;
                                 keyboard-height: root.keyboard-height;
                                 scroll-offset <=> root.scroll-offset;
                                 viewport-height: split-scroll.height;
                                 viewport-y: split-scroll.absolute-position.y;
-                                edited(text) => { root.custom-share-changed(share.entity_id, text); }
+                                focus-id: "split-row-input-" + row.entity_id;
+                                requested-focus-id: root.requested-focus-id;
+                                focus-generation: root.focus-generation;
+                                edited(text) => { root.custom-share-changed(row.entity_id, text); }
                             }
-                            if !share.valid: Small {
-                                text: share.impact;
-                                color: Colors.error;
-                                accessible-label: share.impact;
+                            if !row.input_visible && root.mode == "equal" && row.included && row.computed_text != "": Body {
+                                text: row.computed_text;
+                                horizontal-alignment: right;
+                                horizontal-stretch: 0;
+                                vertical-alignment: center;
+                                accessible-label: row.computed_text;
                             }
-                            if !share.valid: Btn {
-                                text: "Remove stale row";
-                                accessible-label: share.remove_label;
-                                clicked => { root.remove-custom-row(share.entity_id); }
+                        }
+                        if !row.valid: HorizontalLayout {
+                            // Stale row: the name and previous share stay
+                            // visible until an explicit repair removes them.
+                            spacing: Metrics.s3;
+                            min-height: Metrics.touch;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                spacing: Metrics.s1;
+                                Body {
+                                    text: row.name;
+                                    overflow: elide;
+                                    accessible-label: row.name;
+                                }
+                                Small {
+                                    text: "No longer in this group";
+                                    color: Colors.error;
+                                    accessible-label: "No longer in this group";
+                                }
+                                if row.previous_share_text != "": Small {
+                                    text: row.previous_share_text;
+                                    color: Colors.muted;
+                                    accessible-label: row.previous_share_text;
+                                }
+                            }
+                            Btn {
+                                text: "Remove " + row.name;
+                                enabled: !root.write-locked;
+                                horizontal-stretch: 0;
+                                accessible-label: row.remove_label;
+                                clicked => { root.remove-custom-row(row.entity_id); }
                             }
                         }
                     }
                 }
-                Small {
-                    text: root.custom-hint;
-                    accessible-label: self.text;
-                }
-                StatusLine { text: root.remainder-text; status-ok: root.remainder-ok; }
             }
-            if !root.can-save: Small {
-                text: root.save-hint;
-                color: Colors.error;
-                accessible-label: root.save-hint;
+        }
+
+        // Pinned two-line result, outside the scrolling rows.
+        Card {
+            gap: Metrics.s1;
+            vertical-stretch: 0;
+            Body {
+                text: root.footer-title;
+                font-weight: 600;
+                color: root.footer-ok ? Colors.ink : Colors.error;
+                accessible-label: root.footer-title;
                 accessible-live-region: AccessibleLiveness.polite;
+            }
+            if root.footer-detail != "": Small {
+                text: root.footer-detail;
+                color: root.footer-ok ? Colors.muted : Colors.error;
+                accessible-label: root.footer-detail;
             }
         }
     }
@@ -2268,6 +2383,20 @@ export component AppWindow inherits Window {
     in-out property <bool> remainder-ok: false;
     in-out property <bool> preview-valid: false;
     in-out property <bool> assigned-ok: false;
+    // Reviewed split editor: the active choice's rows, the pinned two-line
+    // result, the form's advanced-choice summary card, and the switch state.
+    in-out property <[SplitRowItem]> split-rows: [];
+    in-out property <string> split-context-description: "";
+    in-out property <string> split-context-total: "Set amount";
+    in-out property <string> split-custom-tab-target: "remainder";
+    in-out property <bool> split-switch-visible: false;
+    in-out property <bool> split-switch-on: false;
+    in-out property <string> split-transition-notice: "";
+    in-out property <string> split-footer-title: "";
+    in-out property <string> split-footer-detail: "";
+    in-out property <bool> split-footer-ok: false;
+    in-out property <string> split-form-summary-title: "";
+    in-out property <string> split-form-summary-detail: "";
     in-out property <length> home-scroll-offset: 0px;
     in-out property <length> new-group-scroll-offset: 0px;
     in-out property <length> settings-scroll-offset: 0px;
@@ -2388,7 +2517,14 @@ export component AppWindow inherits Window {
         if root.split-screen-open {
             root.split-screen-open = false;
             if root.split-screen-opener != "" {
-                root.request-focus(root.split-screen-opener);
+                // The advanced-choice summary card disappears when the choice
+                // changed to Equal while the screen was open; fall back to the
+                // mode chip so focus never lands nowhere.
+                if root.split-screen-opener == "split-summary" && root.split-mode == "equal" {
+                    root.request-focus("mode");
+                } else {
+                    root.request-focus(root.split-screen-opener);
+                }
             }
         }
     }
@@ -3761,8 +3897,9 @@ export component AppWindow inherits Window {
                                     spacing: Metrics.s2;
                                     Body { text: "and split"; horizontal-stretch: 0; vertical-alignment: center; }
                                     mode-button := Btn {
-                                        text: root.split-mode == "equal" ? "equally" : root.split-mode == "remainder" ? "remainder" : "custom";
-                                        trailing-icon: "caret";
+                                        // Both advanced choices read "custom".
+                                        text: root.split-mode == "equal" ? "equally" : "custom";
+                                        trailing-icon: "chevron";
                                         chip: true;
                                         horizontal-stretch: 0;
                                         accessible-label: root.split-mode-button-label;
@@ -3774,14 +3911,13 @@ export component AppWindow inherits Window {
                                 }
                             }
                         }
-                        // Member pills in every mode. Equal mode: pills toggle
-                        // membership inline, as before. Custom/Remainder: pills
-                        // show participation and open the split screen, which
-                        // hosts the share editors.
-                        VerticalLayout {
+                        // Equal mode: member pills toggle membership inline
+                        // with a single per-person preview. Advanced choices:
+                        // one tappable summary card opens the split screen.
+                        if root.split-mode == "equal": VerticalLayout {
                             spacing: Metrics.s3;
                             accessible-role: groupbox;
-                            accessible-label: root.split-mode == "equal" ? "Split equally" : root.split-mode == "remainder" ? "Remainder split" : "Custom split";
+                            accessible-label: "Split equally";
                             FlexboxLayout {
                                 flex-wrap: wrap;
                                 spacing-horizontal: Metrics.s2;
@@ -3807,15 +3943,9 @@ export component AppWindow inherits Window {
                                         requested-focus-id: root.focus-target;
                                         focus-generation: root.focus-generation;
                                         clicked => {
-                                            if root.split-mode == "equal" {
-                                                participant.checked = !participant.checked;
-                                                root.record-event("toggle_split_participant");
-                                                root.participant-toggled(participant.id, participant.checked);
-                                            } else {
-                                                root.record-event("open_split_screen");
-                                                root.show-split-screen("split-pill-" + participant.id);
-                                                root.open-split-screen();
-                                            }
+                                            participant.checked = !participant.checked;
+                                            root.record-event("toggle_split_participant");
+                                            root.participant-toggled(participant.id, participant.checked);
                                         }
                                     }
                                     if !participant.valid: Small {
@@ -3826,9 +3956,56 @@ export component AppWindow inherits Window {
                                     }
                                 }
                             }
-                            if root.split-mode == "equal" && root.equal-preview-visible: Small { text: root.split-summary; color: Colors.ink; accessible-label: root.split-summary; }
-                            if root.split-mode != "equal": StatusLine { text: root.remainder-text; status-ok: root.remainder-ok; }
-                            if root.empty-split: Small { text: root.save-hint; color: Colors.error; accessible-label: root.save-hint; }
+                            if root.equal-preview-visible: Small { text: root.split-summary; color: Colors.ink; accessible-label: root.split-summary; }
+                            if root.empty-split: Small { text: root.save-hint; color: Colors.error; accessible-label: root.save-hint; accessible-live-region: AccessibleLiveness.polite; }
+                        }
+                        if root.split-mode != "equal": Target {
+                            min-height: Metrics.touch;
+                            enabled: !root.write-locked;
+                            accessible-role: button;
+                            accessible-label: root.split-form-summary-title + ". " + root.split-form-summary-detail + ". Open the split screen";
+                            focus-id: "split-summary";
+                            requested-focus-id: root.focus-target;
+                            focus-generation: root.focus-generation;
+                            clicked => {
+                                root.record-event("open_split_screen");
+                                root.show-split-screen("split-summary");
+                                root.open-split-screen();
+                            }
+                            Rectangle {
+                                background: Colors.card;
+                                border-color: Colors.outline;
+                                border-width: 1px;
+                                border-radius: Metrics.radius-card;
+                                HorizontalLayout {
+                                    padding: Metrics.s3;
+                                    spacing: Metrics.s2;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        spacing: Metrics.s1;
+                                        Body {
+                                            text: root.split-form-summary-title;
+                                            font-weight: 600;
+                                            color: root.split-footer-ok ? Colors.ink : Colors.error;
+                                            overflow: elide;
+                                            accessible-label: root.split-form-summary-title;
+                                        }
+                                        if root.split-form-summary-detail != "": Small {
+                                            text: root.split-form-summary-detail;
+                                            color: root.split-footer-ok ? Colors.muted : Colors.error;
+                                            overflow: elide;
+                                            accessible-label: root.split-form-summary-detail;
+                                        }
+                                    }
+                                    Icon {
+                                        kind: "chevron";
+                                        color: Colors.muted;
+                                        width: 20px;
+                                        height: 20px;
+                                        vertical-stretch: 0;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -3944,16 +4121,17 @@ export component AppWindow inherits Window {
             width: root.width;
             height: root.height;
             mode: root.split-mode;
-            members: root.equal-participants;
-            custom-shares: root.custom-shares;
-            context-line: root.form-description != "" ? root.form-description + ", " + root.form-amount + " " + root.form-currency : root.form-amount + " " + root.form-currency;
-            each-text: root.split-summary;
-            equal-preview-visible: root.equal-preview-visible;
-            remainder-text: root.remainder-text;
-            remainder-ok: root.remainder-ok;
-            custom-hint: root.custom-share-hint;
-            save-hint: root.save-hint;
-            can-save: root.save-enabled;
+            rows: root.split-rows;
+            context-description: root.form-description;
+            context-total: root.split-context-total;
+            custom-tab-target: root.split-custom-tab-target;
+            switch-visible: root.split-switch-visible;
+            switch-on: root.split-switch-on;
+            hint: root.custom-share-hint;
+            transition-notice: root.split-transition-notice;
+            footer-title: root.split-footer-title;
+            footer-detail: root.split-footer-detail;
+            footer-ok: root.split-footer-ok;
             write-locked: root.write-locked;
             keyboard-height: root.keyboard-height;
             safe-left: root.safe-area-insets.left;

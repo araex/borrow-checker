@@ -8,7 +8,7 @@ use std::path::Path;
 use borrowchecker_slint::{
     ActivityItem, AppWindow, BalanceAmountItem, BalanceItem, ChoiceItem, CustomShareItem,
     DisputeItem, EntityItem, ExpenseItem, HeaderLineItem, ImportMapRow, LedgerItem,
-    NewGroupParticipantItem, ParticipantItem, SettingsMemberItem, StagedPersonItem,
+    NewGroupParticipantItem, ParticipantItem, SettingsMemberItem, SplitRowItem, StagedPersonItem,
 };
 use serde_json::Value;
 use slint::{ComponentHandle as _, Model as _, ModelRc, SharedString, VecModel};
@@ -348,6 +348,40 @@ fn custom_share(value: &Value) -> CustomShareItem {
     }
 }
 
+fn split_row(value: &Value) -> SplitRowItem {
+    let name = text(value, "name");
+    SplitRowItem {
+        entity_id: text(value, "entity_id"),
+        name: name.clone(),
+        initial: text_or(
+            value,
+            "initial",
+            name.chars().next().unwrap_or('?').to_string(),
+        ),
+        avatar_color: color(value),
+        included: if at(value, "included").is_null() {
+            true
+        } else {
+            boolean(value, "included")
+        },
+        computed_text: text(value, "computed_text"),
+        input: text(value, "input"),
+        input_visible: boolean(value, "input_visible"),
+        field_label: text(value, "field_label"),
+        placeholder: text(value, "placeholder"),
+        error_text: text(value, "error_text"),
+        valid: if at(value, "valid").is_null() {
+            true
+        } else {
+            boolean(value, "valid")
+        },
+        impact: text(value, "impact"),
+        remove_label: text(value, "remove_label"),
+        previous_share_text: text(value, "previous_share_text"),
+        accessible_label: text_or(value, "accessible_label", name.to_string()),
+    }
+}
+
 pub(super) fn fixture(name: &str) -> AppWindow {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")
@@ -446,6 +480,7 @@ pub(super) fn fixture(name: &str) -> AppWindow {
     string_property!("split-summary", set_split_summary);
     bool_property!("equal-preview-visible", set_equal_preview_visible);
     string_property!("remainder-text", set_remainder_text);
+    string_property!("custom-share-hint", set_custom_share_hint);
     string_property!("last-event", set_last_event);
     string_property!("toast", set_toast);
     string_property!("new-member-name", set_new_member_name);
@@ -763,6 +798,22 @@ pub(super) fn fixture(name: &str) -> AppWindow {
                 .collect(),
         ));
     }
+    if value.get("split-rows").is_some() {
+        app.set_split_rows(model(
+            items(&value, "split-rows").iter().map(split_row).collect(),
+        ));
+    }
+    string_property!("split-context-description", set_split_context_description);
+    string_property!("split-context-total", set_split_context_total);
+    string_property!("split-custom-tab-target", set_split_custom_tab_target);
+    bool_property!("split-switch-visible", set_split_switch_visible);
+    bool_property!("split-switch-on", set_split_switch_on);
+    string_property!("split-transition-notice", set_split_transition_notice);
+    string_property!("split-footer-title", set_split_footer_title);
+    string_property!("split-footer-detail", set_split_footer_detail);
+    bool_property!("split-footer-ok", set_split_footer_ok);
+    string_property!("split-form-summary-title", set_split_form_summary_title);
+    string_property!("split-form-summary-detail", set_split_form_summary_detail);
     if value.get("amount-field-label").is_none() {
         app.set_amount_field_label(SharedString::from("Amount"));
     }

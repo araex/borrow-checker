@@ -125,6 +125,9 @@ pub struct FormContext {
     management: HashMap<String, ManagementFormState>,
     group_id: String,
     custom_rows: Vec<String>,
+    /// Set when a close path (Back from the split screen) must force a full
+    /// raw-editor refresh even though page/mode/row IDs stayed unchanged.
+    force_raw_editor: bool,
     handled_management_outcome: Option<Uuid>,
     /// Shell-side Splitwise import error (file unreadable), shown in the
     /// import sheet alongside the core's validation errors.
@@ -154,6 +157,7 @@ impl FormContext {
             management: HashMap::new(),
             group_id: String::new(),
             custom_rows: Vec::new(),
+            force_raw_editor: false,
             handled_management_outcome: None,
             import_file_error: None,
             toast_timer: None,
@@ -433,6 +437,27 @@ fn custom_share_item(share: &borrowchecker_core::CustomShareVm) -> CustomShareIt
     }
 }
 
+fn split_row_item(row: &borrowchecker_core::SplitRowVm) -> SplitRowItem {
+    SplitRowItem {
+        entity_id: ss(row.member_id.to_string()),
+        name: ss(row.name.clone()),
+        initial: initial(&row.name),
+        avatar_color: avatar_color(row.color_index),
+        included: row.included,
+        computed_text: ss(row.computed_text.clone()),
+        input: ss(row.input.clone()),
+        input_visible: row.input_visible,
+        field_label: ss(row.field_label.clone()),
+        placeholder: ss(row.placeholder.clone()),
+        error_text: ss(row.error_text.clone()),
+        valid: row.valid,
+        impact: ss(row.impact.clone().unwrap_or_default()),
+        remove_label: ss(row.remove_label.clone()),
+        previous_share_text: ss(row.previous_share_text.clone()),
+        accessible_label: ss(row.accessible_label.clone()),
+    }
+}
+
 fn set_raw_editor(ui: &AppWindow, vm: &ViewModel) {
     let editor = &vm.editor;
     ui.set_form_description(ss(editor.description.clone()));
@@ -442,6 +467,45 @@ fn set_raw_editor(ui: &AppWindow, vm: &ViewModel) {
         .iter()
         .map(custom_share_item)
         .collect()));
+    ui.set_split_rows(mrc(editor.split_rows.iter().map(split_row_item).collect()));
+}
+
+/// Refresh the split rows' derived state (computed amounts, errors, inclusion)
+/// on every render while preserving the in-progress raw input text, so typing
+/// never resets the focused field or caret. Full replacement (including raw
+/// input) happens in `set_raw_editor` on form-context changes and forced
+/// refreshes (Back from the split screen).
+fn refresh_split_rows_derived(ui: &AppWindow, vm: &ViewModel) {
+    let editor = &vm.editor;
+    let rows = ui.get_split_rows();
+    if rows.row_count() != editor.split_rows.len() {
+        ui.set_split_rows(mrc(editor.split_rows.iter().map(split_row_item).collect()));
+        return;
+    }
+    for (index, vm_row) in editor.split_rows.iter().enumerate() {
+        let Some(mut row) = rows.row_data(index) else {
+            continue;
+        };
+        if row.entity_id.as_str() != vm_row.member_id.to_string() {
+            ui.set_split_rows(mrc(editor.split_rows.iter().map(split_row_item).collect()));
+            return;
+        }
+        row.included = vm_row.included;
+        row.computed_text = ss(vm_row.computed_text.clone());
+        row.input_visible = vm_row.input_visible;
+        row.field_label = ss(vm_row.field_label.clone());
+        row.placeholder = ss(vm_row.placeholder.clone());
+        row.error_text = ss(vm_row.error_text.clone());
+        row.valid = vm_row.valid;
+        row.impact = ss(vm_row.impact.clone().unwrap_or_default());
+        row.remove_label = ss(vm_row.remove_label.clone());
+        row.previous_share_text = ss(vm_row.previous_share_text.clone());
+        row.accessible_label = ss(vm_row.accessible_label.clone());
+        // Raw input is deliberately preserved here: core-side input changes
+        // (mode materialization, Back restore) force a full refresh through
+        // the form-context gate or the forced-refresh flag instead.
+        rows.set_row_data(index, row);
+    }
 }
 
 fn set_editor_view(ui: &AppWindow, vm: &ViewModel) {
@@ -471,11 +535,8 @@ fn set_editor_view(ui: &AppWindow, vm: &ViewModel) {
     } else {
         editor.currency.clone()
     };
-    let split_name = match editor.split_mode {
-        SplitMode::Equal => "equally",
-        SplitMode::Custom => "custom",
-        SplitMode::Remainder => "remainder",
-    };
+    // Both advanced choices read "custom" on the form (core split_mode_label).
+    let split_name = editor.split_mode_label.clone();
     let split_mode_str = match editor.split_mode {
         SplitMode::Equal => "equal",
         SplitMode::Custom => "custom",
@@ -555,9 +616,10 @@ fn set_editor_view(ui: &AppWindow, vm: &ViewModel) {
             item
         })
         .collect()));
-    // The empty-selection warning shows in every mode whenever the draft
-    // cannot be saved (no participation, or an unrepaired stale member).
-    ui.set_empty_split(!editor.can_save);
+    // The empty-selection warning is decoupled from the other save blockers:
+    // it shows only for an empty Equal selection (advanced choices render the
+    // summary card, which carries its own error copy).
+    ui.set_empty_split(editor.split_mode == SplitMode::Equal && editor.selection_count == 0);
     ui.set_save_enabled(editor.can_save);
     ui.set_save_hint(ss(editor.save_hint.clone()));
     ui.set_custom_share_hint(ss(editor.custom_hint.clone()));
@@ -604,6 +666,20 @@ fn set_editor_view(ui: &AppWindow, vm: &ViewModel) {
     ui.set_remainder_ok(editor.preview_valid);
     ui.set_preview_valid(editor.preview_valid);
     ui.set_assigned_ok(editor.assigned_ok);
+    // Reviewed split editor bindings: rows refresh derived state every render
+    // (raw input preserved), scalars always.
+    refresh_split_rows_derived(ui, vm);
+    ui.set_split_context_description(ss(editor.description.clone()));
+    ui.set_split_context_total(ss(editor.context_total.clone()));
+    ui.set_split_custom_tab_target(ss(editor.custom_tab_target.clone()));
+    ui.set_split_switch_visible(editor.switch_visible);
+    ui.set_split_switch_on(editor.switch_on);
+    ui.set_split_transition_notice(ss(editor.transition_notice.clone()));
+    ui.set_split_footer_title(ss(editor.footer_title.clone()));
+    ui.set_split_footer_detail(ss(editor.footer_detail.clone()));
+    ui.set_split_footer_ok(editor.footer_ok);
+    ui.set_split_form_summary_title(ss(editor.form_summary_title.clone()));
+    ui.set_split_form_summary_detail(ss(editor.form_summary_detail.clone()));
 }
 
 fn has_new_group_draft(ui: &AppWindow, vm: &ViewModel) -> bool {
@@ -1315,6 +1391,12 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
         .custom_shares
         .iter()
         .map(|share| share.member_id.to_string())
+        .chain(
+            vm.editor
+                .split_rows
+                .iter()
+                .map(|row| row.member_id.to_string()),
+        )
         .collect::<Vec<_>>();
     let form_changed = {
         let context = last_form_context.borrow();
@@ -1323,6 +1405,7 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
             || context.equal_split != equal_split
             || context.split_mode != split_mode
             || context.custom_rows != custom_rows
+            || context.force_raw_editor
     };
     if form_changed {
         {
@@ -1332,6 +1415,7 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
             context.equal_split = equal_split;
             context.split_mode = split_mode;
             context.custom_rows = custom_rows;
+            context.force_raw_editor = false;
         }
         // This also covers non-text mode actions: the stored previous mode is
         // compared, not the already-updated local control, so materialized
@@ -2479,6 +2563,19 @@ fn back_action(
         ui.invoke_hide_ime();
         return true;
     }
+    if ui.get_split_screen_open() {
+        // Platform Back / Escape from the split screen discards the visit:
+        // close the screen (focus returns to the opener) and route through
+        // the same close path as the on-screen Back button, exactly once —
+        // core restores the snapshot taken when the screen opened. The Rust
+        // on_back_pressed handler replaces the inline .slint one, so this
+        // branch must exist here; the open-flag check keeps the two paths
+        // from ever double-handling.
+        ui.invoke_close_split_screen();
+        ui.set_last_event(ss("split_screen_cancelled"));
+        ui.invoke_split_screen_cancelled();
+        return true;
+    }
     if !ui.get_sheet().is_empty() {
         ui.invoke_close_sheet();
         return true;
@@ -2553,6 +2650,16 @@ fn set_custom_share_local(ui: &AppWindow, entity_id: &str, input: &str) {
             shares.set_row_data(index, share);
         }
     }
+    let rows = ui.get_split_rows();
+    for index in 0..rows.row_count() {
+        let Some(mut row) = rows.row_data(index) else {
+            continue;
+        };
+        if row.entity_id.as_str() == entity_id {
+            row.input = ss(input);
+            rows.set_row_data(index, row);
+        }
+    }
 }
 
 fn set_participant_local(ui: &AppWindow, entity_id: &str, checked: bool) {
@@ -2564,6 +2671,26 @@ fn set_participant_local(ui: &AppWindow, entity_id: &str, checked: bool) {
         if participant.id.as_str() == entity_id {
             participant.checked = checked;
             participants.set_row_data(index, participant);
+        }
+    }
+    let rows = ui.get_split_rows();
+    for index in 0..rows.row_count() {
+        let Some(mut row) = rows.row_data(index) else {
+            continue;
+        };
+        if row.entity_id.as_str() == entity_id {
+            row.included = checked;
+            rows.set_row_data(index, row);
+        }
+    }
+    let pills = ui.get_split_pills();
+    for index in 0..pills.row_count() {
+        let Some(mut pill) = pills.row_data(index) else {
+            continue;
+        };
+        if pill.id.as_str() == entity_id {
+            pill.checked = checked;
+            pills.set_row_data(index, pill);
         }
     }
 }
@@ -3980,7 +4107,9 @@ fn wire_callbacks(
         ui.on_split_screen_cancelled(move || {
             if let Some(ui) = ui_handle.upgrade() {
                 // Back discards the visit: core restores the snapshot taken
-                // when the screen opened.
+                // when the screen opened. Force a full raw refresh even when
+                // mode and row IDs stayed unchanged (same-mode text edits).
+                last_form_context.borrow_mut().force_raw_editor = true;
                 dispatch(
                     &ui,
                     &core,

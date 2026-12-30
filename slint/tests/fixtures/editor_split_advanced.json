@@ -1,0 +1,91 @@
+{
+  "page": "editor",
+  "form-amount": "12",
+  "form-description": "Lunch",
+  "form-currency": "EUR",
+  "form-currencies": ["EUR", "USD", "GBP", "CHF", "JPY"],
+  "form-payer": "Ana",
+  "form-payer-id": "20000000-0000-0000-0000-000000000001",
+  "payer-options": [
+    {
+      "id": "20000000-0000-0000-0000-000000000001",
+      "name": "Ana",
+      "initial": "A",
+      "color_index": 0,
+      "checked": true
+    },
+    {
+      "id": "20000000-0000-0000-0000-000000000002",
+      "name": "Bo",
+      "initial": "B",
+      "color_index": 1,
+      "checked": false
+    }
+  ],
+  "equal-split": false,
+  "split-mode": "remainder",
+  "split-mode-button-label": "and split custom",
+  "editor-split-accessible-label": "Paid by Ana and split custom",
+  "equal-participants": [
+    {
+      "id": "20000000-0000-0000-0000-000000000001",
+      "name": "Ana",
+      "initial": "A",
+      "color_index": 0,
+      "checked": true
+    },
+    {
+      "id": "20000000-0000-0000-0000-000000000002",
+      "name": "Bo",
+      "initial": "B",
+      "color_index": 1,
+      "checked": true
+    }
+  ],
+  "save-enabled": true,
+  "save-hint": "",
+  "split-summary": "",
+  "equal-preview-visible": false,
+  "preview-valid": true,
+  "assigned-ok": true,
+  "empty-split": false,
+  "split-context-total": "12.00 EUR",
+  "custom-share-hint": "Leave a field empty for Auto or enter a fixed amount.",
+  "split-custom-tab-target": "remainder",
+  "split-switch-visible": true,
+  "split-switch-on": true,
+  "split-transition-notice": "",
+  "split-footer-title": "6.00 EUR left after fixed shares",
+  "split-footer-detail": "Bo · 6.00 EUR",
+  "split-footer-ok": true,
+  "split-form-summary-title": "2 people · Fully assigned",
+  "split-form-summary-detail": "Ana 6.00 · Bo 6.00 EUR",
+  "split-rows": [
+    {
+      "entity_id": "20000000-0000-0000-0000-000000000001",
+      "name": "Ana",
+      "initial": "A",
+      "color_index": 0,
+      "included": true,
+      "computed_text": "6.00 EUR",
+      "input": "6",
+      "input_visible": true,
+      "field_label": "Amount",
+      "placeholder": "Auto",
+      "accessible_label": "Ana, 6.00 EUR"
+    },
+    {
+      "entity_id": "20000000-0000-0000-0000-000000000002",
+      "name": "Bo",
+      "initial": "B",
+      "color_index": 1,
+      "included": true,
+      "computed_text": "6.00 EUR",
+      "input": "",
+      "input_visible": true,
+      "field_label": "Amount",
+      "placeholder": "Auto",
+      "accessible_label": "Bo, 6.00 EUR, automatic share"
+    }
+  ]
+}

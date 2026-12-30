@@ -1058,6 +1058,7 @@ mod tests {
                     input: share.input.clone(),
                 })
                 .collect(),
+            split_choices: None,
             error: None,
         }
     }

@@ -1106,7 +1106,9 @@ fn acknowledged_removal_projects_equal_and_blank_custom_impacts_until_explicit_r
         Some("Bo is no longer in this group. Choose another payer.")
     );
     harness.ok(Event::SetDraftPayer(Some(ana)));
-    assert_eq!(harness.view().editor.draft_impacts.len(), 2);
+    // Only the equal-choice row impact remains: the advanced choices were
+    // never visited, so they hold no stale rows.
+    assert_eq!(harness.view().editor.draft_impacts.len(), 1);
     assert!(
         harness
             .view()
@@ -1115,11 +1117,24 @@ fn acknowledged_removal_projects_equal_and_blank_custom_impacts_until_explicit_r
             .iter()
             .any(|impact| impact.field == DraftImpactField::EqualSelection)
     );
-    assert!(
-        harness.view().editor.draft_impacts.iter().any(|impact| {
-            impact.field == DraftImpactField::CustomShare && impact.member_id == bo
-        }),
-        "blank custom rows remain projected in the inactive representation"
+    let effects = harness.raw(Event::SubmitExpense);
+    assert!(persist_operations(effects).is_empty());
+    assert_eq!(
+        harness.view().editor.error.as_deref(),
+        Some("Bo is no longer in this group. Review the split before saving.")
+    );
+
+    // Unchecking the stale member is NOT a repair: the row — and its UUID —
+    // stays in the choice's memory, so the impact persists and save stays
+    // blocked.
+    harness.ok(Event::ToggleDraftParticipant {
+        id: bo,
+        checked: false,
+    });
+    assert_eq!(
+        harness.view().editor.draft_impacts.len(),
+        1,
+        "unchecking never repairs stale membership"
     );
     let effects = harness.raw(Event::SubmitExpense);
     assert!(persist_operations(effects).is_empty());
@@ -1128,13 +1143,11 @@ fn acknowledged_removal_projects_equal_and_blank_custom_impacts_until_explicit_r
         Some("Bo is no longer in this group. Review the split before saving.")
     );
 
-    harness.ok(Event::ToggleDraftParticipant {
-        id: bo,
-        checked: false,
-    });
+    // Only the explicit removal repairs every choice at once.
+    harness.ok(Event::RemoveDraftCustomRow { member_id: bo });
     assert!(
         harness.view().editor.draft_impacts.is_empty(),
-        "explicit deselection in Equal mode repairs both stale representations"
+        "explicit row removal repairs all choices"
     );
     let submitted = harness.operation(Event::SubmitExpense);
     let saved = submitted.model.expenses.last().unwrap();
@@ -1167,9 +1180,11 @@ fn custom_draft_impact_requires_explicit_row_and_share_review() {
         member_id: bo,
         input: "6".to_string(),
     });
-    harness.ok(Event::SetCustomShare {
-        member_id: cy,
-        input: String::new(),
+    // Exclusion happens via the checkbox, not a blanked input: a checked
+    // blank is an error, not a silent exclusion.
+    harness.ok(Event::ToggleDraftParticipant {
+        id: cy,
+        checked: false,
     });
     harness.ok(Event::Navigate(Screen::GroupSettings));
     let removal = harness.operation(Event::RemoveMember {
@@ -1209,7 +1224,7 @@ fn custom_draft_impact_requires_explicit_row_and_share_review() {
     harness.ok(Event::RemoveDraftCustomRow { member_id: bo });
     assert!(
         harness.view().editor.draft_impacts.is_empty(),
-        "explicit row removal in Custom mode repairs both stale representations"
+        "explicit row removal repairs every visited choice"
     );
 
     // The remaining fixed shares are not redistributed implicitly.
@@ -1223,6 +1238,12 @@ fn custom_draft_impact_requires_explicit_row_and_share_review() {
             .unwrap()
             .contains("Fixed shares add up to 6.00 EUR")
     );
+    // Rechecking Cy restores his suspended input; then the share review
+    // completes the split.
+    harness.ok(Event::ToggleDraftParticipant {
+        id: cy,
+        checked: true,
+    });
     harness.ok(Event::SetCustomShare {
         member_id: cy,
         input: "6".to_string(),
@@ -1253,10 +1274,14 @@ fn meaningful_inactive_custom_rows_block_equal_submission() {
         id: bo,
         checked: false,
     });
+    // SetCustomShare is a no-op in Equal mode: set the share while the
+    // advanced choice is active, then switch back to Equal.
+    harness.ok(Event::SetDraftSplitMode(SplitMode::Custom));
     harness.ok(Event::SetCustomShare {
         member_id: bo,
         input: "6".to_string(),
     });
+    harness.ok(Event::SetDraftSplitMode(SplitMode::Equal));
     assert_eq!(harness.view().editor.split_mode, SplitMode::Equal);
     harness.ok(Event::Navigate(Screen::GroupSettings));
     let removal = harness.operation(Event::RemoveMember {
@@ -1266,10 +1291,17 @@ fn meaningful_inactive_custom_rows_block_equal_submission() {
     harness.ack(&removal);
 
     let vm = harness.view();
-    assert_eq!(vm.editor.draft_impacts.len(), 1);
-    assert_eq!(
-        vm.editor.draft_impacts[0].field,
-        DraftImpactField::CustomShare
+    // Bo's row in the INACTIVE custom choice still blocks Equal-mode submit:
+    // memory checks every visited choice in any inclusion state.
+    assert_eq!(vm.editor.draft_impacts.len(), 2);
+    assert!(vm.editor.draft_impacts.iter().any(|impact| {
+        impact.field == DraftImpactField::EqualSelection && impact.member_id == bo
+    }));
+    assert!(
+        vm.editor.draft_impacts.iter().any(|impact| {
+            impact.field == DraftImpactField::CustomShare && impact.member_id == bo
+        }),
+        "the stale row in the inactive custom choice still blocks"
     );
     assert!(!vm.editor.can_save);
     let effects = harness.raw(Event::SubmitExpense);
@@ -1599,9 +1631,9 @@ fn mode_switch_preserves_impacted_values_in_both_directions() {
         let group_id = harness.view().groups[0].id;
         harness.ok(Event::OpenExpenseForm(None));
         harness.ok(Event::SetDraftAmount("12".to_string()));
-        if initial_mode == SplitMode::Custom {
-            harness.ok(Event::SetDraftSplitMode(SplitMode::Custom));
-        }
+        // Visit Custom first so both choices hold their own memory, then
+        // switch to the initial mode.
+        harness.ok(Event::SetDraftSplitMode(SplitMode::Custom));
         harness.ok(Event::SetCustomShare {
             member_id: ana,
             input: "6".to_string(),
@@ -1610,6 +1642,9 @@ fn mode_switch_preserves_impacted_values_in_both_directions() {
             member_id: bo,
             input: "6".to_string(),
         });
+        if initial_mode == SplitMode::Equal {
+            harness.ok(Event::SetDraftSplitMode(SplitMode::Equal));
+        }
         harness.ok(Event::Navigate(Screen::GroupSettings));
         let removal = harness.operation(Event::RemoveMember {
             group_id,
@@ -1618,7 +1653,13 @@ fn mode_switch_preserves_impacted_values_in_both_directions() {
         harness.ack(&removal);
         let before = harness.view().editor.clone();
         assert!(!before.draft_impacts.is_empty());
+        // The payer is the still-active Ana, so every impact comes from
+        // Bo's stale split rows.
+        assert_eq!(before.paid_by, Some(ana));
 
+        // Switching while impacted is allowed; save stays blocked because
+        // memory checks every visited choice, so the impacts are identical
+        // across the switch.
         let destination = if initial_mode == SplitMode::Custom {
             SplitMode::Equal
         } else {
@@ -1628,17 +1669,19 @@ fn mode_switch_preserves_impacted_values_in_both_directions() {
         let switched = harness.view().editor;
         assert_eq!(switched.split_mode, destination);
         assert_eq!(switched.paid_by, before.paid_by);
-        assert_eq!(switched.custom_shares, before.custom_shares);
-        assert_eq!(switched.equal_participants, before.equal_participants);
         assert_eq!(switched.draft_impacts, before.draft_impacts);
         assert!(!switched.can_save);
 
-        // Explicit repairs work in the active mode and only then conversion opens.
-        harness.ok(Event::SetDraftPayer(Some(ana)));
-        harness.ok(Event::ToggleDraftParticipant {
-            id: bo,
-            checked: false,
-        });
+        // Switching back restores the original choice's memory exactly.
+        harness.ok(Event::SetDraftSplitMode(initial_mode));
+        let back = harness.view().editor;
+        assert_eq!(back.split_mode, initial_mode);
+        assert_eq!(back.custom_shares, before.custom_shares);
+        assert_eq!(back.equal_participants, before.equal_participants);
+        assert_eq!(back.draft_impacts, before.draft_impacts);
+        assert!(!back.can_save);
+
+        // Only the explicit repair unblocks save, in either mode.
         harness.ok(Event::RemoveDraftCustomRow { member_id: bo });
         assert!(harness.view().editor.draft_impacts.is_empty());
         harness.ok(Event::SetDraftSplitMode(destination));

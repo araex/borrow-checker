@@ -18,7 +18,8 @@ use uuid::Uuid;
 use crate::Model;
 use crate::accounting::MAX_DECIMAL_SCALE;
 use crate::domain::{
-    CustomShareDraft, Expense, ExpenseDraft, MoneySplit, Ratio, Split, SplitKind, SplitMode,
+    CustomShareDraft, Expense, ExpenseDraft, MoneySplit, Ratio, Split, SplitChoicesDraft,
+    SplitKind, SplitMode,
 };
 
 /// Why a member cannot be removed from the currently loaded group. The
@@ -117,14 +118,233 @@ pub(crate) fn is_zero_amount(input: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Exact total checks shared by the custom-split arms: fixed shares alone must
+/// cover the total exactly; with ratios the fixed sum must leave a remainder
+/// and the ratios must total exactly 1.
+fn check_custom_totals(
+    draft: &ExpenseDraft,
+    splits: &[Split],
+    total: &BigDecimal,
+) -> Result<(), String> {
+    // Exact checks on the exact values — never on rounded previews.
+    let fixed_sum: BigDecimal = splits
+        .iter()
+        .filter_map(|s| match &s.kind {
+            SplitKind::Fixed(f) => Some(f.clone()),
+            _ => None,
+        })
+        .fold(BigDecimal::from(0), |a, b| a + b);
+    let has_ratio = splits.iter().any(|s| matches!(s.kind, SplitKind::Ratio(_)));
+    if has_ratio {
+        if fixed_sum >= *total {
+            return Err(
+                "The fixed shares already cover the total. Remove some or leave a remainder."
+                    .to_string(),
+            );
+        }
+        let ratio_sum: Ratio = splits
+            .iter()
+            .filter_map(|s| match &s.kind {
+                SplitKind::Ratio(r) => Some(r.clone()),
+                _ => None,
+            })
+            .try_fold(
+                // Zero start bypasses `Ratio::new` (positive-only);
+                // every partial sum after a real ratio is positive.
+                Ratio {
+                    numerator: BigInt::from(0),
+                    denominator: BigInt::from(1),
+                },
+                |acc, r| {
+                    Ratio::new(
+                        acc.numerator * r.denominator.clone()
+                            + r.numerator * acc.denominator.clone(),
+                        acc.denominator * r.denominator,
+                    )
+                },
+            )?;
+        let one = Ratio::new(BigInt::from(1), BigInt::from(1)).unwrap();
+        if ratio_sum != one {
+            return Err(format!(
+                "The ratios add up to {}, but must total 1. Adjust them.",
+                ratio_sum
+            ));
+        }
+    } else if fixed_sum != *total {
+        return Err(format!(
+            "Fixed shares add up to {}, but the total is {}. Make them match exactly.",
+            crate::accounting::format_display(&fixed_sum, &draft.currency).0,
+            crate::accounting::format_display(total, &draft.currency).0,
+        ));
+    }
+    Ok(())
+}
+
+/// Remainder tail shared by both arms: with blank (Auto) rows the fixed sum
+/// must leave a positive remainder that splits equally; without them the fixed
+/// shares must match the total exactly.
+fn finish_remainder_splits(
+    draft: &ExpenseDraft,
+    mut splits: Vec<Split>,
+    blanks: Vec<Uuid>,
+    total: &BigDecimal,
+) -> Result<Vec<Split>, String> {
+    let fixed_sum: BigDecimal = splits
+        .iter()
+        .filter_map(|s| match &s.kind {
+            SplitKind::Fixed(f) => Some(f.clone()),
+            _ => None,
+        })
+        .fold(BigDecimal::from(0), |a, b| a + b);
+    if blanks.is_empty() {
+        if fixed_sum != *total {
+            return Err(format!(
+                "Fixed shares add up to {}, but the total is {}. Make them match exactly.",
+                crate::accounting::format_display(&fixed_sum, &draft.currency).0,
+                crate::accounting::format_display(total, &draft.currency).0,
+            ));
+        }
+    } else {
+        if fixed_sum >= *total {
+            return Err(
+                "The fixed shares already cover the total. Remove some or leave a remainder."
+                    .to_string(),
+            );
+        }
+        let share = Ratio::equal_share(blanks.len())?;
+        splits.extend(blanks.into_iter().map(|member_id| Split {
+            member_id,
+            kind: SplitKind::Ratio(share.clone()),
+        }));
+    }
+    Ok(splits)
+}
+
+/// Memory arm of `build_splits`: validate the explicit row state (inclusion
+/// bit + raw text) of the active choice before any legacy blank/zero
+/// projection, so a checked manual blank is an error rather than a silent
+/// exclusion and a typed zero shows checkbox guidance.
+fn build_splits_from_choices(
+    model: &Model,
+    draft: &ExpenseDraft,
+    choices: &SplitChoicesDraft,
+    members: &[Uuid],
+    total: &BigDecimal,
+) -> Result<(Vec<Split>, SplitMode), String> {
+    let name = |id: Uuid| model.member_name(id);
+    match draft.split_mode {
+        SplitMode::Equal => {
+            let picked: Vec<Uuid> = choices
+                .rows(SplitMode::Equal)
+                .as_ref()
+                .map(|rows| {
+                    rows.iter()
+                        .filter(|row| row.included)
+                        .map(|row| row.member_id)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let picked: Vec<Uuid> = picked.into_iter().filter(|p| members.contains(p)).collect();
+            if picked.is_empty() {
+                // Save is disabled in the UI; this is the fallback error.
+                return Err("Select at least one participant.".to_string());
+            }
+            let n = picked.len();
+            let ratio = Ratio::equal_share(n)?;
+            Ok((
+                picked
+                    .into_iter()
+                    .map(|member_id| Split {
+                        member_id,
+                        kind: SplitKind::Ratio(ratio.clone()),
+                    })
+                    .collect(),
+                SplitMode::Equal,
+            ))
+        }
+        SplitMode::Custom => {
+            let rows = choices.rows(SplitMode::Custom).clone().unwrap_or_default();
+            let mut splits: Vec<Split> = Vec::new();
+            for row in &rows {
+                if !members.contains(&row.member_id) || !row.included {
+                    continue;
+                }
+                let input = row.input.trim();
+                if input.is_empty() {
+                    return Err(format!("Enter a share or uncheck {}.", name(row.member_id)));
+                }
+                if is_zero_amount(input) {
+                    return Err(format!("Uncheck {} to exclude them.", name(row.member_id)));
+                }
+                if let Some(kind) = parse_share_input(input, &draft.currency)? {
+                    splits.push(Split {
+                        member_id: row.member_id,
+                        kind,
+                    });
+                }
+            }
+            if splits.is_empty() {
+                return Err("Select at least one participant.".to_string());
+            }
+            check_custom_totals(draft, &splits, total)?;
+            Ok((splits, SplitMode::Custom))
+        }
+        SplitMode::Remainder => {
+            let rows = choices
+                .rows(SplitMode::Remainder)
+                .clone()
+                .unwrap_or_default();
+            let mut splits: Vec<Split> = Vec::new();
+            let mut blanks: Vec<Uuid> = Vec::new();
+            for row in &rows {
+                if !members.contains(&row.member_id) || !row.included {
+                    continue;
+                }
+                let input = row.input.trim();
+                if input.is_empty() {
+                    blanks.push(row.member_id);
+                    continue;
+                }
+                if is_zero_amount(input) {
+                    return Err(format!("Uncheck {} to exclude them.", name(row.member_id)));
+                }
+                match parse_share_input(input, &draft.currency)? {
+                    None => blanks.push(row.member_id),
+                    Some(SplitKind::Fixed(amount)) => splits.push(Split {
+                        member_id: row.member_id,
+                        kind: SplitKind::Fixed(amount),
+                    }),
+                    Some(SplitKind::Ratio(_)) => {
+                        return Err(format!(
+                            "'{}' is a ratio — enter a fixed amount or leave blank to share the remainder.",
+                            input
+                        ));
+                    }
+                }
+            }
+            if splits.is_empty() && blanks.is_empty() {
+                return Err("Select at least one participant.".to_string());
+            }
+            let splits = finish_remainder_splits(draft, splits, blanks, total)?;
+            Ok((splits, SplitMode::Remainder))
+        }
+    }
+}
+
 /// Build the splits for a draft, validating the exact totals per
 /// docs/spec/accounting.md#allocating-shares and the ui-copy error messages.
 /// `members` are the group's active member IDs.
 fn build_splits(
+    model: &Model,
     draft: &ExpenseDraft,
     members: &[Uuid],
     total: &BigDecimal,
 ) -> Result<(Vec<Split>, SplitMode), String> {
+    // When the split editor memory exists it is authoritative: the explicit
+    // row state is validated before the legacy projection.
+    if let Some(choices) = &draft.split_choices {
+        return build_splits_from_choices(model, draft, choices, members, total);
+    }
     // Payer and split membership are independent: the payer may be outside
     // the split (ui-screen-data invariant).
     match draft.split_mode {
@@ -168,57 +388,7 @@ fn build_splits(
             if splits.is_empty() {
                 return Err("Select at least one participant.".to_string());
             }
-            // Exact checks on the exact values — never on rounded previews.
-            let fixed_sum: BigDecimal = splits
-                .iter()
-                .filter_map(|s| match &s.kind {
-                    SplitKind::Fixed(f) => Some(f.clone()),
-                    _ => None,
-                })
-                .fold(BigDecimal::from(0), |a, b| a + b);
-            let has_ratio = splits.iter().any(|s| matches!(s.kind, SplitKind::Ratio(_)));
-            if has_ratio {
-                if fixed_sum >= *total {
-                    return Err(
-                        "The fixed shares already cover the total. Remove some or leave a remainder."
-                            .to_string(),
-                    );
-                }
-                let ratio_sum: Ratio = splits
-                    .iter()
-                    .filter_map(|s| match &s.kind {
-                        SplitKind::Ratio(r) => Some(r.clone()),
-                        _ => None,
-                    })
-                    .try_fold(
-                        // Zero start bypasses `Ratio::new` (positive-only);
-                        // every partial sum after a real ratio is positive.
-                        Ratio {
-                            numerator: BigInt::from(0),
-                            denominator: BigInt::from(1),
-                        },
-                        |acc, r| {
-                            Ratio::new(
-                                acc.numerator * r.denominator.clone()
-                                    + r.numerator * acc.denominator.clone(),
-                                acc.denominator * r.denominator,
-                            )
-                        },
-                    )?;
-                let one = Ratio::new(BigInt::from(1), BigInt::from(1)).unwrap();
-                if ratio_sum != one {
-                    return Err(format!(
-                        "The ratios add up to {}, but must total 1. Adjust them.",
-                        ratio_sum
-                    ));
-                }
-            } else if fixed_sum != *total {
-                return Err(format!(
-                    "Fixed shares add up to {}, but the total is {}. Make them match exactly.",
-                    crate::accounting::format_display(&fixed_sum, &draft.currency).0,
-                    crate::accounting::format_display(total, &draft.currency).0,
-                ));
-            }
+            check_custom_totals(draft, &splits, total)?;
             Ok((splits, SplitMode::Custom))
         }
         SplitMode::Remainder => {
@@ -250,34 +420,7 @@ fn build_splits(
             if splits.is_empty() && blanks.is_empty() {
                 return Err("Select at least one participant.".to_string());
             }
-            let fixed_sum: BigDecimal = splits
-                .iter()
-                .filter_map(|s| match &s.kind {
-                    SplitKind::Fixed(f) => Some(f.clone()),
-                    _ => None,
-                })
-                .fold(BigDecimal::from(0), |a, b| a + b);
-            if blanks.is_empty() {
-                if fixed_sum != *total {
-                    return Err(format!(
-                        "Fixed shares add up to {}, but the total is {}. Make them match exactly.",
-                        crate::accounting::format_display(&fixed_sum, &draft.currency).0,
-                        crate::accounting::format_display(total, &draft.currency).0,
-                    ));
-                }
-            } else {
-                if fixed_sum >= *total {
-                    return Err(
-                        "The fixed shares already cover the total. Remove some or leave a remainder."
-                            .to_string(),
-                    );
-                }
-                let share = Ratio::equal_share(blanks.len())?;
-                splits.extend(blanks.into_iter().map(|member_id| Split {
-                    member_id,
-                    kind: SplitKind::Ratio(share.clone()),
-                }));
-            }
+            let splits = finish_remainder_splits(draft, splits, blanks, total)?;
             Ok((splits, SplitMode::Remainder))
         }
     }
@@ -365,6 +508,11 @@ pub fn remove_block_reason_copy(reason: RemoveBlockReason, name: &str) -> String
 /// equal selections and every custom row are checked in both modes, including
 /// inactive selections and blank rows, so switching modes cannot hide a removed
 /// person or bypass explicit repair.
+///
+/// When the split editor memory exists, every visited choice is checked —
+/// including inactive choices and suspended (unchecked) rows — so a removed
+/// member blocks saving in every choice until an explicit repair removes the
+/// UUID across choices. An ordinary uncheck never repairs.
 pub fn draft_membership_error(
     model: &Model,
     group_id: Uuid,
@@ -378,6 +526,19 @@ pub fn draft_membership_error(
             "{} is no longer in this group. Choose another payer.",
             name(payer)
         ));
+    }
+    if let Some(choices) = &draft.split_choices {
+        for mode in [SplitMode::Equal, SplitMode::Custom, SplitMode::Remainder] {
+            if let Some(rows) = choices.rows(mode)
+                && let Some(row) = rows.iter().find(|row| !active.contains(&row.member_id))
+            {
+                return Some(format!(
+                    "{} is no longer in this group. Review the split before saving.",
+                    name(row.member_id)
+                ));
+            }
+        }
+        return None;
     }
     if let Some(id) = draft
         .split_among
@@ -424,13 +585,24 @@ pub fn build_expense(
         ));
     }
 
-    // Only the active mode's membership is validated. The inactive mode's
-    // inputs are kept so switching modes never discards the user's work.
-    let split_participants: Vec<Uuid> = match draft.split_mode {
-        SplitMode::Equal => draft.split_among.clone(),
+    // Only the active choice's membership is validated here; cross-choice
+    // stale references are caught by `draft_membership_error` before saving.
+    // The inactive choices' inputs are kept so switching never discards work.
+    let split_participants: Vec<Uuid> = match (&draft.split_choices, draft.split_mode) {
+        (Some(choices), mode) => choices
+            .rows(mode)
+            .as_ref()
+            .map(|rows| {
+                rows.iter()
+                    .filter(|row| row.included)
+                    .map(|row| row.member_id)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        (None, SplitMode::Equal) => draft.split_among.clone(),
         // Custom and remainder share the per-member rows; in remainder even blank
         // rows participate (they share the remainder).
-        SplitMode::Custom | SplitMode::Remainder => {
+        (None, SplitMode::Custom | SplitMode::Remainder) => {
             draft.custom.iter().map(|c| c.member_id).collect()
         }
     };
@@ -513,7 +685,7 @@ pub fn build_expense(
         )
     };
 
-    let (splits, split_mode) = build_splits(draft, &members, &tracking_amount)?;
+    let (splits, split_mode) = build_splits(model, draft, &members, &tracking_amount)?;
 
     // Time: the draft's RFC 3339 when valid, else now; an edit without a
     // changed time keeps the original timestamp.
@@ -704,6 +876,8 @@ pub fn validate_expense(model: &Model, expense: &Expense) -> Result<(), String> 
             .map(|split| split.member_id)
             .collect(),
         custom,
+        // Rebuilt snapshots validate through the legacy representation only.
+        split_choices: None,
         error: None,
     };
     let rebuilt = build_expense(
@@ -846,6 +1020,7 @@ mod tests {
             split_mode: SplitMode::Equal,
             split_among: vec![ana, bo],
             custom: Vec::new(),
+            split_choices: None,
             error: None,
         };
         let expense =
@@ -950,6 +1125,7 @@ mod tests {
                     input: bo_input.to_string(),
                 },
             ],
+            split_choices: None,
             error: None,
         }
     }
@@ -966,6 +1142,7 @@ mod tests {
             split_mode: SplitMode::Equal,
             split_among: vec![ana, bo],
             custom: Vec::new(),
+            split_choices: None,
             error: None,
         }
     }
