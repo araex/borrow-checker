@@ -3366,6 +3366,12 @@ export component AppWindow inherits Window {
                         width: parent.width;
                         padding: Metrics.s6;
                         spacing: Metrics.s4;
+                        Image {
+                            source: @image-url("../../flathub/icons/io.github.araex.BorrowChecker-128x128.png");
+                            height: 64px;
+                            width: 100%;
+                            image-fit: contain;
+                        }
                         Heading {
                             text: root.onboarding-title;
                             font-size: 30px;
