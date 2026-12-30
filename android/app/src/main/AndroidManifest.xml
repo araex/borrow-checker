@@ -15,7 +15,9 @@
     <!-- Pure native app: no Java/Kotlin code, the activity is NativeActivity and
          the Rust cdylib (libborrowchecker_slint.so) provides android_main. -->
     <application
-        android:label="BorrowChecker POC"
+        android:label="@string/app_name"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher"
         android:hasCode="false">
         <activity
             android:name="android.app.NativeActivity"

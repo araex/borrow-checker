@@ -62,13 +62,13 @@ SEEDED_EXPENSE = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DUMP_CMD = ["cargo", "run", "--quiet", "--example", "e2e_seed", "--", "dump"]
 
-POSITIVE = "#5BC5A7"
-NEGATIVE = "#FF6B57"
+ACTION = "#F3F4D6"
+NEGATIVE = "#FFA18D"
 WARNING_INK = "#FFB4AB"
 DISABLED_INK = "#696C6F"
 SELECTION_INK = "#2C80A6"
-SHEET = "#23272D"
-CARD = "#1B1E22"
+SHEET = "#30362F"
+CARD = "#222721"
 
 # Normalized xyxy regions. They keep OCR away from status bar, keyboard and
 # repeated underlying controls when a sheet is open.
@@ -576,7 +576,7 @@ def find_positive_text(
 ) -> TextMatch:
     """OCR dark ink inside one filled positive button, excluding its border."""
     image = load_image(source)
-    clusters = color_clusters(image, POSITIVE, region=region, min_area=min_area)
+    clusters = color_clusters(image, ACTION, region=region, min_area=min_area)
     if not clusters:
         raise NoMatch(f"no positive button for {target!r} in {region}")
     matches = []
@@ -996,7 +996,7 @@ class Acceptance:
         self.dismiss_toast()
         tap_color_retry(
             self.device,
-            POSITIVE,
+            ACTION,
             self.ocr_check("Amount in EUR", AMOUNT_LABEL, psm=6),
             FAB_REGION,
             min_area=500,
@@ -1023,7 +1023,7 @@ class Acceptance:
                     min(image.width, int(match.bbox[2] + 100)),
                     min(image.height, int(match.bbox[3] + 70)),
                 )
-            return color_clusters(image, POSITIVE, region=region, min_area=500)
+            return color_clusters(image, ACTION, region=region, min_area=500)
 
         try:
             self.device.tap_text("Save", APP_BAR, psm=11)
@@ -1031,7 +1031,7 @@ class Acceptance:
             # Filled green button: dark ink on positive fill is OCR-unreliable;
             # fall back to the single positive cluster in the app bar.
             image = self.device.capture()
-            clusters = color_clusters(image, POSITIVE, region=APP_BAR, min_area=500)  # edit mode: Save sits left of Delete
+            clusters = color_clusters(image, ACTION, region=APP_BAR, min_area=500)  # edit mode: Save sits left of Delete
             if len(clusters) == 1:
                 self.device.tap(clusters[0].centroid)
             else:
@@ -1354,7 +1354,7 @@ class Acceptance:
         )
         def keep_enabled() -> str:
             image = self.device.capture()
-            clusters = color_clusters(image, POSITIVE, region=REVIEW_ACTIONS, min_area=500)
+            clusters = color_clusters(image, ACTION, region=REVIEW_ACTIONS, min_area=500)
             if len(clusters) != 1:
                 raise E2EFailure(f"Keep enabled expected one positive action cluster, got {len(clusters)}")
             return f"Keep enabled positive cluster area={clusters[0].area}"
@@ -1598,7 +1598,7 @@ class Acceptance:
                     match = find_text(image, target, region, psm=11)
                     point = match.centroid
                 except Exception:
-                    clusters = color_clusters(image, POSITIVE, region=region, min_area=500)
+                    clusters = color_clusters(image, ACTION, region=region, min_area=500)
                     if len(clusters) != 1:
                         raise E2EFailure(f"expected one filled {target} cluster beside Cancel, got {len(clusters)}")
                     point = clusters[0].centroid
@@ -1703,7 +1703,7 @@ class Acceptance:
         seed = self.reset_management_seed()
         tap_color_retry(
             self.device,
-            POSITIVE,
+            ACTION,
             self.ocr_check("Group name", GROUP_NAME_FIELD, psm=6),
             EMPTY_GROUP_CTA,
             min_area=500,

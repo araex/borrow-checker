@@ -1,6 +1,6 @@
 # UI design system
 
-Dark-only v1 values from the PoC (`poc/ui-spec-v2` @ `11bab81`). Components
+The dark theme uses the receipt-splitting crab on forest green for launcher and window icons. Components
 use token names, never raw colors. Cards have a border because card and
 background are close in brightness.
 
@@ -8,21 +8,22 @@ background are close in brightness.
 
 | Token | Value | Use |
 |---|---|---|
-| `surface` | `#101214` | background |
-| `card` | `#1B1E22` | cards, rows, text fields |
-| `sheet` | `#23272D` | bottom sheets |
+| `surface` | `#111511` | background |
+| `card` | `#222721` | cards, rows, text fields |
+| `sheet` | `#30362F` | bottom sheets |
 | `scrim` | black at 60% | behind bottom sheets |
-| `ink` | `#E8EAED` | main text |
-| `muted` | `#9AA0A6` | meta text, placeholders |
-| `outline` | `#2E3238` | borders, dividers, split-bar track |
-| `positive` | `#5BC5A7` | owed to you, lent, + button, filled buttons, focus ring |
-| `on-positive` | `#0B2B22` | text on `positive` |
-| `negative` | `#FF6B57` | you owe, delete |
+| `ink` | `#F3F4D6` | main text |
+| `muted` | `#B4C4B6` | meta text, placeholders |
+| `outline` | `#495348` | borders, dividers, split-bar track |
+| `positive` | `#A5D87A` | owed to you, lent, successful status |
+| `action` | `#F3F4D6` | filled buttons and selections |
+| `on-action` | `#111511` | text on `action` |
+| `negative` | `#FFA18D` | you owe, delete |
 | `error` / `error-bg` / `error-ink` | `#FF8A80` / `#3A1D1D` / `#FFB4AB` | error banner |
 | `warning-bg` / `warning-ink` | `#3A1D1D` / `#FFB4AB` | dispute banner and cards |
 | `warning` | `#FFD166` | attention dot for unsynced changes, "Pending" tag |
 | `disabled` | `ink` at 38% | disabled controls |
-| `focus` | `positive` | focus ring |
+| `focus` | `#DFEED5` | focus ring |
 
 `negative`, `error` and `warning` are different roles even when values match —
 don't merge them. Focus (the ring) and selected (filled chip) are different
@@ -37,12 +38,12 @@ use that color. The avatar shows the name's first letter.
 
 ## Text
 
-One font family (Roboto on Android, system font elsewhere).
+Slint bundles Inter Regular and Bold for controls, body and amounts, and Manrope Bold for display titles and the leading balance.
 
 | Role | Size | Weight |
 |---|---|---|
-| Amount (editor, balance header) | 30 | 600 |
-| Title | 16 | 600 |
+| Amount (editor, balance header) | 30 | 700 |
+| Title | 16 | 700 |
 | Body | 14 | 400 |
 | Caption / meta | 12 | 400 |
 
