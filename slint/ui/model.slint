@@ -103,6 +103,28 @@ export struct CustomShareItem {
     field_label: string,
 }
 
+// One row of the split screen's active choice (mirrors core SplitRowVm).
+export struct SplitRowItem {
+    entity_id: string,
+    name: string,
+    initial: string,
+    avatar_color: color,
+    included: bool,
+    // Computed share under the name (advanced) or the read-only equal amount;
+    // "Excluded" when unchecked.
+    computed_text: string,
+    input: string,
+    input_visible: bool,
+    field_label: string,
+    placeholder: string,
+    error_text: string,
+    valid: bool,
+    impact: string,
+    remove_label: string,
+    previous_share_text: string,
+    accessible_label: string,
+}
+
 export struct LedgerItem {
     id: string,
     name: string,

@@ -63,5 +63,40 @@
   "remainder-ok": true,
   "preview-valid": true,
   "assigned-ok": true,
-  "empty-split": true
+  "empty-split": true,
+  "split-context-total": "12.00 EUR",
+  "custom-share-hint": "Select who shares this expense.",
+  "split-custom-tab-target": "remainder",
+  "split-switch-visible": false,
+  "split-switch-on": false,
+  "split-transition-notice": "",
+  "split-footer-title": "6.00 EUR each",
+  "split-footer-detail": "2 people included",
+  "split-footer-ok": true,
+  "split-form-summary-title": "",
+  "split-form-summary-detail": "",
+  "split-rows": [
+    {
+      "entity_id": "20000000-0000-0000-0000-000000000001",
+      "name": "Ana",
+      "initial": "A",
+      "color_index": 0,
+      "included": true,
+      "computed_text": "6.00 EUR",
+      "input": "",
+      "input_visible": false,
+      "accessible_label": "Ana, 6.00 EUR"
+    },
+    {
+      "entity_id": "20000000-0000-0000-0000-000000000002",
+      "name": "Bo",
+      "initial": "B",
+      "color_index": 1,
+      "included": true,
+      "computed_text": "6.00 EUR",
+      "input": "",
+      "input_visible": false,
+      "accessible_label": "Bo, 6.00 EUR"
+    }
+  ]
 }

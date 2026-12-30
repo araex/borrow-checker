@@ -81,23 +81,34 @@ otherwise. Each phrase keeps its own tap target: the payer phrase opens a
 bottom sheet, the split phrase opens the split screen.
 There are no currency or time inputs in the shipped editor.
 
-- Splits: the member pills stay on the form in every mode. Equal mode: pills
-  toggle membership inline, with one per-person preview such as
-  "6.00 EUR each", shown once a positive amount and at least one picked
-  participant produce a preview; the empty-selection warning stays. Custom
-  and Remainder: pills show who participates (checked) and open the split
-  screen, with a live status line such as "0.00 EUR remaining" below them.
-- The "and split [equally ▾]" chip and the Custom/Remainder pills open the
-  split screen: a full screen with its own top bar (Back, "Split", Done),
-  the Equally/Custom/Remainder selector, and per-mode editors — the member
-  checklist for Equal, per-person share fields with the live remaining
-  amount for Custom and Remainder. Edits apply to the draft live; Done
-  returns keeping them, Back returns discarding that visit's changes (core
-  restores the snapshot taken when the screen opened). Invalid members keep
-  their impact note on the form pills and in the screen list.
-- Custom split: one share field per person, the helper line, and the live
-  remainder.
-- Save is disabled when no participant is picked or a picked member is no
+- Splits: Equal mode keeps the member pills on the form — pills toggle
+  membership inline, with one per-person preview such as "6.00 EUR each",
+  shown once a positive amount and at least one picked participant produce a
+  preview; the empty-selection warning stays. Both advanced choices read
+  "custom" on the form and render one tappable summary card instead of pills:
+  "3 people · Fully assigned" with up to three "Name amount" parts (plus
+  "· +N more"), or the actual problem with repair guidance on error. The chip
+  and the summary card open the same split screen.
+- The "and split [equally ›]" chip and the summary card open the split
+  screen: a full screen with its own top bar (Back, "Split", Done), the
+  description left and formatted total right, a two-tab Equally/Custom
+  selector, and — only on Custom — the labeled "Split leftover equally"
+  switch. The Custom tab opens the last advanced choice (default: switch on).
+  Each row has a checkable person target, avatar, name, computed share, and a
+  separate right-aligned field when applicable (Amount with an Auto
+  placeholder when the switch is on; Share accepting fractions like 1/2 when
+  off). Unchecked rows say "Excluded" with no active input; unchecking
+  suspends the raw text and rechecking restores it. A two-line result stays
+  pinned outside the scrolling rows, above the keyboard and safe area.
+  Edits apply to the draft live; Done returns keeping them (even when
+  incomplete), Back returns discarding that visit's changes (core restores
+  the snapshot taken when the screen opened). Each choice keeps its own
+  memory across switches (core `SplitChoicesDraft`); a restore that changes
+  the selection shows "Restored your earlier selection for this split."
+  Removed members keep their name and previous share visible with an explicit
+  Remove action in every choice until repaired.
+- Save is disabled when the active allocation is invalid, no participant is
+  picked, the amount is missing, or a member in any visited choice is no
   longer in the group (core/src/view.rs `can_save`). Invalid input shows an
   inline error and the form stays open (Flow 4).
 

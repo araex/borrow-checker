@@ -506,6 +506,59 @@ pub struct CustomShareDraft {
     pub input: String,
 }
 
+/// One row of a split choice in the split editor: an explicit inclusion bit
+/// plus the raw input text. Unchecking suspends the text (it is kept, so
+/// rechecking restores it); the inclusion bit — never the raw string — decides
+/// participation, so a checked manual blank is an error rather than a silent
+/// exclusion.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SplitChoiceRow {
+    pub member_id: Uuid,
+    pub included: bool,
+    pub input: String,
+}
+
+/// Per-choice split editor memory on the draft. Each choice is materialized on
+/// first visit and restored exactly afterwards; `None` means the choice was
+/// never visited (distinct from visited-but-empty). Draft-only UI state: it is
+/// projected onto the legacy `split_among`/`custom` representation for
+/// validation and saving, and never written into shared expense records,
+/// events or sync.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SplitChoicesDraft {
+    /// Equal choice rows (input always blank) once visited.
+    pub equal: Option<Vec<SplitChoiceRow>>,
+    /// "Split leftover equally" ON (stored `SplitMode::Remainder`) rows once
+    /// visited. Blank input on an included row is an automatic share.
+    pub remainder: Option<Vec<SplitChoiceRow>>,
+    /// Switch OFF (stored `SplitMode::Custom`) rows once visited. Included
+    /// rows hold a fixed amount or a fraction of the leftover.
+    pub custom: Option<Vec<SplitChoiceRow>>,
+    /// The last advanced choice visited; Equal is never stored here.
+    pub last_advanced: Option<SplitMode>,
+}
+
+impl SplitChoicesDraft {
+    /// The rows of one choice (`SplitMode::Equal`/`Custom`/`Remainder`).
+    pub fn rows(&self, mode: SplitMode) -> &Option<Vec<SplitChoiceRow>> {
+        match mode {
+            SplitMode::Equal => &self.equal,
+            SplitMode::Custom => &self.custom,
+            SplitMode::Remainder => &self.remainder,
+        }
+    }
+
+    /// Mutable access to one choice's rows.
+    pub fn rows_mut(&mut self, mode: SplitMode) -> &mut Option<Vec<SplitChoiceRow>> {
+        match mode {
+            SplitMode::Equal => &mut self.equal,
+            SplitMode::Custom => &mut self.custom,
+            SplitMode::Remainder => &mut self.remainder,
+        }
+    }
+}
+
 /// The expense editor draft (core-owned so it survives across shells).
 /// Amount/datetime/split inputs stay raw text — only the host parses them, and
 /// never back from a formatted display string.
@@ -527,6 +580,13 @@ pub struct ExpenseDraft {
     pub split_among: Vec<Uuid>,
     /// Custom mode: one input per group member.
     pub custom: Vec<CustomShareDraft>,
+    /// Split editor memory for all three choices. `None` until the split
+    /// editor initializes it from the legacy fields above (older serialized
+    /// drafts and shell-built drafts arrive without it). When present it is
+    /// authoritative; `split_among`/`custom` are kept as the active choice's
+    /// projection for validation and saving.
+    #[serde(default)]
+    pub split_choices: Option<SplitChoicesDraft>,
     pub error: Option<String>,
 }
 
@@ -543,6 +603,7 @@ impl Default for ExpenseDraft {
             split_mode: SplitMode::Equal,
             split_among: Vec::new(),
             custom: Vec::new(),
+            split_choices: None,
             error: None,
         }
     }

@@ -136,6 +136,10 @@ Tap **+** or open an expense. Enter the description, amount, payer and
 [splits](accounting.md#allocating-shares). Currency and time inputs are a
 target — the shipped editor has none (`SetDraftCurrency`/`SetDraftDatetime`
 events exist in the core without UI; EUR is the only supported currency).
+The split is edited on the full split screen (opened from the "and split"
+chip or the advanced-choice summary card): two tabs (Equally / Custom) plus
+the "Split leftover equally" switch select between three independently
+remembered choices; Done keeps the visit's edits, Back discards them.
 An edit replaces the full
 expense. Deleting removes it from balances and keeps its history.
 

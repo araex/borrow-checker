@@ -92,11 +92,16 @@ chooser, kind `ledger`), member details, "Add member", and "Settle up"
 ### Split screen
 
 Split configuration is a full screen (`SplitScreen` in slint/ui/app.slint),
-not a sheet: its own top bar (Back, "Split", Done), the
-Equally/Custom/Remainder selector, and per-mode editors — the member
-checklist for Equal, per-person share fields with the live remaining amount
-for Custom and Remainder. Opened from the expense form's split chip or its
-Custom/Remainder pills; closing returns focus to the opener. Edits apply to
-the draft live: Done keeps them, Back restores the core-side snapshot taken
-when the screen opened (`Event::SnapshotSplitDraft` /
-`Event::CloseSplitScreen`).
+not a sheet: its own top bar (Back, "Split", Done), the description left and
+formatted total right, a two-tab Equally/Custom selector, and — only on
+Custom — the labeled "Split leftover equally" switch (accessible role
+`switch`). Rows carry a checkable person target (accessible role `checkbox`),
+avatar, name, computed share, and a right-aligned field when applicable; the
+two-line result stays pinned in a Card outside the scrolling Flickable,
+above the keyboard and safe area, with `accessible-live-region: polite`.
+Opened from the expense form's split chip or its advanced-choice summary
+card; closing returns focus to the opener. Edits apply to the draft live:
+Done keeps them, Back restores the core-side snapshot taken when the screen
+opened (`Event::SnapshotSplitDraft` / `Event::CloseSplitScreen`), and the
+shell forces a full raw refresh on Back so restored text repaints even when
+mode and row IDs stayed unchanged.

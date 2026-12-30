@@ -50,7 +50,8 @@ use uuid::Uuid;
 
 use domain::{
     CustomShareDraft, Dispute, DomainEvent, EventEnvelope, Expense, ExpenseDraft, Group,
-    NewGroupDraft, Screen, SettleDraft, Settlement, SplitKind, SplitMode, StagedPerson,
+    NewGroupDraft, Screen, SettleDraft, Settlement, SplitChoiceRow, SplitChoicesDraft, SplitKind,
+    SplitMode, StagedPerson,
 };
 
 /// Application state owned by the core.
@@ -479,6 +480,11 @@ pub struct Session {
     /// drops it. Never persisted.
     #[serde(skip)]
     pub split_screen_snapshot: Option<ExpenseDraft>,
+    /// Transition notice shown after a mode switch restored a different
+    /// selection ("Restored your earlier selection for this split."). Cleared
+    /// on the next split edit or screen close. Transient, never persisted.
+    #[serde(skip)]
+    pub split_transition_notice: String,
     pub settle: SettleDraft,
     /// Proposed settlement plans from `Event::ProposeSettlementPlan`, one per
     /// currency with nonzero balances. Transient: holds the computed plans
@@ -1245,61 +1251,207 @@ fn dedup_draft(draft: &mut ExpenseDraft) {
     draft.custom.retain(|share| shares.insert(share.member_id));
 }
 
-fn nonblank_custom_ids(draft: &ExpenseDraft) -> BTreeSet<Uuid> {
-    draft
-        .custom
-        .iter()
-        .filter(|share| !share.input.trim().is_empty())
-        .map(|share| share.member_id)
+/// Initialize the split editor memory from the legacy draft fields when it is
+/// absent (older serialized drafts and shell-built drafts). Only the active
+/// choice becomes visited; rows exist solely for members in play (included or
+/// carrying input text), so a never-included member leaves no stale reference.
+fn ensure_split_choices(draft: &mut ExpenseDraft, roster: &[Uuid]) {
+    if draft.split_choices.is_some() {
+        return;
+    }
+    let mode = draft.split_mode;
+    let mut choices = SplitChoicesDraft::default();
+    match mode {
+        SplitMode::Equal => {
+            let mut seen = BTreeSet::new();
+            choices.equal = Some(
+                draft
+                    .split_among
+                    .iter()
+                    .filter(|id| seen.insert(**id))
+                    .map(|id| SplitChoiceRow {
+                        member_id: *id,
+                        included: true,
+                        input: String::new(),
+                    })
+                    .collect(),
+            );
+        }
+        SplitMode::Custom | SplitMode::Remainder => {
+            let mut seen = BTreeSet::new();
+            let mut rows: Vec<SplitChoiceRow> = Vec::new();
+            // Roster order first, then any extra (stale) IDs in vec order.
+            for id in roster
+                .iter()
+                .chain(draft.custom.iter().map(|share| &share.member_id))
+            {
+                if !seen.insert(*id) {
+                    continue;
+                }
+                let share = draft.custom.iter().find(|share| share.member_id == *id);
+                let decoded = match (mode, share) {
+                    // A legacy remainder "0" row is an explicit exclusion: it
+                    // leaves no memory row (rechecking later starts at Auto).
+                    (SplitMode::Remainder, Some(share))
+                        if validation::is_zero_amount(&share.input) =>
+                    {
+                        None
+                    }
+                    (SplitMode::Remainder, Some(share)) => Some(SplitChoiceRow {
+                        member_id: *id,
+                        included: true,
+                        input: share.input.clone(),
+                    }),
+                    (SplitMode::Remainder, None) => None,
+                    // A legacy custom blank row is an exclusion.
+                    (SplitMode::Custom, Some(share)) if share.input.trim().is_empty() => None,
+                    (SplitMode::Custom, Some(share)) => Some(SplitChoiceRow {
+                        member_id: *id,
+                        included: true,
+                        input: share.input.clone(),
+                    }),
+                    (SplitMode::Custom, None) => None,
+                    (SplitMode::Equal, _) => None,
+                };
+                if let Some(row) = decoded {
+                    rows.push(row);
+                }
+            }
+            *choices.rows_mut(mode) = Some(rows);
+            choices.last_advanced = Some(mode);
+        }
+    }
+    draft.split_choices = Some(choices);
+}
+
+/// Encode choice rows into the legacy `custom` vec for one advanced mode:
+/// an unchecked remainder row is an explicit zero (legacy exclusion), an
+/// unchecked custom row is blank (legacy exclusion), included rows keep their
+/// raw text.
+fn encode_legacy_rows(mode: SplitMode, rows: &[SplitChoiceRow]) -> Vec<CustomShareDraft> {
+    rows.iter()
+        .map(|row| CustomShareDraft {
+            member_id: row.member_id,
+            input: match (mode, row.included) {
+                (SplitMode::Remainder, false) => "0".to_string(),
+                (_, false) => String::new(),
+                (_, true) => row.input.clone(),
+            },
+        })
         .collect()
 }
 
-/// PoC mode switching: Custom materializes 1/N only when the nonblank custom
-/// set differs from the equal selection. Equal rebuilds its selection from
-/// nonblank custom fields. Otherwise both representations keep their text.
-fn materialize_custom_from_equal(draft: &mut ExpenseDraft) {
-    let selected: BTreeSet<Uuid> = draft.split_among.iter().copied().collect();
-    if selected == nonblank_custom_ids(draft) {
+/// Project the split editor memory onto the legacy draft fields so existing
+/// validation, saving and callers keep reading the active choice. `split_among`
+/// always mirrors the equal choice once visited; `custom` mirrors the active
+/// advanced choice (left untouched while Equal is active).
+fn sync_split_projection(draft: &mut ExpenseDraft) {
+    let Some(choices) = draft.split_choices.clone() else {
         return;
+    };
+    if let Some(rows) = &choices.equal {
+        draft.split_among = rows
+            .iter()
+            .filter(|row| row.included)
+            .map(|row| row.member_id)
+            .collect();
     }
-    let count = selected.len();
-    let mut seen = BTreeSet::new();
-    for share in &mut draft.custom {
-        seen.insert(share.member_id);
-        share.input = if selected.contains(&share.member_id) {
-            format!("1/{count}")
+    let mode = draft.split_mode;
+    if mode != SplitMode::Equal
+        && let Some(rows) = choices.rows(mode)
+    {
+        draft.custom = encode_legacy_rows(mode, rows);
+    }
+    dedup_draft(draft);
+}
+
+/// Whether two row sets pick different members (compared by UUID, never by
+/// position or name).
+fn membership_differs(a: &[SplitChoiceRow], b: &[SplitChoiceRow]) -> bool {
+    let picked = |rows: &[SplitChoiceRow]| {
+        rows.iter()
+            .filter(|row| row.included)
+            .map(|row| row.member_id)
+            .collect::<BTreeSet<_>>()
+    };
+    picked(a) != picked(b)
+}
+
+/// Activate `target`, materializing it from the current choice on first visit
+/// and restoring its own memory exactly afterwards (the reviewed `changeMode`
+/// rules). Returns the transition notice when a restore changes the selection.
+fn change_split_mode(draft: &mut ExpenseDraft, target: SplitMode) -> Option<String> {
+    let source_mode = draft.split_mode;
+    if source_mode == target {
+        return None;
+    }
+    let currency = draft.currency.clone();
+    let notice = {
+        let choices = draft.split_choices.as_mut()?;
+        let source_rows = choices.rows(source_mode).clone().unwrap_or_default();
+        if choices.rows(target).is_some() {
+            let target_rows = choices.rows(target).clone().unwrap_or_default();
+            membership_differs(&source_rows, &target_rows)
+                .then(|| "Restored your earlier selection for this split.".to_string())
         } else {
-            String::new()
-        };
+            // First visit: copy participation; excluded people stay excluded.
+            // Checked valid positive fixed amounts copy verbatim; every other
+            // checked recipient becomes Auto (remainder target) or a literal
+            // 1/N fraction (custom target), where N counts only checked
+            // non-fixed recipients. Entering Equal copies inclusion only.
+            let source_advanced = source_mode != SplitMode::Equal;
+            let is_fixed = |row: &SplitChoiceRow| {
+                source_advanced
+                    && row.included
+                    && matches!(
+                        validation::parse_share_input(&row.input, &currency),
+                        Ok(Some(SplitKind::Fixed(_)))
+                    )
+            };
+            let n = source_rows
+                .iter()
+                .filter(|row| row.included && !is_fixed(row))
+                .count();
+            let materialized: Vec<SplitChoiceRow> = source_rows
+                .iter()
+                .filter(|row| row.included || !row.input.trim().is_empty())
+                .map(|row| {
+                    if !row.included || target == SplitMode::Equal {
+                        SplitChoiceRow {
+                            member_id: row.member_id,
+                            included: row.included,
+                            input: String::new(),
+                        }
+                    } else if is_fixed(row) {
+                        SplitChoiceRow {
+                            member_id: row.member_id,
+                            included: true,
+                            input: row.input.clone(),
+                        }
+                    } else {
+                        SplitChoiceRow {
+                            member_id: row.member_id,
+                            included: true,
+                            input: if target == SplitMode::Custom {
+                                format!("1/{n}")
+                            } else {
+                                String::new()
+                            },
+                        }
+                    }
+                })
+                .collect();
+            *choices.rows_mut(target) = Some(materialized);
+            None
+        }
+    };
+    draft.split_mode = target;
+    if target != SplitMode::Equal
+        && let Some(choices) = draft.split_choices.as_mut()
+    {
+        choices.last_advanced = Some(target);
     }
-    for id in selected.difference(&seen) {
-        draft.custom.push(CustomShareDraft {
-            member_id: *id,
-            input: format!("1/{count}"),
-        });
-    }
-    dedup_draft(draft);
-}
-
-fn restore_equal_from_custom(draft: &mut ExpenseDraft, from: SplitMode) {
-    draft.split_among = draft
-        .custom
-        .iter()
-        // In remainder mode blank rows still participate (they share the
-        // remainder), so switching from remainder keeps every row picked.
-        .filter(|share| from == SplitMode::Remainder || !share.input.trim().is_empty())
-        .map(|share| share.member_id)
-        .collect();
-    dedup_draft(draft);
-}
-
-/// Equal → remainder: remainder has no exclusion (every row participates), so the
-/// per-member amounts reset to blank — everyone shares the remainder equally.
-fn materialize_remainder_from_equal(draft: &mut ExpenseDraft) {
-    for share in &mut draft.custom {
-        share.input = String::new();
-    }
-    dedup_draft(draft);
+    notice
 }
 
 fn read_history_command(model: &mut Model) -> Command<Effect, Event> {
@@ -4083,9 +4235,15 @@ impl App for BorrowChecker {
                     draft.datetime_text = String::new();
                 }
                 dedup_draft(&mut draft);
+                // Initialize the split editor memory from the loaded legacy
+                // fields: only the stored (or default Equal) choice starts
+                // visited.
+                ensure_split_choices(&mut draft, &participants);
+                sync_split_projection(&mut draft);
                 model.session.editing_expense = editing;
                 model.session.draft = draft;
                 model.session.split_screen_snapshot = None;
+                model.session.split_transition_notice.clear();
                 model.session.draft_open = None;
                 model.session.draft_group = Some(group_id);
                 model.session.revising_dispute = None;
@@ -4132,10 +4290,14 @@ impl App for BorrowChecker {
                 model.session.draft_group = None;
                 model.session.revising_dispute = None;
                 model.session.split_screen_snapshot = None;
+                model.session.split_transition_notice.clear();
                 bump_draft_revision(model);
                 render::render()
             }
             Event::SnapshotSplitDraft => {
+                // The snapshot captures the whole visit: every choice's
+                // memory, visited flags, suspended text, the last advanced
+                // choice and the active choice all ride inside the draft.
                 model.session.split_screen_snapshot = Some(model.session.draft.clone());
                 render::render()
             }
@@ -4145,10 +4307,19 @@ impl App for BorrowChecker {
                     model.session.draft = snapshot;
                     bump_draft_revision(model);
                 }
+                model.session.split_transition_notice.clear();
                 render::render()
             }
             Event::UpdateDraft(mut draft) => {
                 dedup_draft(&mut draft);
+                let roster = model
+                    .session
+                    .draft_group
+                    .or(model.session.current_group)
+                    .map(|group_id| editable_members(model, group_id))
+                    .unwrap_or_default();
+                ensure_split_choices(&mut draft, &roster);
+                sync_split_projection(&mut draft);
                 model.session.draft = draft;
                 bump_draft_revision(model);
                 render::render()
@@ -4203,107 +4374,117 @@ impl App for BorrowChecker {
                 render::render()
             }
             Event::SetDraftSplitMode(split_mode) => {
-                if model.session.draft.split_mode != split_mode
-                    && let Some(message) = open_draft_membership_error(model)
-                {
-                    // Switching is allowed while impacted, but never materialize
-                    // one representation over stale values in the other. Save
-                    // remains blocked until every impact is explicitly repaired.
-                    model.session.draft.split_mode = split_mode;
-                    model.session.draft.error = Some(message);
-                    bump_draft_revision(model);
-                    return render::render();
-                }
-                if model.session.draft.split_mode != split_mode {
-                    let from = model.session.draft.split_mode;
-                    match (from, split_mode) {
-                        (SplitMode::Equal, SplitMode::Custom) => {
-                            materialize_custom_from_equal(&mut model.session.draft)
-                        }
-                        (SplitMode::Equal, SplitMode::Remainder) => {
-                            materialize_remainder_from_equal(&mut model.session.draft)
-                        }
-                        (_, SplitMode::Equal) => {
-                            restore_equal_from_custom(&mut model.session.draft, from)
-                        }
-                        // Custom ↔ remainder share the per-member rows unchanged:
-                        // only the meaning of a blank row differs.
-                        (SplitMode::Custom, SplitMode::Remainder)
-                        | (SplitMode::Remainder, SplitMode::Custom) => {}
-                        // Same mode: unreachable behind the `!=` guard above.
-                        _ => {}
-                    }
-                }
-                model.session.draft.split_mode = split_mode;
+                // Switching is always allowed, including while a membership
+                // impact is open: each choice keeps its own memory, so a
+                // switch never materializes one representation over stale
+                // values in another. Save stays blocked until every impact is
+                // explicitly repaired.
+                let roster = model
+                    .session
+                    .draft_group
+                    .or(model.session.current_group)
+                    .map(|group_id| editable_members(model, group_id))
+                    .unwrap_or_default();
+                ensure_split_choices(&mut model.session.draft, &roster);
+                let notice = change_split_mode(&mut model.session.draft, split_mode);
+                model.session.split_transition_notice = notice.unwrap_or_default();
+                sync_split_projection(&mut model.session.draft);
+                refresh_open_draft_error(model);
                 bump_draft_revision(model);
                 render::render()
             }
             Event::ToggleDraftParticipant { id, checked } => {
-                if checked {
-                    if !model.session.draft.split_among.contains(&id) {
-                        model.session.draft.split_among.push(id);
-                    }
-                } else {
-                    model.session.draft.split_among.retain(|p| *p != id);
-                    let stale_membership = model
-                        .session
-                        .current_group
-                        .is_some_and(|group_id| !editable_members(model, group_id).contains(&id));
-                    if stale_membership {
-                        // Explicit deselection repairs both representations of a
-                        // removed person without choosing a replacement share.
-                        model
-                            .session
-                            .draft
-                            .custom
-                            .retain(|share| share.member_id != id);
+                // The checkbox applies to the active choice only. Unchecking
+                // suspends the row's raw text (rechecking restores it) and is
+                // never a stale-membership repair: the row — and its UUID —
+                // stays until an explicit removal.
+                let roster = model
+                    .session
+                    .draft_group
+                    .or(model.session.current_group)
+                    .map(|group_id| editable_members(model, group_id))
+                    .unwrap_or_default();
+                ensure_split_choices(&mut model.session.draft, &roster);
+                let mode = model.session.draft.split_mode;
+                if let Some(choices) = model.session.draft.split_choices.as_mut() {
+                    let rows = choices.rows_mut(mode).get_or_insert_with(Vec::new);
+                    if let Some(row) = rows.iter_mut().find(|row| row.member_id == id) {
+                        row.included = checked;
+                    } else {
+                        rows.push(SplitChoiceRow {
+                            member_id: id,
+                            included: checked,
+                            input: String::new(),
+                        });
                     }
                 }
-                dedup_draft(&mut model.session.draft);
+                model.session.split_transition_notice.clear();
+                sync_split_projection(&mut model.session.draft);
                 refresh_open_draft_error(model);
                 bump_draft_revision(model);
                 render::render()
             }
             Event::SetCustomShare { member_id, input } => {
-                if let Some(share) = model
+                // Share text applies to the active advanced choice only; the
+                // Equal choice has no share fields.
+                let roster = model
                     .session
-                    .draft
-                    .custom
-                    .iter_mut()
-                    .find(|share| share.member_id == member_id)
+                    .draft_group
+                    .or(model.session.current_group)
+                    .map(|group_id| editable_members(model, group_id))
+                    .unwrap_or_default();
+                ensure_split_choices(&mut model.session.draft, &roster);
+                let mode = model.session.draft.split_mode;
+                if mode != SplitMode::Equal
+                    && let Some(choices) = model.session.draft.split_choices.as_mut()
                 {
-                    share.input = input;
-                } else {
-                    model
-                        .session
-                        .draft
-                        .custom
-                        .push(CustomShareDraft { member_id, input });
+                    let rows = choices.rows_mut(mode).get_or_insert_with(Vec::new);
+                    if let Some(row) = rows.iter_mut().find(|row| row.member_id == member_id) {
+                        row.input = input;
+                    } else {
+                        rows.push(SplitChoiceRow {
+                            member_id,
+                            included: true,
+                            input,
+                        });
+                    }
                 }
-                dedup_draft(&mut model.session.draft);
+                model.session.split_transition_notice.clear();
+                sync_split_projection(&mut model.session.draft);
                 refresh_open_draft_error(model);
                 bump_draft_revision(model);
                 render::render()
             }
             Event::RemoveDraftCustomRow { member_id } => {
-                // Explicit row removal is also an explicit equal-selection repair,
-                // so either mode can resolve the same stale membership.
-                model
+                // Explicit repair: the UUID leaves every choice's memory, so
+                // one removal resolves the same stale membership everywhere.
+                let roster = model
                     .session
-                    .draft
-                    .custom
-                    .retain(|share| share.member_id != member_id);
-                let stale_membership = model.session.current_group.is_some_and(|group_id| {
-                    !editable_members(model, group_id).contains(&member_id)
-                });
-                if stale_membership {
+                    .draft_group
+                    .or(model.session.current_group)
+                    .map(|group_id| editable_members(model, group_id))
+                    .unwrap_or_default();
+                ensure_split_choices(&mut model.session.draft, &roster);
+                if let Some(choices) = model.session.draft.split_choices.as_mut() {
+                    for mode in [SplitMode::Equal, SplitMode::Custom, SplitMode::Remainder] {
+                        if let Some(rows) = choices.rows_mut(mode) {
+                            rows.retain(|row| row.member_id != member_id);
+                        }
+                    }
+                } else {
+                    model
+                        .session
+                        .draft
+                        .custom
+                        .retain(|share| share.member_id != member_id);
                     model
                         .session
                         .draft
                         .split_among
                         .retain(|id| *id != member_id);
                 }
-                dedup_draft(&mut model.session.draft);
+                model.session.split_transition_notice.clear();
+                sync_split_projection(&mut model.session.draft);
                 refresh_open_draft_error(model);
                 bump_draft_revision(model);
                 render::render()
@@ -4882,6 +5063,7 @@ impl App for BorrowChecker {
                             input: String::new(),
                         })
                         .collect(),
+                    split_choices: None,
                     error: None,
                 };
                 if matches!(
@@ -4924,8 +5106,11 @@ impl App for BorrowChecker {
                         .collect();
                 }
                 dedup_draft(&mut draft);
+                ensure_split_choices(&mut draft, &participants);
+                sync_split_projection(&mut draft);
                 model.session.editing_expense = Some(expense_id);
                 model.session.draft = draft;
+                model.session.split_transition_notice.clear();
                 model.session.draft_open = None;
                 model.session.draft_group = Some(group_id);
                 model.session.revising_dispute = Some(expense_id);
@@ -5322,6 +5507,7 @@ mod tests {
                     input: share.input.clone(),
                 })
                 .collect(),
+            split_choices: None,
             error: vm.error.clone(),
         }
     }
@@ -5433,19 +5619,19 @@ mod tests {
         }
     }
 
-    fn custom_input(vm: &EditorVm, member_id: Uuid) -> &str {
-        vm.custom_shares
-            .iter()
-            .find(|share| share.member_id == member_id)
-            .map(|share| share.input.as_str())
-            .unwrap()
-    }
-
     fn participant_checked(vm: &EditorVm, member_id: Uuid) -> bool {
         vm.equal_participants
             .iter()
             .find(|participant| participant.id == member_id)
             .map(|participant| participant.checked)
+            .unwrap()
+    }
+
+    /// The split screen's row for one member of the active choice.
+    fn split_row(vm: &EditorVm, member_id: Uuid) -> &SplitRowVm {
+        vm.split_rows
+            .iter()
+            .find(|row| row.member_id == member_id)
             .unwrap()
     }
 
@@ -5794,9 +5980,16 @@ mod tests {
             core.view().editor.error.as_deref(),
             Some("The ratios add up to 1/2, but must total 1. Adjust them.")
         );
+        // Reviewed behavior: an invalid allocation disables Save (can_save =
+        // no impacts && evaluation.ok), not only an empty selection.
         assert!(
-            core.view().editor.can_save,
-            "only an empty split disables Save"
+            !core.view().editor.can_save,
+            "an invalid allocation disables Save"
+        );
+        assert_eq!(core.view().editor.footer_title, "40.00 EUR unassigned");
+        assert_eq!(
+            core.view().editor.footer_detail,
+            "Fractions of 80.00 EUR must add up to 1."
         );
 
         core.process_event(Event::SetCustomShare {
@@ -5834,28 +6027,33 @@ mod tests {
         let bo = entity_id(&core, "Bo");
         let cleo = entity_id(&core, "Cleo");
         core.process_event(Event::OpenExpenseForm(None));
+        core.process_event(Event::SetDraftAmount("100".to_string()));
+        // Equal → Remainder first visit materializes Auto (blank) rows for the
+        // checked members: everyone shares the remainder equally.
         core.process_event(Event::SetDraftSplitMode(SplitMode::Remainder));
-        // Equal → remainder resets the per-member rows to blank: everyone shares
-        // the remainder equally.
         assert_eq!(core.view().editor.split_mode, SplitMode::Remainder);
-        assert_eq!(core.view().editor.split_mode_label, "remainder");
+        // Both advanced choices read "custom" on the form.
+        assert_eq!(core.view().editor.split_mode_label, "custom");
         assert!(
             core.view()
                 .editor
-                .custom_shares
+                .split_rows
                 .iter()
-                .all(|share| share.input.is_empty())
+                .all(|row| row.included && row.input.is_empty())
         );
         // All blank is a valid remainder split (pure remainder split).
         assert!(core.view().editor.can_save);
 
-        core.process_event(Event::SetDraftAmount("90".to_string()));
-        // 30 deducted for Ana; 60 remainder split equally between Bo and Cleo.
-        assert_eq!(core.view().editor.each_text, "30.00 EUR each");
+        // 20 deducted for Ana; the 80 remainder splits equally between the two
+        // Auto rows (Bo and Cleo).
         core.process_event(Event::SetCustomShare {
             member_id: ana,
-            input: "30".into(),
+            input: "20".into(),
         });
+        let editor = core.view().editor;
+        assert_eq!(editor.footer_title, "80.00 EUR left after fixed shares");
+        assert_eq!(editor.footer_detail, "2 people · 40.00 EUR each");
+        assert!(editor.can_save);
         let persisted = persist_effects(&core, Event::SubmitExpense);
         assert_eq!(core.view().editor.error, None);
         let group = core.view().group.unwrap();
@@ -5873,54 +6071,67 @@ mod tests {
                     SplitKind::Ratio(ratio) => ratio.to_string(),
                 })
         };
-        assert_eq!(kind_of(ana).as_deref(), Some("30"));
+        assert_eq!(kind_of(ana).as_deref(), Some("20"));
         assert_eq!(kind_of(bo).as_deref(), Some("1/2"));
         assert_eq!(kind_of(cleo).as_deref(), Some("1/2"));
-        // share_of: Ana owes 30, Bo and Cleo owe 30 each of the 90 total.
-        let thirty = crate::accounting::exact_decimal(&BigDecimal::from(30));
-        assert_eq!(crate::accounting::share_of(expense, ana), thirty);
-        assert_eq!(crate::accounting::share_of(expense, bo), thirty);
-        assert_eq!(crate::accounting::share_of(expense, cleo), thirty);
+        // share_of: Ana owes 20, Bo and Cleo owe 40 each of the 100 total.
+        let twenty = crate::accounting::exact_decimal(&BigDecimal::from(20));
+        let forty = crate::accounting::exact_decimal(&BigDecimal::from(40));
+        assert_eq!(crate::accounting::share_of(expense, ana), twenty);
+        assert_eq!(crate::accounting::share_of(expense, bo), forty);
+        assert_eq!(crate::accounting::share_of(expense, cleo), forty);
 
-        // Re-opening the saved expense restores blank rows for the remainder
-        // participants and the amount for the fixed one.
+        // Re-open the saved expense (the acknowledged save cleared the
+        // editor): the remainder participants reload as included Auto rows.
         core.process_event(Event::OpenExpenseForm(Some(expense.id)));
         let editor = core.view().editor;
         assert_eq!(editor.split_mode, SplitMode::Remainder);
+        assert!(editor.split_rows.iter().all(|row| row.included));
         let input_of = |id: Uuid| {
             editor
-                .custom_shares
+                .split_rows
                 .iter()
-                .find(|share| share.member_id == id)
-                .map(|share| share.input.clone())
+                .find(|row| row.member_id == id)
+                .map(|row| row.input.clone())
         };
-        assert_eq!(input_of(ana).as_deref(), Some("30"));
+        assert_eq!(input_of(ana).as_deref(), Some("20"));
         assert_eq!(input_of(bo).as_deref(), Some(""));
         assert_eq!(input_of(cleo).as_deref(), Some(""));
 
-        // remainder → equal keeps every participant picked (blank rows
-        // participated in remainder).
-        core.process_event(Event::SetDraftSplitMode(SplitMode::Equal));
-        let editor = core.view().editor;
-        assert!(
-            editor
-                .equal_participants
-                .iter()
-                .all(|participant| participant.checked)
-        );
-
-        // An explicit 0 excludes the member: Bo drops out, Cleo (blank)
-        // alone takes the 60 remainder after Ana's fixed 30.
-        core.process_event(Event::SetDraftSplitMode(SplitMode::Remainder));
-        core.process_event(Event::SetCustomShare {
-            member_id: ana,
-            input: "30".into(),
-        });
+        // An explicit zero on a checked row is an error now, not a silent
+        // exclusion.
         core.process_event(Event::SetCustomShare {
             member_id: bo,
             input: "0".into(),
         });
-        assert_eq!(core.view().editor.each_text, "60.00 EUR each");
+        let editor = core.view().editor;
+        assert_eq!(editor.footer_title, "Check Bo's share");
+        assert_eq!(editor.footer_detail, "Uncheck Bo to exclude them.");
+        assert!(!editor.can_save);
+        let effects = core.process_event(Event::SubmitExpense);
+        assert!(persist_operations(effects).is_empty());
+        assert_eq!(
+            core.view().editor.error.as_deref(),
+            Some("Uncheck Bo to exclude them.")
+        );
+
+        // Exclusion happens via the checkbox: unchecking Bo suspends his input
+        // text; Cleo (blank) alone takes the 80 remainder after Ana's fixed 20.
+        core.process_event(Event::ToggleDraftParticipant {
+            id: bo,
+            checked: false,
+        });
+        let editor = core.view().editor;
+        let bo_row = editor
+            .split_rows
+            .iter()
+            .find(|row| row.member_id == bo)
+            .unwrap();
+        assert!(!bo_row.included);
+        assert_eq!(bo_row.computed_text, "Excluded");
+        assert_eq!(bo_row.input, "0", "unchecking suspends the raw text");
+        assert_eq!(editor.footer_title, "80.00 EUR left after fixed shares");
+        assert_eq!(editor.footer_detail, "Cleo · 80.00 EUR");
         let persisted = persist_effects(&core, Event::SubmitExpense);
         assert_eq!(core.view().editor.error, None);
         let expense = &persisted[0].model.expenses[0];
@@ -5940,20 +6151,25 @@ mod tests {
                     && matches!(&split.kind, SplitKind::Ratio(r) if r.to_string() == "1/1"))
         );
 
-        // Re-opening loads the excluded member as an explicit 0, not a blank
-        // row — otherwise saving would enroll Bo in the remainder.
+        // Re-opening keeps the exclusion: the stored Remainder projection
+        // encodes the unchecked row as "0", which loads as no memory row — Bo
+        // reopens unchecked, not as a blank Auto row that would re-enroll him.
         core.process_event(Event::OpenExpenseForm(Some(expense.id)));
         let editor = core.view().editor;
-        let input_of = |id: Uuid| {
+        assert_eq!(editor.split_mode, SplitMode::Remainder);
+        let row_of = |id: Uuid| {
             editor
-                .custom_shares
+                .split_rows
                 .iter()
-                .find(|share| share.member_id == id)
-                .map(|share| share.input.clone())
+                .find(|row| row.member_id == id)
+                .cloned()
+                .unwrap()
         };
-        assert_eq!(input_of(ana).as_deref(), Some("30"));
-        assert_eq!(input_of(bo).as_deref(), Some("0"));
-        assert_eq!(input_of(cleo).as_deref(), Some(""));
+        assert!(row_of(ana).included);
+        assert_eq!(row_of(ana).input, "20");
+        assert!(!row_of(bo).included);
+        assert!(row_of(cleo).included);
+        assert_eq!(row_of(cleo).input, "");
         // Saving the reloaded draft unchanged keeps Bo excluded.
         let resaved = persist_effects(&core, Event::SubmitExpense);
         assert_eq!(core.view().editor.error, None);
@@ -5965,14 +6181,15 @@ mod tests {
                 .iter()
                 .all(|split| split.member_id != bo)
         );
-        core.process_event(Event::OpenExpenseForm(Some(expense.id)));
 
-        // Fixed shares covering the total are rejected (Cleo stays blank,
-        // so there is a remainder pool but no room in it).
-        core.process_event(Event::SetDraftSplitMode(SplitMode::Remainder));
+        // Fixed shares covering the total are rejected while an Auto row
+        // remains (Cleo stays blank, so there is a remainder pool but no room
+        // in it). Re-open the saved expense first: the acknowledged save
+        // cleared the editor draft.
+        core.process_event(Event::OpenExpenseForm(Some(expense.id)));
         core.process_event(Event::SetCustomShare {
             member_id: bo,
-            input: "60".into(),
+            input: "80".into(),
         });
         core.process_event(Event::SubmitExpense);
         assert_eq!(
@@ -7199,7 +7416,11 @@ mod tests {
         let vm = core.view();
         assert_eq!(vm.editor.each_text, "6.00 EUR each");
         assert_eq!(vm.editor.assigned_text, "12.00 EUR of 12.00 EUR ✓");
-        assert_eq!(vm.editor.bar.len(), 2);
+        // The pinned two-line footer replaces the old allocation bar.
+        assert_eq!(vm.editor.footer_title, "6.00 EUR each");
+        assert_eq!(vm.editor.footer_detail, "2 people included");
+        assert!(vm.editor.footer_ok);
+        assert_eq!(vm.editor.custom_hint, "Select who shares this expense.");
         assert!(vm.editor.equal_preview_visible);
         assert!(vm.editor.can_save);
 
@@ -7210,6 +7431,9 @@ mod tests {
         assert!(!vm.editor.can_save);
         assert!(!vm.editor.equal_preview_visible);
         assert_eq!(vm.editor.save_hint, "Select at least one participant.");
+        assert_eq!(vm.editor.footer_title, "Select at least one person.");
+        assert_eq!(vm.editor.footer_detail, "");
+        assert!(!vm.editor.footer_ok);
         for id in [ana, bo] {
             core.process_event(Event::ToggleDraftParticipant { id, checked: true });
         }
@@ -7228,7 +7452,15 @@ mod tests {
         let vm = core.view();
         assert!(vm.editor.can_save);
         assert_eq!(vm.editor.assigned_text, "12.00 EUR of 12.00 EUR ✓");
-        assert_eq!(vm.editor.remainder_text, "0.00 EUR remaining");
+        // Advanced choices pin the evaluation footer as the remainder line.
+        assert_eq!(vm.editor.footer_title, "Fully assigned");
+        assert_eq!(vm.editor.footer_detail, "12.00 EUR across 2 people");
+        assert!(vm.editor.footer_ok);
+        assert_eq!(vm.editor.remainder_text, "Fully assigned");
+        assert_eq!(
+            vm.editor.custom_hint,
+            "Enter amounts or fractions like 1/2. Fractions apply after fixed amounts."
+        );
         assert!(!vm.editor.equal_preview_visible);
     }
 
@@ -7249,7 +7481,7 @@ mod tests {
         core.process_event(Event::OpenExpenseForm(None));
         core.process_event(Event::SetDraftAmount("12".into()));
 
-        // Equal mode: pills mirror the picked members.
+        // Equal mode: pills mirror the equal choice's inclusion flags.
         assert!(pill_checked(&core, ana));
         assert!(pill_checked(&core, bo));
         core.process_event(Event::ToggleDraftParticipant {
@@ -7259,29 +7491,62 @@ mod tests {
         assert!(pill_checked(&core, ana));
         assert!(!pill_checked(&core, bo));
 
-        // Custom mode: pills follow the share inputs, not the dormant equal
-        // selection (Bo is still picked in split_among).
+        // Custom mode (first visit) materializes from the equal choice: the
+        // excluded Bo stays excluded. Pills mirror the active choice's
+        // checkboxes, not the share text.
         core.process_event(Event::SetDraftSplitMode(SplitMode::Custom));
         assert!(pill_checked(&core, ana));
         assert!(!pill_checked(&core, bo));
+        // Typing a share for a member with no row creates an included row…
         core.process_event(Event::SetCustomShare {
             member_id: bo,
             input: "6".into(),
         });
         assert!(pill_checked(&core, bo));
+        // …but editing an existing row's text never changes inclusion:
+        // clearing the input leaves the pill checked (a checked blank is an
+        // error, not a silent exclusion).
         core.process_event(Event::SetCustomShare {
             member_id: bo,
             input: String::new(),
         });
+        assert!(pill_checked(&core, bo));
+        assert_eq!(core.view().editor.footer_title, "Check Bo's share");
+        assert_eq!(
+            core.view().editor.footer_detail,
+            "Enter a share or uncheck Bo."
+        );
+        // The checkbox alone flips the pill.
+        core.process_event(Event::ToggleDraftParticipant {
+            id: bo,
+            checked: false,
+        });
         assert!(!pill_checked(&core, bo));
+        core.process_event(Event::ToggleDraftParticipant {
+            id: bo,
+            checked: true,
+        });
+        assert!(pill_checked(&core, bo));
 
-        // Remainder mode: blank rows participate, an explicit 0 excludes.
+        // Remainder mode (first visit): both checked rows materialize as Auto.
         core.process_event(Event::SetDraftSplitMode(SplitMode::Remainder));
         assert!(pill_checked(&core, ana));
         assert!(pill_checked(&core, bo));
+        // A typed zero errors but does not uncheck the pill…
         core.process_event(Event::SetCustomShare {
             member_id: bo,
             input: "0".into(),
+        });
+        assert!(pill_checked(&core, bo));
+        assert_eq!(core.view().editor.footer_title, "Check Bo's share");
+        assert_eq!(
+            core.view().editor.footer_detail,
+            "Uncheck Bo to exclude them."
+        );
+        // …only the checkbox excludes.
+        core.process_event(Event::ToggleDraftParticipant {
+            id: bo,
+            checked: false,
         });
         assert!(!pill_checked(&core, bo));
     }
@@ -10108,9 +10373,11 @@ mod tests {
             core.process_event(Event::ToggleDraftParticipant { id, checked: false });
         }
         let vm = core.view();
+        // Equal with a valid amount and zero picked is still a valid preview…
         assert!(vm.editor.preview_valid);
         assert!(!vm.editor.assigned_ok);
         assert!(!vm.editor.equal_preview_visible);
+        // …but Save needs a selection.
         assert!(!vm.editor.can_save);
 
         core.process_event(Event::SetDraftSplitMode(SplitMode::Custom));
@@ -10123,24 +10390,35 @@ mod tests {
             input: "1/1".into(),
         });
         let vm = core.view();
+        // Fixed 12 already covers the total, so the 1/1 ratio has nothing
+        // left to share: invalid math, exact allocated still equals the total.
         assert!(!vm.editor.preview_valid);
         assert!(vm.editor.assigned_ok);
-        assert!(vm.editor.can_save);
+        assert!(!vm.editor.can_save, "invalid math disables Save");
+        assert_eq!(vm.editor.footer_title, "Nothing left to share");
+        assert_eq!(
+            vm.editor.footer_detail,
+            "Reduce a fixed amount or exclude the others."
+        );
 
+        // Over-assignment: Ana's fixed 20 exceeds the 12 total with Bo
+        // excluded via the checkbox.
         core.process_event(Event::SetCustomShare {
             member_id: ana,
             input: "20".into(),
         });
-        core.process_event(Event::SetCustomShare {
-            member_id: bo,
-            input: String::new(),
+        core.process_event(Event::ToggleDraftParticipant {
+            id: bo,
+            checked: false,
         });
         let vm = core.view();
         assert!(!vm.editor.preview_valid);
         assert!(!vm.editor.assigned_ok);
-        assert!(
-            vm.editor.bar[0].fraction > 1.0,
-            "the VM may expose an invalid fraction; only the UI clamps it"
+        assert!(!vm.editor.can_save);
+        assert_eq!(vm.editor.footer_title, "8.00 EUR over");
+        assert_eq!(
+            vm.editor.footer_detail,
+            "Reduce the fixed amounts to fit 12.00 EUR."
         );
     }
 
@@ -10151,14 +10429,22 @@ mod tests {
         let bo = entity_id(&core, "Bo");
         core.process_event(Event::OpenExpenseForm(None));
         let vm = core.view();
-        assert_eq!(vm.editor.each_text, "— each");
+        // No amount yet: the assigned line keeps its em dashes, the per-person
+        // line is empty and the footer asks for an amount.
+        assert_eq!(vm.editor.each_text, "");
         assert_eq!(vm.editor.assigned_text, "— of —");
-        assert_eq!(vm.editor.remainder_text, "— remaining");
-        assert_eq!(vm.editor.bar.len(), 2);
+        assert_eq!(vm.editor.remainder_text, "");
+        assert_eq!(vm.editor.context_total, "Set amount");
+        assert_eq!(vm.editor.footer_title, "Enter an expense amount");
+        assert_eq!(
+            vm.editor.footer_detail,
+            "Return to the expense to set a positive total."
+        );
+        assert!(!vm.editor.footer_ok);
         assert!(!vm.editor.equal_preview_visible);
-        assert!(vm.editor.bar.iter().all(|segment| segment.fraction == 0.0));
         assert!(!vm.editor.preview_valid);
         assert!(!vm.editor.assigned_ok);
+        assert!(!vm.editor.can_save);
 
         for id in [ana, bo] {
             core.process_event(Event::ToggleDraftParticipant { id, checked: false });
@@ -10167,24 +10453,42 @@ mod tests {
             core.view().editor.save_hint,
             "Select at least one participant."
         );
+        assert_eq!(
+            core.view().editor.footer_title,
+            "Select at least one person."
+        );
         core.process_event(Event::SetDraftSplitMode(SplitMode::Custom));
         let vm = core.view();
-        assert_eq!(vm.editor.each_text, "— each");
+        assert_eq!(vm.editor.each_text, "");
         assert_eq!(vm.editor.assigned_text, "— of —");
-        assert_eq!(vm.editor.remainder_text, "— remaining");
-        assert!(vm.editor.bar.iter().all(|segment| segment.fraction == 0.0));
+        // Advanced choices pin the footer title as the remainder line.
+        assert_eq!(vm.editor.remainder_text, "Select at least one person.");
 
+        // An invalid amount with a valid selection still asks for an amount.
         core.process_event(Event::SetDraftAmount("not-a-number".into()));
-        let vm = core.view();
-        assert_eq!(vm.editor.each_text, "— each");
-        assert_eq!(vm.editor.assigned_text, "— of —");
-        assert_eq!(vm.editor.remainder_text, "— remaining");
-        assert!(vm.editor.bar.iter().all(|segment| segment.fraction == 0.0));
-
-        core.process_event(Event::SetDraftAmount("12".into()));
+        core.process_event(Event::ToggleDraftParticipant {
+            id: ana,
+            checked: true,
+        });
         core.process_event(Event::SetCustomShare {
             member_id: ana,
             input: "6".into(),
+        });
+        let vm = core.view();
+        assert_eq!(vm.editor.each_text, "");
+        assert_eq!(vm.editor.assigned_text, "— of —");
+        assert_eq!(vm.editor.context_total, "Set amount");
+        assert_eq!(vm.editor.footer_title, "Enter an expense amount");
+        assert_eq!(
+            vm.editor.footer_detail,
+            "Return to the expense to set a positive total."
+        );
+        assert!(!vm.editor.preview_valid);
+
+        core.process_event(Event::SetDraftAmount("12".into()));
+        core.process_event(Event::ToggleDraftParticipant {
+            id: bo,
+            checked: true,
         });
         core.process_event(Event::SetCustomShare {
             member_id: bo,
@@ -10193,7 +10497,9 @@ mod tests {
         let vm = core.view();
         assert!(vm.editor.preview_valid);
         assert!(vm.editor.assigned_ok);
-        assert!(vm.editor.bar.iter().any(|segment| segment.fraction > 0.0));
+        assert!(vm.editor.can_save);
+        assert_eq!(vm.editor.assigned_text, "12.00 EUR of 12.00 EUR ✓");
+        assert_eq!(vm.editor.footer_title, "Fully assigned");
     }
 
     #[test]
@@ -10253,82 +10559,878 @@ mod tests {
 
     #[test]
     fn split_mode_switch_restores_selection_and_preserves_custom_text() {
-        let core = setup_two_members();
+        let core = setup_three_members();
         let ana = entity_id(&core, "Ana");
         let bo = entity_id(&core, "Bo");
+        let cleo = entity_id(&core, "Cleo");
         core.process_event(Event::OpenExpenseForm(None));
+        core.process_event(Event::SetDraftAmount("100".into()));
+        // Custom first visit from Equal materializes 1/N for the checked
+        // members; then the worked rows are 20, 1/4, 3/4.
+        core.process_event(Event::SetDraftSplitMode(SplitMode::Custom));
+        core.process_event(Event::SetCustomShare {
+            member_id: ana,
+            input: "20".into(),
+        });
+        core.process_event(Event::SetCustomShare {
+            member_id: bo,
+            input: "1/4".into(),
+        });
+        core.process_event(Event::SetCustomShare {
+            member_id: cleo,
+            input: "3/4".into(),
+        });
+        let vm = core.view();
+        assert_eq!(vm.editor.footer_title, "Fully assigned");
+        assert!(vm.editor.can_save);
+
+        // Switch to Remainder (first visit): the checked fixed 20 copies
+        // verbatim; the ratio rows become Auto — 20/40/40.
+        core.process_event(Event::SetDraftSplitMode(SplitMode::Remainder));
+        let vm = core.view();
+        assert_eq!(split_row(&vm.editor, ana).input, "20");
+        assert_eq!(split_row(&vm.editor, bo).input, "");
+        assert_eq!(split_row(&vm.editor, cleo).input, "");
+        assert_eq!(split_row(&vm.editor, ana).computed_text, "20.00 EUR");
+        assert_eq!(split_row(&vm.editor, bo).computed_text, "40.00 EUR");
+        assert_eq!(split_row(&vm.editor, cleo).computed_text, "40.00 EUR");
+        assert_eq!(vm.editor.footer_title, "80.00 EUR left after fixed shares");
+        assert_eq!(vm.editor.footer_detail, "2 people · 40.00 EUR each");
+        assert_eq!(vm.editor.transition_notice, "");
+
+        // Edit the fixed amount in Remainder: 30/35/35.
+        core.process_event(Event::SetCustomShare {
+            member_id: ana,
+            input: "30".into(),
+        });
+        let vm = core.view();
+        assert_eq!(split_row(&vm.editor, ana).computed_text, "30.00 EUR");
+        assert_eq!(split_row(&vm.editor, bo).computed_text, "35.00 EUR");
+        assert_eq!(split_row(&vm.editor, cleo).computed_text, "35.00 EUR");
+
+        // Switch back to Custom: the ORIGINAL custom memory (20, 1/4, 3/4)
+        // is restored exactly, not the edited remainder values.
+        core.process_event(Event::SetDraftSplitMode(SplitMode::Custom));
+        let vm = core.view();
+        assert_eq!(split_row(&vm.editor, ana).input, "20");
+        assert_eq!(split_row(&vm.editor, bo).input, "1/4");
+        assert_eq!(split_row(&vm.editor, cleo).input, "3/4");
+        assert_eq!(split_row(&vm.editor, bo).computed_text, "20.00 EUR");
+        assert_eq!(split_row(&vm.editor, cleo).computed_text, "60.00 EUR");
+        // Same included set on both sides → no transition notice.
+        assert_eq!(vm.editor.transition_notice, "");
+
+        // Switch to Remainder again: its own edited memory (30, Auto, Auto)
+        // returns.
+        core.process_event(Event::SetDraftSplitMode(SplitMode::Remainder));
+        let vm = core.view();
+        assert_eq!(split_row(&vm.editor, ana).input, "30");
+        assert_eq!(split_row(&vm.editor, bo).input, "");
+        assert_eq!(split_row(&vm.editor, bo).computed_text, "35.00 EUR");
+        assert_eq!(split_row(&vm.editor, cleo).computed_text, "35.00 EUR");
+
+        // Uncheck Bo in Remainder, then visit Equal and back: exclusion is
+        // per-choice memory, so the unchecked Bo does not rejoin Remainder…
         core.process_event(Event::ToggleDraftParticipant {
             id: bo,
             checked: false,
         });
-        core.process_event(Event::SetDraftSplitMode(SplitMode::Custom));
+        assert!(!split_row(&core.view().editor, bo).included);
+        core.process_event(Event::SetDraftSplitMode(SplitMode::Equal));
+        core.process_event(Event::SetDraftSplitMode(SplitMode::Remainder));
         let vm = core.view();
-        assert_eq!(custom_input(&vm.editor, ana), "1/1");
-        assert_eq!(custom_input(&vm.editor, bo), "");
+        assert!(
+            !split_row(&vm.editor, bo).included,
+            "unchecked Bo does not rejoin"
+        );
+        // …and the restore that changes the included set shows the notice.
+        assert_eq!(
+            vm.editor.transition_notice,
+            "Restored your earlier selection for this split."
+        );
 
-        core.process_event(Event::SetCustomShare {
-            member_id: ana,
-            input: "6".into(),
-        });
-        core.process_event(Event::SetCustomShare {
-            member_id: bo,
-            input: "6".into(),
-        });
+        // Equal keeps its own memory: everyone is still included there.
         core.process_event(Event::SetDraftSplitMode(SplitMode::Equal));
         let vm = core.view();
         assert!(participant_checked(&vm.editor, ana));
         assert!(participant_checked(&vm.editor, bo));
-        assert_eq!(custom_input(&vm.editor, ana), "6");
-        assert_eq!(custom_input(&vm.editor, bo), "6");
+        assert!(participant_checked(&vm.editor, cleo));
+    }
 
+    // -------------------------------------------------------------------
+    // Split editor acceptance tests (reviewed two-tab + leftover-switch
+    // behavior).
+    // -------------------------------------------------------------------
+
+    #[test]
+    fn acceptance_equal_split_footer_and_empty_selection() {
+        let core = setup_three_members();
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        let cleo = entity_id(&core, "Cleo");
+        core.process_event(Event::OpenExpenseForm(None));
+        core.process_event(Event::SetDraftAmount("18".into()));
+        // Exclude Cleo: Ana and Bo share the 18 equally.
+        core.process_event(Event::ToggleDraftParticipant {
+            id: cleo,
+            checked: false,
+        });
+        let vm = core.view();
+        assert_eq!(vm.editor.each_text, "9.00 EUR each");
+        assert_eq!(vm.editor.footer_title, "9.00 EUR each");
+        assert_eq!(vm.editor.footer_detail, "2 people included");
+        assert!(vm.editor.footer_ok);
+        assert!(vm.editor.can_save);
+        // Exclude Bo too: Ana alone takes the 18.
         core.process_event(Event::ToggleDraftParticipant {
             id: bo,
             checked: false,
         });
-        core.process_event(Event::SetDraftSplitMode(SplitMode::Custom));
         let vm = core.view();
-        assert_eq!(custom_input(&vm.editor, ana), "1/1");
-        assert_eq!(custom_input(&vm.editor, bo), "");
-
-        core.process_event(Event::SetCustomShare {
-            member_id: ana,
-            input: "4".into(),
-        });
-        core.process_event(Event::SetCustomShare {
-            member_id: bo,
-            input: String::new(),
-        });
-        core.process_event(Event::SetDraftSplitMode(SplitMode::Equal));
-        let vm = core.view();
-        assert!(participant_checked(&vm.editor, ana));
-        assert!(!participant_checked(&vm.editor, bo));
-        assert_eq!(custom_input(&vm.editor, ana), "4");
-
-        core.process_event(Event::SetDraftSplitMode(SplitMode::Custom));
-        let vm = core.view();
-        assert_eq!(
-            custom_input(&vm.editor, ana),
-            "4",
-            "matching sets preserve custom text instead of re-materializing 1/N"
-        );
+        assert_eq!(vm.editor.each_text, "18.00 EUR each");
+        assert_eq!(vm.editor.footer_detail, "1 person included");
         assert!(vm.editor.can_save);
-        core.process_event(Event::SetCustomShare {
-            member_id: ana,
-            input: String::new(),
-        });
-        assert!(!core.view().editor.can_save);
-        core.process_event(Event::SetCustomShare {
-            member_id: ana,
-            input: "1".into(),
-        });
-        assert!(core.view().editor.can_save);
-
-        core.process_event(Event::SetDraftSplitMode(SplitMode::Equal));
+        // Exclude everyone: the empty selection blocks Save and a direct
+        // SubmitExpense persists nothing.
         core.process_event(Event::ToggleDraftParticipant {
             id: ana,
             checked: false,
         });
-        assert!(!core.view().editor.can_save);
+        let vm = core.view();
+        assert_eq!(vm.editor.footer_title, "Select at least one person.");
+        assert_eq!(vm.editor.footer_detail, "");
+        assert!(!vm.editor.footer_ok);
+        assert!(!vm.editor.can_save);
+        assert_eq!(vm.editor.save_hint, "Select at least one participant.");
+        let effects = core.process_event(Event::SubmitExpense);
+        assert!(persist_operations(effects).is_empty());
+        assert_eq!(
+            core.view().editor.error.as_deref(),
+            Some("Select at least one participant.")
+        );
+        assert!(core.view().group.unwrap().expenses.is_empty());
+    }
+
+    #[test]
+    fn acceptance_equal_rounding_and_custom_materialization_skips_excluded() {
+        let core = setup_three_members();
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        let cleo = entity_id(&core, "Cleo");
+        core.process_event(Event::OpenExpenseForm(None));
+        core.process_event(Event::SetDraftAmount("100".into()));
+        // Three included Equal: 100/3 is approximate, formatted half-even
+        // with a "~" prefix.
+        let vm = core.view();
+        assert_eq!(vm.editor.each_text, "~33.33 EUR each");
+        assert_eq!(vm.editor.footer_title, "~33.33 EUR each");
+        assert!(vm.editor.footer_ok);
+        assert!(vm.editor.can_save);
+        // Exclude Bo before the first Custom visit: only Ana and Cleo share.
+        core.process_event(Event::ToggleDraftParticipant {
+            id: bo,
+            checked: false,
+        });
+        assert_eq!(core.view().editor.each_text, "50.00 EUR each");
+        // The first Custom visit materializes 1/N fractions for the checked
+        // members only.
+        core.process_event(Event::SetDraftSplitMode(SplitMode::Custom));
+        let vm = core.view();
+        assert_eq!(split_row(&vm.editor, ana).input, "1/2");
+        assert_eq!(split_row(&vm.editor, cleo).input, "1/2");
+        assert!(!split_row(&vm.editor, bo).included);
+        assert!(vm.editor.can_save);
+        // Save: only Ana and Cleo are in the split — no phantom Bo.
+        let persisted = persist_effects(&core, Event::SubmitExpense);
+        assert_eq!(core.view().editor.error, None);
+        let expense = &persisted[0].model.expenses[0];
+        assert_eq!(expense.money.split_mode, SplitMode::Custom);
+        assert_eq!(expense.money.splits.len(), 2);
+        assert!(
+            expense
+                .money
+                .splits
+                .iter()
+                .all(|split| split.member_id != bo)
+        );
+        // Reopen: Bo stays out; no phantom row re-enrolls him on resave.
+        core.process_event(Event::OpenExpenseForm(Some(expense.id)));
+        let vm = core.view();
+        assert_eq!(vm.editor.split_mode, SplitMode::Custom);
+        assert!(!split_row(&vm.editor, bo).included);
+        assert_eq!(split_row(&vm.editor, ana).input, "1/2");
+        assert_eq!(split_row(&vm.editor, cleo).input, "1/2");
+        let resaved = persist_effects(&core, Event::SubmitExpense);
+        assert_eq!(core.view().editor.error, None);
+        let resaved_expense = &resaved[0].model.expenses.last().unwrap();
+        assert_eq!(resaved_expense.money.splits.len(), 2);
+        assert!(
+            resaved_expense
+                .money
+                .splits
+                .iter()
+                .all(|split| split.member_id != bo)
+        );
+    }
+
+    #[test]
+    fn acceptance_remainder_footer_form_summary_and_unchecked() {
+        let core = setup_three_members();
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        let cleo = entity_id(&core, "Cleo");
+        core.process_event(Event::OpenExpenseForm(None));
+        core.process_event(Event::SetDraftAmount("100".into()));
+        core.process_event(Event::SetDraftSplitMode(SplitMode::Remainder));
+        core.process_event(Event::SetCustomShare {
+            member_id: ana,
+            input: "20".into(),
+        });
+        let vm = core.view();
+        assert_eq!(vm.editor.footer_title, "80.00 EUR left after fixed shares");
+        assert_eq!(vm.editor.footer_detail, "2 people · 40.00 EUR each");
+        assert_eq!(vm.editor.form_summary_title, "3 people · Fully assigned");
+        assert_eq!(
+            vm.editor.form_summary_detail,
+            "Ana 20.00 · Bo 40.00 · Cleo 40.00 EUR"
+        );
+        // Uncheck Bo only: Cleo is the sole Auto recipient and takes the
+        // whole 80 remainder, shown with the one-recipient "{name} · {each}"
+        // detail.
+        core.process_event(Event::ToggleDraftParticipant {
+            id: bo,
+            checked: false,
+        });
+        let vm = core.view();
+        assert_eq!(vm.editor.footer_title, "80.00 EUR left after fixed shares");
+        assert_eq!(vm.editor.footer_detail, "Cleo · 80.00 EUR");
+        assert!(vm.editor.can_save);
+        core.process_event(Event::ToggleDraftParticipant {
+            id: bo,
+            checked: true,
+        });
+        // Uncheck Bo and Cleo: Ana keeps her fixed 20 and the 80 remainder
+        // has no Auto row left to absorb it, so it reads as unassigned (the
+        // fixed-only remainder rule) rather than being silently assigned.
+        core.process_event(Event::ToggleDraftParticipant {
+            id: bo,
+            checked: false,
+        });
+        core.process_event(Event::ToggleDraftParticipant {
+            id: cleo,
+            checked: false,
+        });
+        let vm = core.view();
+        assert_eq!(vm.editor.footer_title, "80.00 EUR unassigned");
+        assert_eq!(
+            vm.editor.footer_detail,
+            "Clear a field to split the rest automatically."
+        );
+        assert!(!vm.editor.can_save);
+        // Clear Ana's fixed field: she is the sole Auto row and takes the
+        // whole total, shown with the one-auto "{name} · {each}" detail.
+        core.process_event(Event::SetCustomShare {
+            member_id: ana,
+            input: String::new(),
+        });
+        let vm = core.view();
+        assert_eq!(vm.editor.footer_title, "100.00 EUR shared equally");
+        assert_eq!(vm.editor.footer_detail, "Ana · 100.00 EUR");
+        assert!(vm.editor.can_save);
+    }
+
+    #[test]
+    fn acceptance_over_covering_and_valid_fixed_amounts() {
+        let core = setup_three_members();
+        let ana = entity_id(&core, "Ana");
+        core.process_event(Event::OpenExpenseForm(None));
+        core.process_event(Event::SetDraftAmount("100".into()));
+        core.process_event(Event::SetDraftSplitMode(SplitMode::Remainder));
+        // Fixed 150 over the 100 total.
+        core.process_event(Event::SetCustomShare {
+            member_id: ana,
+            input: "150".into(),
+        });
+        let vm = core.view();
+        assert_eq!(vm.editor.footer_title, "50.00 EUR over");
+        assert_eq!(
+            vm.editor.footer_detail,
+            "Reduce the fixed amounts to fit 100.00 EUR."
+        );
+        assert!(!vm.editor.can_save);
+        // Done keeps the draft; Save stays disabled and a direct
+        // SubmitExpense persists nothing.
+        core.process_event(Event::SnapshotSplitDraft);
+        core.process_event(Event::CloseSplitScreen { restore: false });
+        let vm = core.view();
+        assert_eq!(split_row(&vm.editor, ana).input, "150");
+        assert!(!vm.editor.can_save);
+        let effects = core.process_event(Event::SubmitExpense);
+        assert!(persist_operations(effects).is_empty());
+        // Fixed 100 covers the total while Auto rows remain: nothing left.
+        core.process_event(Event::SetCustomShare {
+            member_id: ana,
+            input: "100".into(),
+        });
+        let vm = core.view();
+        assert_eq!(vm.editor.footer_title, "Nothing left to share");
+        assert_eq!(
+            vm.editor.footer_detail,
+            "Reduce a fixed amount or exclude the others."
+        );
+        assert!(!vm.editor.can_save);
+        let effects = core.process_event(Event::SubmitExpense);
+        assert!(persist_operations(effects).is_empty());
+        // Fixed 20 leaves 80 for the two Auto rows: valid again.
+        core.process_event(Event::SetCustomShare {
+            member_id: ana,
+            input: "20".into(),
+        });
+        let vm = core.view();
+        assert_eq!(vm.editor.footer_title, "80.00 EUR left after fixed shares");
+        assert_eq!(vm.editor.footer_detail, "2 people · 40.00 EUR each");
+        assert!(vm.editor.can_save);
+    }
+
+    #[test]
+    fn acceptance_all_fixed_amounts_in_both_switch_positions() {
+        for mode in [SplitMode::Remainder, SplitMode::Custom] {
+            let core = setup_three_members();
+            let ana = entity_id(&core, "Ana");
+            let bo = entity_id(&core, "Bo");
+            let cleo = entity_id(&core, "Cleo");
+            core.process_event(Event::OpenExpenseForm(None));
+            core.process_event(Event::SetDraftAmount("100".into()));
+            core.process_event(Event::SetDraftSplitMode(mode));
+            for (id, input) in [(ana, "20"), (bo, "20"), (cleo, "10")] {
+                core.process_event(Event::SetCustomShare {
+                    member_id: id,
+                    input: input.into(),
+                });
+            }
+            let vm = core.view();
+            assert_eq!(vm.editor.footer_title, "50.00 EUR unassigned", "{mode:?}");
+            let expected_detail = if mode == SplitMode::Remainder {
+                "Clear a field to split the rest automatically."
+            } else {
+                "Increase a share or include someone else."
+            };
+            assert_eq!(vm.editor.footer_detail, expected_detail, "{mode:?}");
+            assert!(!vm.editor.can_save, "{mode:?}");
+            // 20+20+60 covers the 100 exactly.
+            core.process_event(Event::SetCustomShare {
+                member_id: cleo,
+                input: "60".into(),
+            });
+            let vm = core.view();
+            assert_eq!(vm.editor.footer_title, "Fully assigned", "{mode:?}");
+            assert!(vm.editor.can_save, "{mode:?}");
+            let persisted = persist_effects(&core, Event::SubmitExpense);
+            assert_eq!(core.view().editor.error, None, "{mode:?}");
+            let expense = &persisted[0].model.expenses[0];
+            assert_eq!(expense.money.split_mode, mode, "{mode:?}");
+            // Reopen and push the fixed sum over the total.
+            core.process_event(Event::OpenExpenseForm(Some(expense.id)));
+            core.process_event(Event::SetCustomShare {
+                member_id: cleo,
+                input: "70".into(),
+            });
+            let vm = core.view();
+            assert_eq!(vm.editor.footer_title, "10.00 EUR over", "{mode:?}");
+            assert_eq!(
+                vm.editor.footer_detail, "Reduce the fixed amounts to fit 100.00 EUR.",
+                "{mode:?}"
+            );
+            assert!(!vm.editor.can_save, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn acceptance_fractions_with_fixed_amount() {
+        let core = setup_three_members();
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        let cleo = entity_id(&core, "Cleo");
+        core.process_event(Event::OpenExpenseForm(None));
+        core.process_event(Event::SetDraftAmount("100".into()));
+        core.process_event(Event::SetDraftSplitMode(SplitMode::Custom));
+        core.process_event(Event::SetCustomShare {
+            member_id: ana,
+            input: "20".into(),
+        });
+        core.process_event(Event::SetCustomShare {
+            member_id: bo,
+            input: "1/4".into(),
+        });
+        core.process_event(Event::SetCustomShare {
+            member_id: cleo,
+            input: "3/4".into(),
+        });
+        // 20 fixed + fractions 1/4 + 3/4 of the 80 remainder: fully assigned.
+        let vm = core.view();
+        assert_eq!(vm.editor.footer_title, "Fully assigned");
+        assert!(vm.editor.can_save);
+        let persisted = persist_effects(&core, Event::SubmitExpense);
+        assert_eq!(core.view().editor.error, None);
+        let expense = &persisted[0].model.expenses[0];
+        assert_eq!(expense.money.splits.len(), 3);
+
+        // Reopen; 1/2 + 3/4 overshoots the remainder.
+        core.process_event(Event::OpenExpenseForm(Some(expense.id)));
+        core.process_event(Event::SetCustomShare {
+            member_id: bo,
+            input: "1/2".into(),
+        });
+        let vm = core.view();
+        assert_eq!(vm.editor.footer_title, "20.00 EUR over");
+        assert_eq!(
+            vm.editor.footer_detail,
+            "Fractions of 80.00 EUR must add up to 1."
+        );
+        assert!(!vm.editor.can_save);
+
+        // 1/4 + 1/2 leaves part of the remainder unassigned.
+        core.process_event(Event::SetCustomShare {
+            member_id: bo,
+            input: "1/4".into(),
+        });
+        core.process_event(Event::SetCustomShare {
+            member_id: cleo,
+            input: "1/2".into(),
+        });
+        let vm = core.view();
+        assert_eq!(vm.editor.footer_title, "20.00 EUR unassigned");
+        assert_eq!(
+            vm.editor.footer_detail,
+            "Fractions of 80.00 EUR must add up to 1."
+        );
+        assert!(!vm.editor.can_save);
+
+        // A fixed sum above the total takes precedence over the ratios.
+        core.process_event(Event::SetCustomShare {
+            member_id: ana,
+            input: "150".into(),
+        });
+        core.process_event(Event::SetCustomShare {
+            member_id: cleo,
+            input: "3/4".into(),
+        });
+        let vm = core.view();
+        assert_eq!(vm.editor.footer_title, "50.00 EUR over");
+        assert_eq!(
+            vm.editor.footer_detail,
+            "Reduce the fixed amounts to fit 100.00 EUR."
+        );
+        assert!(!vm.editor.can_save);
+        let effects = core.process_event(Event::SubmitExpense);
+        assert!(persist_operations(effects).is_empty());
+        assert_eq!(
+            core.view().editor.error.as_deref(),
+            Some("The fixed shares already cover the total. Remove some or leave a remainder.")
+        );
+    }
+
+    #[test]
+    fn acceptance_blank_zero_and_unchecked_rows() {
+        let core = setup_three_members();
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        let cleo = entity_id(&core, "Cleo");
+        core.process_event(Event::OpenExpenseForm(None));
+        core.process_event(Event::SetDraftAmount("90".into()));
+
+        // Remainder: a blank (Auto) row participates in the remainder.
+        core.process_event(Event::SetDraftSplitMode(SplitMode::Remainder));
+        core.process_event(Event::SetCustomShare {
+            member_id: ana,
+            input: "30".into(),
+        });
+        let vm = core.view();
+        assert_eq!(vm.editor.footer_title, "60.00 EUR left after fixed shares");
+        assert_eq!(vm.editor.footer_detail, "2 people · 30.00 EUR each");
+        assert!(vm.editor.can_save);
+
+        // A typed zero on a checked row errors instead of excluding.
+        core.process_event(Event::SetCustomShare {
+            member_id: bo,
+            input: "0".into(),
+        });
+        let vm = core.view();
+        assert_eq!(
+            split_row(&vm.editor, bo).error_text,
+            "Uncheck Bo to exclude them."
+        );
+        assert_eq!(vm.editor.footer_title, "Check Bo's share");
+        assert!(!vm.editor.can_save);
+
+        // Unchecking suspends the input text; rechecking restores it.
+        core.process_event(Event::ToggleDraftParticipant {
+            id: bo,
+            checked: false,
+        });
+        let vm = core.view();
+        assert_eq!(split_row(&vm.editor, bo).input, "0");
+        assert_eq!(split_row(&vm.editor, bo).computed_text, "Excluded");
+        assert!(!split_row(&vm.editor, bo).input_visible);
+        core.process_event(Event::ToggleDraftParticipant {
+            id: bo,
+            checked: true,
+        });
+        let vm = core.view();
+        assert_eq!(
+            split_row(&vm.editor, bo).input,
+            "0",
+            "rechecking restores the suspended text"
+        );
+        assert!(split_row(&vm.editor, bo).input_visible);
+        // Clear the zero so Bo is a plain Auto row again.
+        core.process_event(Event::SetCustomShare {
+            member_id: bo,
+            input: String::new(),
+        });
+
+        // Custom: a checked blank row is an error, not a silent exclusion.
+        core.process_event(Event::SetDraftSplitMode(SplitMode::Custom));
+        core.process_event(Event::SetCustomShare {
+            member_id: ana,
+            input: "30".into(),
+        });
+        core.process_event(Event::SetCustomShare {
+            member_id: bo,
+            input: "30".into(),
+        });
+        core.process_event(Event::SetCustomShare {
+            member_id: cleo,
+            input: "30".into(),
+        });
+        assert!(core.view().editor.can_save);
+        core.process_event(Event::SetCustomShare {
+            member_id: cleo,
+            input: String::new(),
+        });
+        let vm = core.view();
+        assert_eq!(
+            split_row(&vm.editor, cleo).error_text,
+            "Enter a share or uncheck Cleo."
+        );
+        assert_eq!(vm.editor.footer_title, "Check Cleo's share");
+        assert!(!vm.editor.can_save);
+        // Uncheck Cleo to exclude him explicitly, then rebalance the fixed
+        // shares so the split is valid without him.
+        core.process_event(Event::ToggleDraftParticipant {
+            id: cleo,
+            checked: false,
+        });
+        core.process_event(Event::SetCustomShare {
+            member_id: bo,
+            input: "60".into(),
+        });
+        let vm = core.view();
+        assert_eq!(vm.editor.footer_title, "Fully assigned");
+        assert!(vm.editor.can_save);
+
+        // Excluded rows stay out through save, edit and resave.
+        let persisted = persist_effects(&core, Event::SubmitExpense);
+        assert_eq!(core.view().editor.error, None);
+        let expense = &persisted[0].model.expenses[0];
+        assert_eq!(expense.money.split_mode, SplitMode::Custom);
+        assert_eq!(expense.money.splits.len(), 2);
+        assert!(
+            expense
+                .money
+                .splits
+                .iter()
+                .all(|split| split.member_id != cleo)
+        );
+        core.process_event(Event::OpenExpenseForm(Some(expense.id)));
+        let vm = core.view();
+        assert!(
+            !split_row(&vm.editor, cleo).included,
+            "excluded row stays out on reopen"
+        );
+        let resaved = persist_effects(&core, Event::SubmitExpense);
+        assert_eq!(core.view().editor.error, None);
+        let resaved_expense = &resaved[0].model.expenses.last().unwrap();
+        assert!(
+            resaved_expense
+                .money
+                .splits
+                .iter()
+                .all(|split| split.member_id != cleo)
+        );
+    }
+
+    #[test]
+    fn acceptance_change_total_and_missing_amount_done() {
+        let core = setup_three_members();
+        let ana = entity_id(&core, "Ana");
+        core.process_event(Event::OpenExpenseForm(None));
+        core.process_event(Event::SetDraftAmount("120".into()));
+        core.process_event(Event::SetDraftSplitMode(SplitMode::Remainder));
+        core.process_event(Event::SetCustomShare {
+            member_id: ana,
+            input: "30".into(),
+        });
+        // 30 fixed + two Auto at 120 → 45 each.
+        let vm = core.view();
+        assert_eq!(vm.editor.footer_title, "90.00 EUR left after fixed shares");
+        assert_eq!(vm.editor.footer_detail, "2 people · 45.00 EUR each");
+        assert!(vm.editor.can_save);
+        // Changing the total recomputes the same rows.
+        core.process_event(Event::SetDraftAmount("60".into()));
+        let vm = core.view();
+        assert_eq!(vm.editor.footer_title, "30.00 EUR left after fixed shares");
+        assert_eq!(vm.editor.footer_detail, "2 people · 15.00 EUR each");
+        // A missing amount disables Save, but Done keeps the draft.
+        core.process_event(Event::SetDraftAmount(String::new()));
+        core.process_event(Event::SnapshotSplitDraft);
+        core.process_event(Event::CloseSplitScreen { restore: false });
+        let vm = core.view();
+        assert_eq!(vm.editor.footer_title, "Enter an expense amount");
+        assert_eq!(
+            vm.editor.footer_detail,
+            "Return to the expense to set a positive total."
+        );
+        assert_eq!(vm.editor.context_total, "Set amount");
+        assert!(!vm.editor.can_save);
+        assert_eq!(
+            split_row(&vm.editor, ana).input,
+            "30",
+            "Done keeps the draft"
+        );
+        let effects = core.process_event(Event::SubmitExpense);
+        assert!(persist_operations(effects).is_empty());
+    }
+
+    #[test]
+    fn acceptance_back_restores_snapshot_done_keeps_draft() {
+        let core = setup_three_members();
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        let cleo = entity_id(&core, "Cleo");
+        core.process_event(Event::OpenExpenseForm(None));
+        core.process_event(Event::SetDraftAmount("100".into()));
+        core.process_event(Event::SetDraftSplitMode(SplitMode::Remainder));
+        core.process_event(Event::SetCustomShare {
+            member_id: ana,
+            input: "20".into(),
+        });
+        core.process_event(Event::SnapshotSplitDraft);
+
+        // Same-mode text edit, then Back: the displayed text is restored.
+        core.process_event(Event::SetCustomShare {
+            member_id: ana,
+            input: "50".into(),
+        });
+        assert_eq!(split_row(&core.view().editor, ana).input, "50");
+        core.process_event(Event::CloseSplitScreen { restore: true });
+        assert_eq!(split_row(&core.view().editor, ana).input, "20");
+
+        // Cross-mode visit, then Back: all choices and visited flags restore.
+        core.process_event(Event::SnapshotSplitDraft);
+        core.process_event(Event::SetDraftSplitMode(SplitMode::Custom));
+        core.process_event(Event::SetCustomShare {
+            member_id: bo,
+            input: "1/2".into(),
+        });
+        core.process_event(Event::CloseSplitScreen { restore: true });
+        let vm = core.view();
+        assert_eq!(vm.editor.split_mode, SplitMode::Remainder);
+        assert_eq!(split_row(&vm.editor, ana).input, "20");
+        assert_eq!(split_row(&vm.editor, bo).input, "");
+        // The Custom choice was never visited: switching to it re-materializes
+        // from the restored remainder rows instead of restoring a visit.
+        core.process_event(Event::SetDraftSplitMode(SplitMode::Custom));
+        let vm = core.view();
+        assert_eq!(split_row(&vm.editor, ana).input, "20");
+        assert_eq!(split_row(&vm.editor, bo).input, "1/2");
+        assert_eq!(split_row(&vm.editor, cleo).input, "1/2");
+
+        // Done preserves invalid raw text.
+        core.process_event(Event::SnapshotSplitDraft);
+        core.process_event(Event::SetCustomShare {
+            member_id: ana,
+            input: "not-a-number".into(),
+        });
+        core.process_event(Event::CloseSplitScreen { restore: false });
+        let vm = core.view();
+        assert_eq!(split_row(&vm.editor, ana).input, "not-a-number");
+        assert!(!vm.editor.can_save);
+
+        // Save/reopen starts only with the saved choice.
+        core.process_event(Event::SetCustomShare {
+            member_id: ana,
+            input: "20".into(),
+        });
+        let persisted = persist_effects(&core, Event::SubmitExpense);
+        assert_eq!(core.view().editor.error, None);
+        let expense = &persisted[0].model.expenses[0];
+        assert_eq!(expense.money.split_mode, SplitMode::Custom);
+        core.process_event(Event::OpenExpenseForm(Some(expense.id)));
+        let vm = core.view();
+        assert_eq!(vm.editor.split_mode, SplitMode::Custom);
+        assert_eq!(split_row(&vm.editor, ana).input, "20");
+        // The Remainder choice was never visited in the reopened draft: the
+        // first visit materializes from the loaded Custom rows (the fixed 20
+        // copies verbatim; the fraction rows become Auto).
+        core.process_event(Event::SetDraftSplitMode(SplitMode::Remainder));
+        let vm = core.view();
+        assert_eq!(split_row(&vm.editor, ana).input, "20");
+        assert_eq!(split_row(&vm.editor, bo).input, "");
+        assert_eq!(split_row(&vm.editor, cleo).input, "");
+    }
+
+    #[test]
+    fn acceptance_removed_member_warning_repair_and_back() {
+        let core = setup_three_members();
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        let group_id = core.view().groups[0].id;
+        core.process_event(Event::OpenExpenseForm(None));
+        core.process_event(Event::SetDraftAmount("100".into()));
+        core.process_event(Event::SetDraftPayer(Some(bo)));
+        core.process_event(Event::SetDraftSplitMode(SplitMode::Remainder));
+        core.process_event(Event::SetCustomShare {
+            member_id: bo,
+            input: "30".into(),
+        });
+        core.process_event(Event::SnapshotSplitDraft);
+
+        // Remove Bo: he is only referenced by the open draft, so the removal
+        // is allowed and the warning appears.
+        core.process_event(Event::RemoveMember {
+            group_id,
+            member_id: bo,
+        });
+        let vm = core.view();
+        assert!(!vm.editor.can_save);
+        assert_eq!(vm.editor.draft_impacts.len(), 3);
+        assert_eq!(
+            vm.editor.footer_title,
+            "Bo is no longer in this group. Choose another payer."
+        );
+        assert_eq!(vm.editor.footer_detail, "");
+
+        // The warning follows choice switches: every visited choice keeps its
+        // own stale row until an explicit repair.
+        core.process_event(Event::SetDraftSplitMode(SplitMode::Custom));
+        let vm = core.view();
+        assert!(!vm.editor.can_save);
+        assert!(!vm.editor.draft_impacts.is_empty());
+        assert_eq!(
+            vm.editor.footer_title,
+            "Bo is no longer in this group. Choose another payer."
+        );
+        core.process_event(Event::SetDraftSplitMode(SplitMode::Remainder));
+        assert!(!core.view().editor.draft_impacts.is_empty());
+
+        // Explicit repair removes Bo from every choice; the stale payer still
+        // blocks until replaced.
+        core.process_event(Event::RemoveDraftCustomRow { member_id: bo });
+        let vm = core.view();
+        assert_eq!(vm.editor.draft_impacts.len(), 1);
+        assert_eq!(vm.editor.draft_impacts[0].field, DraftImpactField::Payer);
+        let effects = core.process_event(Event::SubmitExpense);
+        assert!(persist_operations(effects).is_empty());
+        assert_eq!(
+            core.view().editor.error.as_deref(),
+            Some("Bo is no longer in this group. Choose another payer.")
+        );
+
+        // Back restores the snapshot — and with it the warning.
+        core.process_event(Event::CloseSplitScreen { restore: true });
+        let vm = core.view();
+        assert_eq!(
+            vm.editor.draft_impacts.len(),
+            3,
+            "Back restores the warning"
+        );
+        assert!(!vm.editor.can_save);
+
+        // Replace the payer and repair again: save succeeds without Bo.
+        core.process_event(Event::SetDraftPayer(Some(ana)));
+        core.process_event(Event::RemoveDraftCustomRow { member_id: bo });
+        assert!(core.view().editor.draft_impacts.is_empty());
+        let persisted = persist_effects(&core, Event::SubmitExpense);
+        assert_eq!(core.view().editor.error, None);
+        let expense = &persisted[0].model.expenses[0];
+        assert_eq!(expense.paid_by, ana);
+        assert!(
+            expense
+                .money
+                .splits
+                .iter()
+                .all(|split| split.member_id != bo)
+        );
+    }
+
+    #[test]
+    fn acceptance_worked_transition_case_round_trip() {
+        let core = setup_three_members();
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        let cleo = entity_id(&core, "Cleo");
+        core.process_event(Event::OpenExpenseForm(None));
+        core.process_event(Event::SetDraftAmount("100".into()));
+        core.process_event(Event::SetDraftSplitMode(SplitMode::Custom));
+        core.process_event(Event::SetCustomShare {
+            member_id: ana,
+            input: "20".into(),
+        });
+        core.process_event(Event::SetCustomShare {
+            member_id: bo,
+            input: "1/4".into(),
+        });
+        core.process_event(Event::SetCustomShare {
+            member_id: cleo,
+            input: "3/4".into(),
+        });
+        // Remainder first visit materializes 20, Auto, Auto → 20/40/40.
+        core.process_event(Event::SetDraftSplitMode(SplitMode::Remainder));
+        let vm = core.view();
+        assert_eq!(split_row(&vm.editor, ana).computed_text, "20.00 EUR");
+        assert_eq!(split_row(&vm.editor, bo).computed_text, "40.00 EUR");
+        assert_eq!(split_row(&vm.editor, cleo).computed_text, "40.00 EUR");
+        // Edit the fixed amount to 30 → 30/35/35, then save in Remainder.
+        core.process_event(Event::SetCustomShare {
+            member_id: ana,
+            input: "30".into(),
+        });
+        let vm = core.view();
+        assert_eq!(split_row(&vm.editor, bo).computed_text, "35.00 EUR");
+        assert_eq!(split_row(&vm.editor, cleo).computed_text, "35.00 EUR");
+        let persisted = persist_effects(&core, Event::SubmitExpense);
+        assert_eq!(core.view().editor.error, None);
+        let expense = &persisted[0].model.expenses[0];
+        assert_eq!(expense.money.split_mode, SplitMode::Remainder);
+        let kind_of = |id: Uuid| {
+            expense
+                .money
+                .splits
+                .iter()
+                .find(|split| split.member_id == id)
+                .map(|split| match &split.kind {
+                    SplitKind::Fixed(amount) => amount.to_string(),
+                    SplitKind::Ratio(ratio) => ratio.to_string(),
+                })
+        };
+        assert_eq!(kind_of(ana).as_deref(), Some("30"));
+        assert_eq!(kind_of(bo).as_deref(), Some("1/2"));
+        assert_eq!(kind_of(cleo).as_deref(), Some("1/2"));
+
+        // Reopen: only the saved Remainder choice starts visited.
+        core.process_event(Event::OpenExpenseForm(Some(expense.id)));
+        let vm = core.view();
+        assert_eq!(vm.editor.split_mode, SplitMode::Remainder);
+        assert_eq!(split_row(&vm.editor, ana).input, "30");
+        assert_eq!(vm.editor.custom_tab_target, "remainder");
+        // The first Custom visit after reopen materializes from the loaded
+        // remainder rows: the fixed 30 copies; the Auto rows become 1/2.
+        core.process_event(Event::SetDraftSplitMode(SplitMode::Custom));
+        let vm = core.view();
+        assert_eq!(split_row(&vm.editor, ana).input, "30");
+        assert_eq!(split_row(&vm.editor, bo).input, "1/2");
+        assert_eq!(split_row(&vm.editor, cleo).input, "1/2");
     }
 
     #[test]

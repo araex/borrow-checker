@@ -11,13 +11,12 @@ use std::str::FromStr;
 
 use bigdecimal::BigDecimal;
 use num_bigint::{BigInt, Sign};
-use num_traits::ToPrimitive;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::domain::{
-    Dispute, EventEnvelope, Expense, ExpenseDraft, Group, Member, NavTab, Ratio, Screen, SplitKind,
-    SplitMode,
+    Dispute, EventEnvelope, Expense, ExpenseDraft, Group, Member, NavTab, Ratio, Screen,
+    SplitChoiceRow, SplitKind, SplitMode,
 };
 use crate::replay::CausalIndex;
 use crate::{
@@ -326,14 +325,6 @@ pub struct DraftImpactVm {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct BarSegmentVm {
-    pub color_index: u8,
-    /// Visual proportion only. All validation and preview text uses exact
-    /// decimal/rational values, never this float.
-    pub fraction: f32,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EditorVm {
     pub editing: Option<Uuid>,
     pub amount_text: String,
@@ -346,19 +337,21 @@ pub struct EditorVm {
     pub split_mode: SplitMode,
     pub split_mode_label: String,
     pub equal_participants: Vec<ParticipantVm>,
-    /// Member pills for the expense form, mode-aware: in Equal mode the picked
-    /// members (same as `equal_participants`); in Custom mode the members with
-    /// a non-blank share input; in Remainder mode the participating members
-    /// (blank rows share the remainder, an explicit 0 excludes). `valid` and
-    /// `impact` carry stale-member state independently of `checked`.
+    /// Member pills for the expense form, mirroring the active choice's
+    /// inclusion. Equal mode renders them as inline toggles; advanced choices
+    /// render the summary card instead. `valid` and `impact` carry stale-member
+    /// state independently of `checked`.
     pub split_pills: Vec<ParticipantVm>,
     pub custom_shares: Vec<CustomShareVm>,
+    /// The split screen's active-choice rows: inclusion, raw input, computed
+    /// share, inline error and stale-member state.
+    #[serde(default)]
+    pub split_rows: Vec<SplitRowVm>,
     #[serde(default)]
     pub custom_hint: String,
     pub each_text: String,
     pub assigned_text: String,
     pub remainder_text: String,
-    pub bar: Vec<BarSegmentVm>,
     /// Whether the draft's amount/share inputs form a valid preview. This is
     /// independent of `can_save`, which only describes participant selection.
     pub preview_valid: bool,
@@ -371,6 +364,40 @@ pub struct EditorVm {
     pub equal_preview_visible: bool,
     pub can_save: bool,
     pub save_hint: String,
+    /// The split screen's pinned two-line result (membership impacts take
+    /// precedence over the evaluation copy).
+    #[serde(default)]
+    pub footer_title: String,
+    #[serde(default)]
+    pub footer_detail: String,
+    #[serde(default)]
+    pub footer_ok: bool,
+    /// The expense form's advanced-choice summary card.
+    #[serde(default)]
+    pub form_summary_title: String,
+    #[serde(default)]
+    pub form_summary_detail: String,
+    /// Whether the split screen shows the "Split leftover equally" switch
+    /// (any advanced choice) and its state (Remainder = on).
+    #[serde(default)]
+    pub switch_visible: bool,
+    #[serde(default)]
+    pub switch_on: bool,
+    /// The choice the Custom tab opens from Equal ("remainder" / "custom").
+    #[serde(default)]
+    pub custom_tab_target: String,
+    /// "Restored your earlier selection for this split." after a restore that
+    /// changed the selection; empty otherwise.
+    #[serde(default)]
+    pub transition_notice: String,
+    /// The formatted total for the split screen header ("Set amount" when the
+    /// amount is missing or invalid).
+    #[serde(default)]
+    pub context_total: String,
+    /// Included rows in the active choice (drives the empty-selection warning,
+    /// decoupled from the other save blockers).
+    #[serde(default)]
+    pub selection_count: usize,
     /// Optional fixed conversion rate to the home currency (fx design): the
     /// rate text, the home currency it targets, and a live preview of the
     /// frozen converted amount when the inputs parse.
@@ -1185,312 +1212,380 @@ fn build_group(
     }
 }
 
-struct EditorPreviews {
-    each_text: String,
-    assigned_text: String,
-    remainder_text: String,
-    bar: Vec<BarSegmentVm>,
-    preview_valid: bool,
-    assigned_ok: bool,
-    /// Whether the equal editor renders its per-person preview line: a
-    /// positive amount and at least one checked participant. Always false
-    /// outside equal mode. Independent of `can_save`.
-    equal_preview_visible: bool,
+/// How one row of the active split choice participates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowKind {
+    Excluded,
+    EqualShare,
+    Auto,
+    Fixed,
+    Fraction,
 }
 
-/// PoC-compatible empty/invalid amount preview. Keep one zero-width segment
-/// per participant so the track and avatar colors remain stable while every
-/// proportion is exactly zero. No currency-formatted placeholder is invented.
-fn invalid_amount_previews(
-    draft: &ExpenseDraft,
-    equal_participants: &[ParticipantVm],
-    custom_shares: &[CustomShareVm],
-) -> EditorPreviews {
-    let bar = match draft.split_mode {
-        SplitMode::Equal => equal_participants
-            .iter()
-            .map(|participant| BarSegmentVm {
-                color_index: participant.color_index,
-                fraction: 0.0,
-            })
-            .collect(),
-        SplitMode::Custom | SplitMode::Remainder => custom_shares
-            .iter()
-            .map(|share| BarSegmentVm {
-                color_index: share.color_index,
-                fraction: 0.0,
-            })
-            .collect(),
-    };
-    EditorPreviews {
-        each_text: "— each".to_string(),
-        assigned_text: "— of —".to_string(),
-        remainder_text: "— remaining".to_string(),
-        bar,
-        preview_valid: false,
-        assigned_ok: false,
-        equal_preview_visible: false,
+/// One row of the split screen's active choice: explicit inclusion, the raw
+/// input (suspended while unchecked), the computed share and any inline error.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SplitRowVm {
+    pub member_id: Uuid,
+    pub name: String,
+    pub color_index: u8,
+    pub included: bool,
+    /// Computed share under the name (advanced choices) or the read-only
+    /// equal amount (Equal); "Excluded" when the row is unchecked.
+    pub computed_text: String,
+    /// Raw input text; kept while unchecked so rechecking restores it.
+    pub input: String,
+    /// Whether the row renders an editable share field (advanced, included,
+    /// not stale).
+    pub input_visible: bool,
+    /// Visible field label ("Amount" / "Share"); empty for Equal rows.
+    pub field_label: String,
+    /// Field placeholder ("Auto" / "e.g. 1/2"); empty when none.
+    pub placeholder: String,
+    /// Inline field error.
+    pub error_text: String,
+    /// False when the member is no longer in the group.
+    pub valid: bool,
+    #[serde(default)]
+    pub impact: Option<String>,
+    #[serde(default)]
+    pub remove_label: String,
+    /// "Previous share · 30.00 EUR" for a stale row when computable.
+    #[serde(default)]
+    pub previous_share_text: String,
+    pub accessible_label: String,
+}
+
+struct EvaluatedRow {
+    kind: RowKind,
+    computed: String,
+    error: String,
+}
+
+/// The reviewed split evaluation's outcome for the active choice.
+struct SplitEvaluation {
+    rows: Vec<EvaluatedRow>,
+    /// Fully valid: selection, fields, amount and allocation math all pass.
+    ok: bool,
+    footer_title: String,
+    footer_detail: String,
+    /// Advanced-choice form summary (empty in Equal mode).
+    form_title: String,
+    form_detail: String,
+    /// Equal-mode per-person preview line.
+    each_text: String,
+    assigned_text: String,
+    /// Fields + amount + math valid, independent of participant selection.
+    preview_valid: bool,
+    /// Exact allocated amount equals the exact total.
+    assigned_ok: bool,
+    equal_preview_visible: bool,
+    selection_count: usize,
+}
+
+fn count_text(n: usize) -> String {
+    if n == 1 {
+        "1 person".to_string()
+    } else {
+        format!("{n} people")
     }
 }
 
-fn editor_previews(
-    draft: &ExpenseDraft,
-    equal_participants: &[ParticipantVm],
-    custom_shares: &[CustomShareVm],
-) -> EditorPreviews {
-    let total = BigDecimal::from_str(draft.amount_text.trim())
-        .ok()
-        .filter(|amount| *amount > 0)
-        .map(|amount| accounting::exact_decimal(&amount));
-    let currency = draft.currency.as_str();
-    match draft.split_mode {
-        SplitMode::Equal => {
-            let picked: Vec<&ParticipantVm> = equal_participants
-                .iter()
-                .filter(|participant| participant.checked)
-                .collect();
-            let Some(total) = total else {
-                return invalid_amount_previews(draft, equal_participants, custom_shares);
-            };
-            if picked.is_empty() {
-                return EditorPreviews {
-                    each_text: "— each".to_string(),
-                    assigned_text: format!(
-                        "{} of {} ✗",
-                        approximate_amount(&exact_zero(), currency),
-                        approximate_amount(&total, currency)
-                    ),
-                    remainder_text: String::new(),
-                    bar: Vec::new(),
-                    // A valid amount is still a valid equal-split preview;
-                    // participant selection is deliberately left to can_save.
-                    preview_valid: true,
-                    assigned_ok: false,
-                    // No participant is picked, so there is no per-person
-                    // share to preview yet.
-                    equal_preview_visible: false,
-                };
-            }
-            let count = BigInt::from(picked.len() as u64);
-            let each = &total / accounting::Exact::from_integer(count.clone());
-            let fraction = accounting::Exact::new(BigInt::from(1), count)
-                .to_f32()
-                .unwrap_or(0.0);
-            EditorPreviews {
-                each_text: format!("{} each", approximate_amount(&each, currency)),
-                // Equal mode is valid by construction. Exact rational arithmetic
-                // keeps the assigned total exact even for non-terminating shares.
-                assigned_text: format!(
-                    "{} of {} ✓",
-                    approximate_amount(&total, currency),
-                    approximate_amount(&total, currency)
-                ),
-                remainder_text: String::new(),
-                bar: picked
-                    .iter()
-                    .map(|participant| BarSegmentVm {
-                        color_index: participant.color_index,
-                        fraction,
-                    })
-                    .collect(),
-                preview_valid: true,
-                assigned_ok: true,
-                equal_preview_visible: true,
-            }
-        }
-        SplitMode::Custom => {
-            let Some(total) = total else {
-                return invalid_amount_previews(draft, equal_participants, custom_shares);
-            };
-            let mut kinds = Vec::new();
-            for share in custom_shares {
-                match validation::parse_share_input(&share.input, &draft.currency) {
-                    Ok(Some(kind)) => kinds.push((share, kind)),
-                    Ok(None) => {}
-                    Err(message) => {
-                        return EditorPreviews {
-                            each_text: String::new(),
-                            assigned_text: "— of —".to_string(),
-                            remainder_text: message,
-                            bar: Vec::new(),
-                            preview_valid: false,
-                            assigned_ok: false,
-                            equal_preview_visible: false,
-                        };
-                    }
-                }
-            }
+/// The reviewed split evaluation (the prototype's `evaluate`): classify each
+/// row of the active choice, then derive the pinned two-line result and the
+/// form summary from exact arithmetic — never from rounded previews.
+/// Membership impacts are handled by the caller and take precedence over this
+/// footer. `rows` are the active choice's rows in display order.
+fn evaluate_split(
+    mode: SplitMode,
+    rows: &[SplitChoiceRow],
+    name_of: &dyn Fn(Uuid) -> String,
+    total: Option<accounting::Exact>,
+    currency: &str,
+) -> SplitEvaluation {
+    let mut evaluated: Vec<EvaluatedRow> = rows
+        .iter()
+        .map(|_| EvaluatedRow {
+            kind: RowKind::Excluded,
+            computed: String::new(),
+            error: String::new(),
+        })
+        .collect();
+    let mut fixed_sum = exact_zero();
+    let mut autos: Vec<usize> = Vec::new();
+    let mut ratios: Vec<(usize, BigInt, BigInt)> = Vec::new();
+    // Exact ratio sum accumulator (numerator/denominator, unreduced).
+    let mut ratio_num = BigInt::from(0);
+    let mut ratio_den = BigInt::from(1);
+    let mut selection_count = 0usize;
 
-            let fixed_sum = kinds
-                .iter()
-                .fold(exact_zero(), |sum, (_, kind)| match kind {
-                    SplitKind::Fixed(amount) => sum + accounting::exact_decimal(amount),
-                    SplitKind::Ratio(_) => sum,
-                });
-            let remainder_base = &total - &fixed_sum;
-            let mut ratio_sum = exact_zero();
-            let mut allocated = exact_zero();
-            let mut exact_shares = Vec::new();
-            for (share, kind) in &kinds {
-                let value = match kind {
-                    SplitKind::Fixed(amount) => accounting::exact_decimal(amount),
-                    SplitKind::Ratio(ratio) => {
-                        let ratio = accounting::Exact::new(
-                            ratio.numerator.clone(),
-                            ratio.denominator.clone(),
-                        );
-                        ratio_sum += ratio.clone();
-                        remainder_base.clone() * ratio
-                    }
-                };
-                allocated += &value;
-                exact_shares.push((share, value));
-            }
-            let has_ratio = kinds
-                .iter()
-                .any(|(_, kind)| matches!(kind, SplitKind::Ratio(_)));
-            let valid = if has_ratio {
-                fixed_sum < total
-                    && ratio_sum == accounting::Exact::new(BigInt::from(1), BigInt::from(1))
-            } else {
-                fixed_sum == total
-            };
-            let displayed_allocated = if valid {
-                total.clone()
-            } else {
-                allocated.clone()
-            };
-            let remainder = if valid {
-                exact_zero()
-            } else {
-                &total - &allocated
-            };
-            let bar = exact_shares
-                .iter()
-                .map(|(share, value)| BarSegmentVm {
-                    color_index: share.color_index,
-                    fraction: (value / &total).to_f32().unwrap_or(0.0),
-                })
-                .collect();
-            EditorPreviews {
-                each_text: String::new(),
-                assigned_text: format!(
-                    "{} of {} {}",
-                    approximate_amount(&displayed_allocated, currency),
-                    approximate_amount(&total, currency),
-                    if valid { "✓" } else { "✗" }
-                ),
-                remainder_text: format!("{} remaining", approximate_amount(&remainder, currency)),
-                bar,
-                preview_valid: valid,
-                // This comparison is exact and intentionally independent of
-                // whether ratio/fixed-share validation accepted the draft.
-                assigned_ok: allocated == total,
-                equal_preview_visible: false,
-            }
+    for (index, row) in rows.iter().enumerate() {
+        if !row.included {
+            continue;
         }
-        SplitMode::Remainder => {
-            let Some(total) = total else {
-                return invalid_amount_previews(draft, equal_participants, custom_shares);
-            };
-            // Blank rows are participants: they share the remainder equally.
-            // An explicit 0 excludes the member (no bar segment, no share).
-            let mut entries: Vec<(&CustomShareVm, Option<SplitKind>)> = Vec::new();
-            for share in custom_shares {
-                if validation::is_zero_amount(&share.input) {
-                    continue;
-                }
-                match validation::parse_share_input(&share.input, &draft.currency) {
-                    Ok(kind) => entries.push((share, kind)),
-                    Err(message) => {
-                        return EditorPreviews {
-                            each_text: String::new(),
-                            assigned_text: "— of —".to_string(),
-                            remainder_text: message,
-                            bar: Vec::new(),
-                            preview_valid: false,
-                            assigned_ok: false,
-                            equal_preview_visible: false,
-                        };
-                    }
-                }
-            }
-            let mut fixed_sum = exact_zero();
-            let mut blank_count = 0usize;
-            for (share, kind) in &entries {
-                match kind {
-                    Some(SplitKind::Fixed(amount)) => {
-                        fixed_sum += accounting::exact_decimal(amount)
-                    }
-                    Some(SplitKind::Ratio(_)) => {
-                        return EditorPreviews {
-                            each_text: String::new(),
-                            assigned_text: "— of —".to_string(),
-                            remainder_text: format!(
-                                "'{}' is a ratio — enter a fixed amount or leave blank to share the remainder.",
-                                share.input.trim()
-                            ),
-                            bar: Vec::new(),
-                            preview_valid: false,
-                            assigned_ok: false,
-                            equal_preview_visible: false,
-                        };
-                    }
-                    None => blank_count += 1,
-                }
-            }
-            let remainder = &total - &fixed_sum;
-            let valid = if blank_count > 0 {
-                fixed_sum < total
+        selection_count += 1;
+        let text = row.input.trim();
+        if mode == SplitMode::Equal {
+            evaluated[index].kind = RowKind::EqualShare;
+            autos.push(index);
+            continue;
+        }
+        if text.is_empty() {
+            if mode == SplitMode::Remainder {
+                evaluated[index].kind = RowKind::Auto;
+                autos.push(index);
             } else {
-                fixed_sum == total
-            };
-            let each = if blank_count > 0 {
-                &remainder / accounting::Exact::from_integer(BigInt::from(blank_count as u64))
-            } else {
-                exact_zero()
-            };
-            let mut allocated = fixed_sum.clone();
-            if blank_count > 0 {
-                allocated += &remainder;
+                evaluated[index].error =
+                    format!("Enter a share or uncheck {}.", name_of(row.member_id));
             }
-            let bar = entries
-                .iter()
-                .map(|(share, kind)| {
-                    let value = match kind {
-                        Some(SplitKind::Fixed(amount)) => accounting::exact_decimal(amount),
-                        Some(SplitKind::Ratio(_)) => exact_zero(),
-                        None => each.clone(),
-                    };
-                    BarSegmentVm {
-                        color_index: share.color_index,
-                        fraction: (&value / &total).to_f32().unwrap_or(0.0),
-                    }
-                })
-                .collect();
-            EditorPreviews {
-                each_text: if blank_count > 0 {
-                    format!("{} each", approximate_amount(&each, currency))
+            continue;
+        }
+        // A newly typed zero on a checked row is never a silent exclusion.
+        if validation::is_zero_amount(text) {
+            evaluated[index].error = format!("Uncheck {} to exclude them.", name_of(row.member_id));
+            continue;
+        }
+        match validation::parse_share_input(text, currency) {
+            Ok(Some(SplitKind::Ratio(ratio))) => {
+                if mode == SplitMode::Custom {
+                    ratio_num = ratio_num * &ratio.denominator + &ratio.numerator * &ratio_den;
+                    ratio_den *= &ratio.denominator;
+                    ratios.push((index, ratio.numerator.clone(), ratio.denominator.clone()));
+                    evaluated[index].kind = RowKind::Fraction;
                 } else {
-                    String::new()
-                },
-                assigned_text: format!(
-                    "{} of {} {}",
-                    approximate_amount(&allocated, currency),
-                    approximate_amount(&total, currency),
-                    if valid { "✓" } else { "✗" }
-                ),
-                remainder_text: format!(
-                    "{} remaining",
-                    approximate_amount(&(&total - &allocated), currency)
-                ),
-                bar,
-                preview_valid: valid,
-                // Exact and intentionally independent of preview validity.
-                assigned_ok: allocated == total,
-                equal_preview_visible: false,
+                    evaluated[index].error = format!(
+                        "'{text}' is a ratio — enter a fixed amount or leave blank to share the remainder."
+                    );
+                }
+            }
+            Ok(Some(SplitKind::Fixed(amount))) => {
+                let exact = accounting::exact_decimal(&amount);
+                fixed_sum += exact.clone();
+                evaluated[index].kind = RowKind::Fixed;
+                evaluated[index].computed = approximate_amount(&exact, currency);
+            }
+            Ok(None) => {}
+            Err(message) => {
+                evaluated[index].error = message;
             }
         }
+    }
+
+    let fields_ok = evaluated.iter().all(|row| row.error.is_empty());
+    let first_error = evaluated.iter().position(|row| !row.error.is_empty());
+    let amount_ok = total.is_some();
+
+    // Exact allocated amount, independent of preview validity.
+    let allocated = match &total {
+        Some(t) => {
+            let remainder = t - &fixed_sum;
+            let mut allocated = fixed_sum.clone();
+            if !autos.is_empty() && remainder > exact_zero() {
+                allocated += remainder.clone();
+            }
+            if remainder >= exact_zero() {
+                for (_, numerator, denominator) in &ratios {
+                    allocated +=
+                        &remainder * accounting::Exact::new(numerator.clone(), denominator.clone());
+                }
+            }
+            allocated
+        }
+        None => exact_zero(),
+    };
+    let assigned_ok = amount_ok && allocated == total.clone().unwrap_or_else(exact_zero);
+    let assigned_text = match &total {
+        Some(t) => format!(
+            "{} of {} {}",
+            approximate_amount(&allocated, currency),
+            approximate_amount(t, currency),
+            if assigned_ok { "✓" } else { "✗" }
+        ),
+        None => "— of —".to_string(),
+    };
+
+    let footer_title;
+    let mut footer_detail = String::new();
+    let mut ok = false;
+    let mut math_ok = false;
+    let mut each_text = String::new();
+    let mut equal_preview_visible = false;
+
+    if selection_count == 0 {
+        footer_title = "Select at least one person.".to_string();
+        // Equal math is valid by construction once the amount parses;
+        // an empty advanced choice has nothing to mis-allocate.
+        math_ok = mode == SplitMode::Equal || (fixed_sum == exact_zero() && ratios.is_empty());
+    } else if let Some(index) = first_error {
+        footer_title = format!("Check {}'s share", name_of(rows[index].member_id));
+        footer_detail = evaluated[index].error.clone();
+    } else if total.is_none() {
+        footer_title = "Enter an expense amount".to_string();
+        footer_detail = "Return to the expense to set a positive total.".to_string();
+    } else {
+        let t = total.clone().unwrap_or_else(exact_zero);
+        let remainder = &t - &fixed_sum;
+        if remainder < exact_zero() {
+            footer_title = format!("{} over", approximate_amount(&-&remainder, currency));
+            footer_detail = format!(
+                "Reduce the fixed amounts to fit {}.",
+                approximate_amount(&t, currency)
+            );
+        } else if remainder == exact_zero() && (!autos.is_empty() || !ratios.is_empty()) {
+            footer_title = "Nothing left to share".to_string();
+            footer_detail = "Reduce a fixed amount or exclude the others.".to_string();
+        } else if !autos.is_empty() {
+            let each =
+                &remainder / accounting::Exact::from_integer(BigInt::from(autos.len() as u64));
+            let each_display = approximate_amount(&each, currency);
+            for &index in &autos {
+                evaluated[index].computed = each_display.clone();
+            }
+            ok = true;
+            math_ok = true;
+            if mode == SplitMode::Equal {
+                footer_title = format!("{each_display} each");
+                footer_detail = format!("{} included", count_text(selection_count));
+                each_text = format!("{each_display} each");
+                equal_preview_visible = true;
+            } else {
+                footer_title = format!(
+                    "{}{}",
+                    approximate_amount(&remainder, currency),
+                    if fixed_sum > exact_zero() {
+                        " left after fixed shares"
+                    } else {
+                        " shared equally"
+                    }
+                );
+                footer_detail = if autos.len() == 1 {
+                    format!("{} · {}", name_of(rows[autos[0]].member_id), each_display)
+                } else {
+                    format!("{} · {} each", count_text(autos.len()), each_display)
+                };
+            }
+        } else if !ratios.is_empty() {
+            for (index, numerator, denominator) in &ratios {
+                let share =
+                    &remainder * accounting::Exact::new(numerator.clone(), denominator.clone());
+                evaluated[*index].computed = approximate_amount(&share, currency);
+            }
+            if ratio_num != ratio_den {
+                let diff = if ratio_num > ratio_den {
+                    &ratio_num - &ratio_den
+                } else {
+                    &ratio_den - &ratio_num
+                };
+                let discrepancy = &remainder * accounting::Exact::new(diff, ratio_den.clone());
+                // Sub-cent discrepancies must not display as zero success.
+                let delta =
+                    if discrepancy <= accounting::Exact::new(BigInt::from(1), BigInt::from(200)) {
+                        format!("<0.01 {currency}")
+                    } else {
+                        approximate_amount(&discrepancy, currency)
+                    };
+                footer_title = format!(
+                    "{}{}",
+                    delta,
+                    if ratio_num > ratio_den {
+                        " over"
+                    } else {
+                        " unassigned"
+                    }
+                );
+                footer_detail = format!(
+                    "Fractions of {} must add up to 1.",
+                    approximate_amount(&remainder, currency)
+                );
+            } else {
+                ok = true;
+                math_ok = true;
+                footer_title = "Fully assigned".to_string();
+                footer_detail = format!(
+                    "{} across {}",
+                    approximate_amount(&t, currency),
+                    count_text(selection_count)
+                );
+            }
+        } else if remainder > exact_zero() {
+            footer_title = format!("{} unassigned", approximate_amount(&remainder, currency));
+            footer_detail = if mode == SplitMode::Remainder {
+                "Clear a field to split the rest automatically.".to_string()
+            } else {
+                "Increase a share or include someone else.".to_string()
+            };
+        } else {
+            ok = true;
+            math_ok = true;
+            footer_title = "Fully assigned".to_string();
+            footer_detail = format!(
+                "{} across {}",
+                approximate_amount(&t, currency),
+                count_text(selection_count)
+            );
+        }
+    }
+
+    // Advanced-choice form summary: "N people · Fully assigned" plus up to
+    // three "Name amount" parts and the remaining count.
+    let (form_title, form_detail) = if mode == SplitMode::Equal {
+        (String::new(), String::new())
+    } else if ok {
+        let currency_suffix = format!(" {currency}");
+        let parts: Vec<String> = rows
+            .iter()
+            .zip(evaluated.iter())
+            .filter(|(row, evaluated)| row.included && !evaluated.computed.is_empty())
+            .map(|(row, evaluated)| {
+                format!(
+                    "{} {}",
+                    name_of(row.member_id),
+                    evaluated
+                        .computed
+                        .strip_suffix(&currency_suffix)
+                        .unwrap_or(&evaluated.computed)
+                )
+            })
+            .collect();
+        let shown = parts
+            .iter()
+            .take(3)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let more = if parts.len() > 3 {
+            format!(" · +{} more", parts.len() - 3)
+        } else {
+            String::new()
+        };
+        (
+            format!("{} · Fully assigned", count_text(selection_count)),
+            format!("{shown}{currency_suffix}{more}"),
+        )
+    } else {
+        (
+            footer_title.clone(),
+            if footer_detail.is_empty() {
+                "Edit split".to_string()
+            } else {
+                footer_detail.clone()
+            },
+        )
+    };
+
+    SplitEvaluation {
+        rows: evaluated,
+        ok,
+        footer_title,
+        footer_detail,
+        form_title,
+        form_detail,
+        each_text,
+        assigned_text,
+        preview_valid: fields_ok && amount_ok && math_ok,
+        assigned_ok,
+        equal_preview_visible,
+        selection_count,
     }
 }
 
@@ -1539,23 +1634,39 @@ fn build_editor(model: &Model) -> EditorVm {
         .map(|id| participant(*id, draft.paid_by == Some(*id), DraftImpactField::Payer))
         .collect::<Vec<_>>();
 
+    // Equal choice rows (memory-aware; legacy drafts decode from split_among).
+    let equal_memory: Vec<SplitChoiceRow> = match &draft.split_choices {
+        Some(choices) => choices.rows(SplitMode::Equal).clone().unwrap_or_default(),
+        None => draft
+            .split_among
+            .iter()
+            .map(|id| SplitChoiceRow {
+                member_id: *id,
+                included: true,
+                input: String::new(),
+            })
+            .collect(),
+    };
     let mut equal_ids = participants.clone();
-    for id in &draft.split_among {
-        if !equal_ids.contains(id) {
-            equal_ids.push(*id);
+    for row in &equal_memory {
+        if !equal_ids.contains(&row.member_id) {
+            equal_ids.push(row.member_id);
         }
     }
     let equal_participants = equal_ids
         .iter()
         .map(|id| {
-            participant(
-                *id,
-                draft.split_among.contains(id),
-                DraftImpactField::EqualSelection,
-            )
+            let checked = equal_memory
+                .iter()
+                .find(|row| row.member_id == *id)
+                .map(|row| row.included)
+                .unwrap_or(false);
+            participant(*id, checked, DraftImpactField::EqualSelection)
         })
         .collect::<Vec<_>>();
 
+    // The legacy custom projection keeps the shell's raw-input model working;
+    // when an advanced choice is active it mirrors that choice's rows.
     let mut custom_ids = participants.clone();
     for share in &draft.custom {
         if !custom_ids.contains(&share.member_id) {
@@ -1589,6 +1700,66 @@ fn build_editor(model: &Model) -> EditorVm {
         })
         .collect::<Vec<_>>();
 
+    // The active choice's rows in display order: roster first, then any stale
+    // memory IDs. Roster members without a memory row default to excluded.
+    let mode = draft.split_mode;
+    let active_memory: Vec<SplitChoiceRow> = match &draft.split_choices {
+        Some(choices) => choices.rows(mode).clone().unwrap_or_default(),
+        None => match mode {
+            SplitMode::Equal => equal_memory.clone(),
+            SplitMode::Remainder => draft
+                .custom
+                .iter()
+                .filter(|share| !validation::is_zero_amount(&share.input))
+                .map(|share| SplitChoiceRow {
+                    member_id: share.member_id,
+                    included: true,
+                    input: share.input.clone(),
+                })
+                .collect(),
+            SplitMode::Custom => draft
+                .custom
+                .iter()
+                .filter(|share| !share.input.trim().is_empty())
+                .map(|share| SplitChoiceRow {
+                    member_id: share.member_id,
+                    included: true,
+                    input: share.input.clone(),
+                })
+                .collect(),
+        },
+    };
+    let mut row_ids = participants.clone();
+    for row in &active_memory {
+        if !row_ids.contains(&row.member_id) {
+            row_ids.push(row.member_id);
+        }
+    }
+    let display_rows: Vec<SplitChoiceRow> = row_ids
+        .iter()
+        .map(|id| {
+            active_memory
+                .iter()
+                .find(|row| row.member_id == *id)
+                .cloned()
+                .unwrap_or(SplitChoiceRow {
+                    member_id: *id,
+                    included: false,
+                    input: String::new(),
+                })
+        })
+        .collect();
+
+    let total = BigDecimal::from_str(draft.amount_text.trim())
+        .ok()
+        .filter(|amount| *amount > 0)
+        .map(|amount| accounting::exact_decimal(&amount));
+    let name_lookup = |id: Uuid| name_of(model, id);
+    let evaluation = evaluate_split(mode, &display_rows, &name_lookup, total, &draft.currency);
+
+    // Membership impacts: payer plus every visited choice's rows (any
+    // inclusion state) when the editor memory exists; the legacy
+    // representations otherwise.
     let mut draft_impacts = Vec::new();
     if let Some(id) = draft.paid_by.filter(|id| invalid(*id)) {
         let name = name_of(model, id);
@@ -1599,86 +1770,219 @@ fn build_editor(model: &Model) -> EditorVm {
             name,
         });
     }
-    for id in draft.split_among.iter().copied().filter(|id| invalid(*id)) {
-        let name = name_of(model, id);
-        draft_impacts.push(DraftImpactVm {
-            field: DraftImpactField::EqualSelection,
-            member_id: id,
-            message: impact_copy(DraftImpactField::EqualSelection, &name),
-            name,
-        });
+    match &draft.split_choices {
+        Some(choices) => {
+            for choice_mode in [SplitMode::Equal, SplitMode::Custom, SplitMode::Remainder] {
+                if let Some(rows) = choices.rows(choice_mode) {
+                    for row in rows.iter().filter(|row| invalid(row.member_id)) {
+                        let field = if choice_mode == SplitMode::Equal {
+                            DraftImpactField::EqualSelection
+                        } else {
+                            DraftImpactField::CustomShare
+                        };
+                        let name = name_of(model, row.member_id);
+                        draft_impacts.push(DraftImpactVm {
+                            field,
+                            member_id: row.member_id,
+                            message: impact_copy(field, &name),
+                            name,
+                        });
+                    }
+                }
+            }
+        }
+        None => {
+            for id in draft.split_among.iter().copied().filter(|id| invalid(*id)) {
+                let name = name_of(model, id);
+                draft_impacts.push(DraftImpactVm {
+                    field: DraftImpactField::EqualSelection,
+                    member_id: id,
+                    message: impact_copy(DraftImpactField::EqualSelection, &name),
+                    name,
+                });
+            }
+            for share in draft.custom.iter().filter(|share| invalid(share.member_id)) {
+                let name = name_of(model, share.member_id);
+                draft_impacts.push(DraftImpactVm {
+                    field: DraftImpactField::CustomShare,
+                    member_id: share.member_id,
+                    message: impact_copy(DraftImpactField::CustomShare, &name),
+                    name,
+                });
+            }
+        }
     }
-    for share in draft.custom.iter().filter(|share| invalid(share.member_id)) {
-        let name = name_of(model, share.member_id);
-        draft_impacts.push(DraftImpactVm {
-            field: DraftImpactField::CustomShare,
-            member_id: share.member_id,
-            message: impact_copy(DraftImpactField::CustomShare, &name),
-            name,
-        });
-    }
-    let selection_valid = match draft.split_mode {
-        SplitMode::Equal => equal_participants
-            .iter()
-            .any(|participant| participant.checked),
-        SplitMode::Custom => custom_shares
-            .iter()
-            .any(|share| !share.input.trim().is_empty()),
-        // In remainder mode blank rows share the remainder and an explicit 0
-        // excludes the member, so any valid participating row is enough.
-        SplitMode::Remainder => custom_shares.iter().any(|share| {
-            share.valid
-                && (share.input.trim().is_empty() || !validation::is_zero_amount(&share.input))
-        }),
+
+    // Unresolved membership takes precedence over the evaluation footer.
+    let (footer_title, footer_detail, footer_ok) = if let Some(first) = draft_impacts.first() {
+        match first.field {
+            DraftImpactField::Payer => (first.message.clone(), String::new(), false),
+            _ => (
+                format!("{} left this group", first.name),
+                format!(
+                    "Remove {} from the split and review the shares.",
+                    first.name
+                ),
+                false,
+            ),
+        }
+    } else {
+        (
+            evaluation.footer_title.clone(),
+            evaluation.footer_detail.clone(),
+            evaluation.ok,
+        )
     };
-    let can_save = selection_valid && draft_impacts.is_empty();
+    let (form_summary_title, form_summary_detail) = if draft_impacts.is_empty() {
+        (
+            evaluation.form_title.clone(),
+            evaluation.form_detail.clone(),
+        )
+    } else {
+        (
+            footer_title.clone(),
+            if footer_detail.is_empty() {
+                "Edit split".to_string()
+            } else {
+                footer_detail.clone()
+            },
+        )
+    };
+
+    // Save needs a valid active allocation, a participant and no unresolved
+    // membership impacts; inactive choices' incomplete math never blocks.
+    let can_save = draft_impacts.is_empty() && evaluation.ok;
     let save_hint = if let Some(impact) = draft_impacts.first() {
         impact.message.clone()
-    } else if selection_valid {
-        String::new()
-    } else {
+    } else if evaluation.selection_count == 0 {
         "Select at least one participant.".to_string()
-    };
-    let previews = editor_previews(draft, &equal_participants, &custom_shares);
-    let split_pills = match draft.split_mode {
-        SplitMode::Equal => equal_participants.clone(),
-        SplitMode::Custom => custom_shares
-            .iter()
-            .map(|share| ParticipantVm {
-                id: share.member_id,
-                display_name: share.name.clone(),
-                color_index: share.color_index,
-                checked: !share.input.trim().is_empty(),
-                valid: share.valid,
-                impact: share.impact.clone(),
-            })
-            .collect(),
-        SplitMode::Remainder => custom_shares
-            .iter()
-            .map(|share| ParticipantVm {
-                id: share.member_id,
-                display_name: share.name.clone(),
-                color_index: share.color_index,
-                // Blank rows share the remainder; an explicit 0 excludes.
-                checked: share.input.trim().is_empty() || !validation::is_zero_amount(&share.input),
-                valid: share.valid,
-                impact: share.impact.clone(),
-            })
-            .collect(),
-    };
-    let custom_hint = if custom_shares.iter().any(|share| !share.valid) {
-        "Remove stale rows and review the split before saving.".to_string()
-    } else if draft.split_mode == SplitMode::Remainder {
-        format!(
-            "Enter an amount to deduct it from the total (20 = {} 20.00), leave blank to share the remainder equally, or enter 0 to exclude.",
-            draft.currency
-        )
     } else {
-        format!(
-            "Leave blank to exclude. Enter an amount (20 = {} 20.00) or a ratio (1/2 = half the remainder).",
-            draft.currency
-        )
+        String::new()
     };
+
+    let split_rows: Vec<SplitRowVm> = display_rows
+        .iter()
+        .zip(evaluation.rows.iter())
+        .map(|(row, evaluated)| {
+            let name = name_of(model, row.member_id);
+            let stale = invalid(row.member_id);
+            let field = if mode == SplitMode::Equal {
+                DraftImpactField::EqualSelection
+            } else {
+                DraftImpactField::CustomShare
+            };
+            let computed_text = if row.included {
+                evaluated.computed.clone()
+            } else {
+                "Excluded".to_string()
+            };
+            let previous_share_text = if stale {
+                if !evaluated.computed.is_empty() {
+                    format!("Previous share · {}", evaluated.computed)
+                } else if !row.input.trim().is_empty() {
+                    format!("Previous share · {}", row.input.trim())
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
+            let mut accessible_label = name.clone();
+            if row.included && !evaluated.computed.is_empty() {
+                accessible_label.push_str(&format!(", {}", evaluated.computed));
+            }
+            if evaluated.kind == RowKind::Auto {
+                accessible_label.push_str(", automatic share");
+            }
+            if !row.included {
+                accessible_label.push_str(", excluded");
+            }
+            if !evaluated.error.is_empty() {
+                accessible_label.push_str(&format!(". {}", evaluated.error));
+            }
+            if stale {
+                accessible_label.push_str(&format!(". {}", impact_copy(field, &name)));
+            }
+            SplitRowVm {
+                member_id: row.member_id,
+                name: name.clone(),
+                color_index: avatar_color_index(&name),
+                included: row.included,
+                computed_text,
+                input: row.input.clone(),
+                input_visible: mode != SplitMode::Equal && row.included && !stale,
+                field_label: match mode {
+                    SplitMode::Equal => String::new(),
+                    SplitMode::Remainder => "Amount".to_string(),
+                    SplitMode::Custom => "Share".to_string(),
+                },
+                placeholder: match mode {
+                    SplitMode::Remainder => "Auto".to_string(),
+                    SplitMode::Custom => "e.g. 1/2".to_string(),
+                    SplitMode::Equal => String::new(),
+                },
+                error_text: evaluated.error.clone(),
+                valid: !stale,
+                impact: stale.then(|| impact_copy(field, &name)),
+                remove_label: if stale {
+                    format!("Remove {name} from the split.")
+                } else {
+                    String::new()
+                },
+                previous_share_text,
+                accessible_label,
+            }
+        })
+        .collect();
+
+    // Pills mirror the active choice's inclusion (Equal renders them inline;
+    // advanced choices render the summary card instead).
+    let split_pills: Vec<ParticipantVm> = display_rows
+        .iter()
+        .map(|row| {
+            participant(
+                row.member_id,
+                row.included,
+                if mode == SplitMode::Equal {
+                    DraftImpactField::EqualSelection
+                } else {
+                    DraftImpactField::CustomShare
+                },
+            )
+        })
+        .collect();
+
+    let custom_hint = if split_rows.iter().any(|row| !row.valid) {
+        "Remove stale rows and review the split before saving.".to_string()
+    } else {
+        match mode {
+            SplitMode::Equal => "Select who shares this expense.".to_string(),
+            SplitMode::Remainder => {
+                "Leave a field empty for Auto or enter a fixed amount.".to_string()
+            }
+            SplitMode::Custom => {
+                "Enter amounts or fractions like 1/2. Fractions apply after fixed amounts."
+                    .to_string()
+            }
+        }
+    };
+
+    let custom_tab_target = match draft
+        .split_choices
+        .as_ref()
+        .and_then(|choices| choices.last_advanced)
+    {
+        Some(SplitMode::Custom) => "custom".to_string(),
+        _ => "remainder".to_string(),
+    };
+    let context_total = match BigDecimal::from_str(draft.amount_text.trim())
+        .ok()
+        .filter(|amount| *amount > 0)
+    {
+        Some(amount) => plain_amount(&amount, &draft.currency),
+        None => "Set amount".to_string(),
+    };
+
     EditorVm {
         editing: model.session.editing_expense,
         amount_text: draft.amount_text.clone(),
@@ -1694,23 +1998,38 @@ fn build_editor(model: &Model) -> EditorVm {
         split_mode: draft.split_mode,
         split_mode_label: match draft.split_mode {
             SplitMode::Equal => "equally",
-            SplitMode::Custom => "custom",
-            SplitMode::Remainder => "remainder",
+            // Both advanced choices read "custom" on the form.
+            SplitMode::Custom | SplitMode::Remainder => "custom",
         }
         .to_string(),
         equal_participants,
         split_pills,
         custom_shares,
+        split_rows,
         custom_hint,
-        each_text: previews.each_text,
-        assigned_text: previews.assigned_text,
-        remainder_text: previews.remainder_text,
-        bar: previews.bar,
-        preview_valid: previews.preview_valid,
-        assigned_ok: previews.assigned_ok,
-        equal_preview_visible: previews.equal_preview_visible,
+        each_text: evaluation.each_text.clone(),
+        assigned_text: evaluation.assigned_text.clone(),
+        remainder_text: if mode == SplitMode::Equal {
+            String::new()
+        } else {
+            footer_title.clone()
+        },
+        preview_valid: evaluation.preview_valid,
+        assigned_ok: evaluation.assigned_ok,
+        equal_preview_visible: evaluation.equal_preview_visible,
         can_save,
         save_hint,
+        footer_title,
+        footer_detail,
+        footer_ok,
+        form_summary_title,
+        form_summary_detail,
+        switch_visible: mode != SplitMode::Equal,
+        switch_on: mode == SplitMode::Remainder,
+        custom_tab_target,
+        transition_notice: model.session.split_transition_notice.clone(),
+        context_total,
+        selection_count: evaluation.selection_count,
         rate_text: draft.rate_text.clone(),
         home_currency: model
             .session
