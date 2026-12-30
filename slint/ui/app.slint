@@ -149,7 +149,9 @@ component Btn inherits Target {
     in property <string> leading-icon;
     in property <string> trailing-icon;
     in property <bool> leading-icon-visible: true;
-    in property <bool> filled: false;
+    in property <bool> selected: false;
+    in property <bool> filled: root.selected;
+    private property <color> fill-color: root.selected ? Colors.action : Colors.primary;
     in property <bool> negative: false;
     in property <bool> chip: false;
     out property <length> leading-width: root.leading-icon != "" && root.leading-icon-visible ? 14px + (root.text != "" || root.trailing-icon != "" ? Metrics.s1 : 0px) : 0px;
@@ -165,8 +167,8 @@ component Btn inherits Target {
         height: root.chip ? 36px : 44px;
         border-radius: root.chip ? 18px : 22px;
         border-width: 1px;
-        border-color: !root.enabled ? Colors.outline : root.negative ? Colors.negative : root.filled ? Colors.action : Colors.outline;
-        background: !root.enabled ? Colors.card : root.negative ? Colors.card : root.filled ? Colors.action : Colors.card;
+        border-color: !root.enabled ? Colors.outline : root.negative ? Colors.negative : root.filled ? root.fill-color : Colors.outline;
+        background: !root.enabled ? Colors.card : root.negative ? Colors.card : root.filled ? root.fill-color : Colors.card;
         Rectangle {
             border-radius: parent.border-radius;
             background: Colors.ink.with-alpha(root.pressed ? 0.15 : root.hovered ? 0.08 : 0);
@@ -611,7 +613,8 @@ component SegmentedControl inherits Rectangle {
     border-width: 1px;
     border-radius: 26px;
     HorizontalLayout {
-        padding: Metrics.s1;
+        padding-left: Metrics.s1;
+        padding-right: Metrics.s1;
         spacing: Metrics.s2;
         for name[index] in root.segments: Target {
             horizontal-stretch: 1;
@@ -619,7 +622,9 @@ component SegmentedControl inherits Rectangle {
             accessible-checked: root.selected == index;
             clicked => { root.tab-selected(index); }
             Rectangle {
-                border-radius: 20px;
+                y: Metrics.s1;
+                height: parent.height - 2 * Metrics.s1;
+                border-radius: self.height / 2;
                 background: root.selected == index ? Colors.action : Colors.card;
                 border-color: root.selected == index ? Colors.focus : Colors.card;
                 border-width: 1px;
@@ -919,7 +924,7 @@ component Fab inherits Target {
     width: Metrics.s14;
     height: Metrics.s14;
     border-radius: Metrics.s7;
-    background: Colors.action;
+    background: Colors.primary;
     accessible-label: "Add expense";
     Icon {
         x: (parent.width - self.width) / 2;
@@ -3170,13 +3175,13 @@ export component AppWindow inherits Window {
                             spacing: Metrics.s2;
                             Btn {
                                 text: "Git";
-                                filled: root.setup-backend == "git";
+                                selected: root.setup-backend == "git";
                                 accessible-label: "Use git backend";
                                 clicked => { root.record-event("setup_backend_git"); root.setup-backend-changed("git"); }
                             }
                             Btn {
                                 text: "JSON file";
-                                filled: root.setup-backend == "json";
+                                selected: root.setup-backend == "json";
                                 accessible-label: "Use local JSON file backend";
                                 clicked => { root.record-event("setup_backend_json"); root.setup-backend-changed("json"); }
                             }
@@ -3361,6 +3366,12 @@ export component AppWindow inherits Window {
                         width: parent.width;
                         padding: Metrics.s6;
                         spacing: Metrics.s4;
+                        Image {
+                            source: @image-url("../../flathub/icons/io.github.araex.BorrowChecker-128x128.png");
+                            height: 64px;
+                            width: 100%;
+                            image-fit: contain;
+                        }
                         Heading {
                             text: root.onboarding-title;
                             font-size: 30px;
@@ -3817,7 +3828,7 @@ export component AppWindow inherits Window {
                                 leading-icon: "check";
                                 leading-icon-visible: participant.checked;
                                 chip: true;
-                                filled: participant.checked;
+                                selected: participant.checked;
                                 enabled: !participant.locked && !root.write-locked;
                                 horizontal-stretch: 0;
                                 vertical-stretch: 0;
@@ -3839,7 +3850,7 @@ export component AppWindow inherits Window {
                                     leading-icon: "check";
                                     leading-icon-visible: person.checked;
                                     chip: true;
-                                    filled: person.checked;
+                                    selected: person.checked;
                                     enabled: !root.write-locked;
                                     horizontal-stretch: 0;
                                     accessible-label: person.name;
@@ -3991,7 +4002,7 @@ export component AppWindow inherits Window {
                                 spacing: Metrics.s2;
                                 for currency in root.settings-currencies: Btn {
                                     text: currency;
-                                    filled: currency == root.settings-home-currency;
+                                    selected: currency == root.settings-home-currency;
                                     enabled: !root.write-locked;
                                     clicked => {
                                         if currency != root.settings-home-currency {
@@ -4313,7 +4324,7 @@ export component AppWindow inherits Window {
                                         leading-icon: "check";
                                         leading-icon-visible: participant.checked;
                                         chip: true;
-                                        filled: participant.checked && participant.valid;
+                                        selected: participant.checked && participant.valid;
                                         negative: !participant.valid;
                                         enabled: !root.write-locked;
                                         horizontal-stretch: 0;
