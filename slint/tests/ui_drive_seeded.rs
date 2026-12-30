@@ -312,8 +312,17 @@ fn seeded_expenses_render_through_the_real_ui() {
     assert_eq!(app.get_page().as_str(), "onboarding");
     let l1 = dump(&app, "1-onboarding");
     assert!(
-        l1.iter().any(|l| l == "Who are you?"),
-        "gate heading: {l1:?}"
+        l1.iter().any(|l| l == &format!("Join {current_name}")),
+        "gate heading prompts to join the group: {l1:?}"
+    );
+    assert!(
+        l1.iter().any(|l| l == "Join as new member"),
+        "gate offers joining as a new member: {l1:?}"
+    );
+    assert!(
+        l1.iter()
+            .any(|l| l == &format!("Already a member of {current_name}? Pick your name:")),
+        "gate offers picking an existing member (join without creating one): {l1:?}"
     );
     for m in members1 {
         assert!(l1.iter().any(|l| l == m), "gate lists {m:?}: {l1:?}");

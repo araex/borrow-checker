@@ -1,0 +1,14 @@
+{
+  "page": "onboarding",
+  "has-group": true,
+  "group-title": "Lisbon",
+  "onboarding-title": "Join Lisbon",
+  "onboarding-subtitle": "Set your name to join as a new member, or pick your name below if you're already a member.",
+  "onboarding-existing-heading": "Already a member of Lisbon? Pick your name:",
+  "onboarding-action-label": "Join as new member",
+  "new-member-name": "",
+  "entities": [
+    {"id":"20000000-0000-0000-0000-000000000001","name":"Ana","initial":"A","color_index":0,"selected":false},
+    {"id":"20000000-0000-0000-0000-000000000002","name":"Bo","initial":"B","color_index":1,"selected":false}
+  ]
+}

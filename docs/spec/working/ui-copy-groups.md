@@ -16,8 +16,10 @@ Working companion to `group-management-design.md` §8–§10. The host formats n
 
 - `Members` · `Members ({n})` · `Past members` · `Removed`
 - `1 member` / `{n} members` · `+{n}` · `1 more member` / `{n} more members`
-- `{name} (you)` · `Add member` · `New member` · `Edit name` · `Search people` · `Name`
+- `{name} (you)` · `Add member` · `Edit name` · `Search people` · `Name`
 - `Add someone to {group}.`
+- Identity gate with a current group (invited / switch identity): `Join {group}` · `Set your name to join as a new member, or pick your name below if you're already a member.` · `Join as new member` · `Already a member of {group}? Pick your name:` · `{name} joined {group}.`
+- Identity gate without a group (first run): `Who are you?` · `Pick your name to continue, or create a new member.` · `New member` · `Create member`
 - `Manage {name}`
 - `Remove from group` · `Remove {name} from {group}` · `Edit name for {name}`
 - `This removes {name} from {group} only.`
@@ -28,7 +30,7 @@ Working companion to `group-management-design.md` §8–§10. The host formats n
 - `{name} is included in an expense in this group.` · `{name} is included in a settlement in this group.`
 - `Resolve the open conflict before removing members.`
 - `{name} is no longer an active member of this group.`
-- `Everyone is already in this group.` · `No people match "{query}".`
+- `No people match \"{query}\".`
 - `Add someone now or later.` · `You're the only member in this group.`
 - `This group has no active members.` · `This group is no longer available. Choose another group.`
 

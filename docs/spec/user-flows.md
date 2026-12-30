@@ -47,16 +47,23 @@ sequenceDiagram
 
 ---
 
-## Flow 2 — Pick or create your identity
+## Flow 2 — Join a group: pick or create your identity
 
-In the chosen group, pick a member to sign in as on this device
-(`SelectIdentity`), or enter a new name (`AddMember`). Only empty names are
-rejected inline ("Enter a name."); duplicate member names are allowed —
-identity is the member UUID, never the name. Saving an `AddMember` does not
-select the new member: the acknowledgement only announces "{name} was added
-to {group}." (only `CreateGroup` selects the creator automatically).
-Identity is selected per group: the same device can act as a different member
-in each group.
+When a group is current but this device has no identity in it yet — e.g. after
+scanning an invite QR and opening a shared group, or after "Switch identity" —
+the identity gate prompts to join: the heading is "Join {group}" and the
+primary action is a name field plus "Join as new member"
+(`JoinGroupAsNewMember`), which atomically adds the member record and selects
+it as this device's identity, announcing "{name} joined {group}." (the change is
+self-authored by the new member, like `CreateGroup`'s creator). Below that,
+"Already a member of {group}? Pick your name:" lists the group's existing
+members; tapping one joins without creating a member (`SelectIdentity`).
+Only empty names are rejected inline ("Enter a name."); duplicate member names
+are allowed — identity is the member UUID, never the name. In group settings
+(with an identity already selected) `AddMember` still does not select the new
+member: the acknowledgement only announces "{name} was added to {group}."
+(only `CreateGroup` selects the creator automatically). Identity is selected
+per group: the same device can act as a different member in each group.
 
 <details>
 <summary>Sequence diagram</summary>

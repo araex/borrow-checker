@@ -185,6 +185,7 @@ fn management_kind_name(kind: ManagementOperationKind) -> &'static str {
         ManagementOperationKind::RenameGroup => "RenameGroup",
         ManagementOperationKind::SetHomeCurrency => "SetHomeCurrency",
         ManagementOperationKind::AddMember => "AddMember",
+        ManagementOperationKind::JoinAsNewMember => "JoinAsNewMember",
         ManagementOperationKind::RemoveMember => "RemoveMember",
     }
 }
@@ -1067,6 +1068,34 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
     // list is the current group's member records.
     ui.set_entities(mrc(vm.members.iter().map(entity_item).collect()));
     ui.set_selected_entity_name(ss(vm.selected_member_name.clone()));
+    // The identity gate doubles as the join prompt when a group is current
+    // (invited to a group / switching identity): set a name to become a new
+    // member, or pick an existing member to join without creating one. With
+    // no current group yet it stays the first-run "Who are you?".
+    let onboarding_group_name = group.map(|group| group.display_name.clone());
+    let joining = onboarding_group_name.is_some();
+    let group_name = onboarding_group_name.unwrap_or_default();
+    ui.set_onboarding_title(ss(if joining {
+        format!("Join {group_name}")
+    } else {
+        "Who are you?".to_string()
+    }));
+    ui.set_onboarding_subtitle(ss(if joining {
+        "Set your name to join as a new member, or pick your name below if you're already a member."
+            .to_string()
+    } else {
+        "Pick your name to continue, or create a new member.".to_string()
+    }));
+    ui.set_onboarding_existing_heading(ss(if joining {
+        format!("Already a member of {group_name}? Pick your name:")
+    } else {
+        String::new()
+    }));
+    ui.set_onboarding_action_label(ss(if joining {
+        "Join as new member".to_string()
+    } else {
+        "Create member".to_string()
+    }));
     ui.set_ledgers(mrc(vm.groups.iter().map(ledger_item).collect()));
     // Proposed settlement transfers for the settle-up confirm sheet.
     ui.set_settlement_plan_requested(vm.settlement_plan_requested);
@@ -1227,7 +1256,6 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
     } else {
         format!("No people match \"{query}\".")
     }));
-    ui.set_add_person_empty(ss("Everyone is already in this group."));
     ui.set_add_person_error(ss(settings.new_person_error.clone().unwrap_or_default()));
     if !ui.get_add_person_editor_open() {
         ui.set_add_person_name(ss(settings.new_person_name.clone()));
@@ -1382,7 +1410,14 @@ fn complete_management_ui(ui: &AppWindow, completion: &ManagementOutcomeVm) -> O
         | ManagementOperationKind::RenameGroup
         | ManagementOperationKind::SetHomeCurrency
         | ManagementOperationKind::AddMember
-        | ManagementOperationKind::RemoveMember => None,
+        | ManagementOperationKind::JoinAsNewMember
+        | ManagementOperationKind::RemoveMember => {
+            // A gate join lands on home with a cleared name field.
+            if completion.kind == ManagementOperationKind::JoinAsNewMember {
+                ui.set_new_member_name(ss(""));
+            }
+            None
+        }
     }
 }
 
@@ -3042,9 +3077,11 @@ fn wire_callbacks(
         });
     }
     {
-        // "Create member" on onboarding: with a current group this adds a
-        // group-local member record; on first run (no group yet) the way to
-        // establish an identity is creating a group with its creator name.
+        // "Join as new member" on the onboarding identity gate: with a current
+        // group this adds a group-local member record and selects it as this
+        // device's identity in one change; on first run (no group yet) the
+        // way to establish an identity is creating a group with its creator
+        // name.
         let ui_handle = ui.as_weak();
         let core = core.clone();
         let storage = storage.clone();
@@ -3053,7 +3090,7 @@ fn wire_callbacks(
             if let Some(ui) = ui_handle.upgrade() {
                 let vm = core.borrow().view();
                 let event = match current_group_id(&vm) {
-                    Some(group_id) => Event::AddMember {
+                    Some(group_id) => Event::JoinGroupAsNewMember {
                         group_id,
                         name: name.to_string(),
                     },

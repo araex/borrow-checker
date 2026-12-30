@@ -629,6 +629,93 @@ fn identity_pick_waits_for_ack_and_retains_input() {
 }
 
 #[test]
+fn join_group_as_new_member_on_the_gate_adds_and_selects_the_member() {
+    let harness = setup_group(&["Ana"]);
+    let group_id = harness.view().groups[0].id;
+    harness.ok(Event::ResetIdentity { group_id });
+    let vm = harness.view();
+    assert_eq!(vm.screen, Screen::Onboarding);
+    assert_eq!(vm.selected_member, None);
+
+    // The join is one atomic, self-authored change (the new member authors it,
+    // like CreateGroup's creator) and stays pending until the ack.
+    let join = harness.operation(Event::JoinGroupAsNewMember {
+        group_id,
+        name: "Bo".to_string(),
+    });
+    let bo = match &join.events[0].payload {
+        DomainEvent::MemberAdded { member_id, .. } => *member_id,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    assert_eq!(join.events[0].by, bo.to_string());
+    let vm = harness.view();
+    assert_eq!(vm.screen, Screen::Onboarding);
+    assert_eq!(vm.selected_member, None);
+    assert!(vm.identity_save_pending);
+
+    let effects = harness.ack(&join);
+    assert!(notice_messages(effects).contains(&"Bo joined Lisbon.".to_string()));
+    let vm = harness.view();
+    assert_eq!(vm.screen, Screen::GroupDetail);
+    assert_eq!(vm.selected_member, Some(bo));
+    assert!(!vm.identity_save_pending);
+    assert_eq!(
+        vm.members
+            .iter()
+            .find(|member| member.id == bo)
+            .map(|member| member.display_name.as_str()),
+        Some("Bo")
+    );
+}
+
+#[test]
+fn join_group_as_new_member_with_an_identity_is_a_plain_add() {
+    let harness = setup_group(&["Ana", "Bo"]);
+    let group_id = harness.view().groups[0].id;
+    let ana = entity_id(&harness.view(), "Ana");
+    // With a selected identity the join event behaves like AddMember: authored
+    // by the current identity, no identity change on ack.
+    let join = harness.operation(Event::JoinGroupAsNewMember {
+        group_id,
+        name: "Cleo".to_string(),
+    });
+    let cleo = match &join.events[0].payload {
+        DomainEvent::MemberAdded { member_id, .. } => *member_id,
+        other => panic!("unexpected event: {other:?}"),
+    };
+    assert_eq!(join.events[0].by, ana.to_string());
+    let effects = harness.ack(&join);
+    assert!(notice_messages(effects).contains(&"Cleo was added to Lisbon.".to_string()));
+    let vm = harness.view();
+    assert_eq!(vm.selected_member, Some(ana));
+    assert!(vm.members.iter().any(|member| member.id == cleo));
+}
+
+#[test]
+fn join_group_as_new_member_validates_name_and_group() {
+    let harness = setup_group(&["Ana"]);
+    let group_id = harness.view().groups[0].id;
+    harness.ok(Event::ResetIdentity { group_id });
+    harness.raw(Event::JoinGroupAsNewMember {
+        group_id,
+        name: "   ".to_string(),
+    });
+    let vm = harness.view();
+    assert_eq!(vm.error.as_deref(), Some("Enter a name."));
+    assert_eq!(vm.screen, Screen::Onboarding);
+    assert_eq!(vm.members.len(), 1);
+
+    harness.raw(Event::JoinGroupAsNewMember {
+        group_id: Uuid::new_v4(),
+        name: "Bo".to_string(),
+    });
+    assert_eq!(
+        harness.view().error.as_deref(),
+        Some("This group is no longer available. Choose another group.")
+    );
+}
+
+#[test]
 fn rename_add_and_remove_are_ack_gated_and_preserve_inputs_on_failure() {
     let harness = setup_group(&["Ana", "Bo"]);
     let group_id = harness.view().groups[0].id;

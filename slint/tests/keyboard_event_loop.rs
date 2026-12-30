@@ -180,6 +180,9 @@ fn keyboard_geometry_focus_and_startup() {
         // focuses the next valid row, which also opens with Return.
         let management = ManagementApp::new();
         management.app.invoke_show_add_member();
+        // "Add member" opens the name dialog directly — no intermediate step.
+        assert_eq!(management.app.get_sheet(), "add-member");
+        assert!(management.app.get_add_person_editor_open());
         // Add a new group-local member through the settings add-person flow.
         management.app.invoke_add_person_name_changed("Cy".into());
         management.app.invoke_add_person_submitted("Cy".into());
