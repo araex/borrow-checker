@@ -61,9 +61,13 @@ sign), and tabs Expenses / Balances / Activity.
 | Dispute open | Header shows "balances hidden" note instead of the amount; banner above the list; Balances tab shows a warning card with Review conflict. Other groups still work; settle-up is blocked for this group |
 | All settled | "All settled" |
 
-- **Expenses:** rows with date, icon, description, "Ana paid, split equally",
-  total, and your share ("you lent 6.00 EUR" / "you owe 6.00 EUR"). Tap a row
-  to edit it. Empty: "No expenses yet. Tap + to add one." (or just
+- **Expenses:** flat rows separated by a single 1 px rule (no cards, no
+  icons). Each row shows a 48 px date column ("Dec 29"), the description,
+  the payer line ("Ana paid 18.00 EUR"), and — on the right — the viewer's
+  personal result: "You lent" / "You owe" above the amount in mint / coral,
+  or a single muted label ("Not involved", "No net change"). A saved
+  conversion adds "Tracked as 95.20 EUR" below the payer line. Tap a row to
+  edit it. Empty: "No expenses yet. Tap + to add one." (or just
   "No expenses yet." when the group has no participants yet).
 - **Balances:** one row per person, signed amount.
 - **Activity:** "Ana added Lunch, 12.00 EUR", newest first.

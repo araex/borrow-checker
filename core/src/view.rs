@@ -194,16 +194,32 @@ pub struct HeaderVm {
     pub lines: Vec<HeaderLineVm>,
 }
 
+/// The viewer's personal result on one expense row (row 05, design A).
+/// Direction lives in `kind`; the shell maps it to a color. Neutral kinds
+/// carry an empty `amount` and render as a single muted label.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum YourShareKind {
+pub enum PositionKind {
+    /// Viewer paid and (tracking total − own share) is positive.
     Lent,
+    /// Another payer and the viewer's exact share is positive.
     Owe,
+    /// Another payer and the viewer is absent from the split.
+    NotInvolved,
+    /// Involved with an exact zero net effect (e.g. paid solely for oneself).
+    NoNetChange,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct YourShareVm {
-    pub kind: YourShareKind,
-    pub text: String,
+pub struct PositionVm {
+    pub kind: PositionKind,
+    /// Display label: "You lent", "You owe", "Not involved", "No net change".
+    pub label: String,
+    /// Display amount with currency, e.g. "9.00 EUR" or "<0.01 EUR" for an
+    /// exact positive share that rounds to zero cents. Empty for neutral kinds.
+    pub amount: String,
+    /// Spoken form of `amount` for the accessible label ("less than 0.01 EUR"
+    /// instead of "<0.01 EUR"). Empty when `amount` is empty.
+    pub amount_spoken: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -211,9 +227,14 @@ pub struct ExpenseRowVm {
     pub id: Uuid,
     pub date_text: String,
     pub description: String,
-    pub meta: String,
-    pub total_text: String,
-    pub your_share: Option<YourShareVm>,
+    /// "Ana paid 18.00 EUR" — always the original payment and currency.
+    pub paid_text: String,
+    /// "Tracked as 95.20 EUR" when a manual conversion is saved, else empty.
+    pub tracked_text: String,
+    /// The viewer's personal result. None when no identity is selected.
+    pub position: Option<PositionVm>,
+    /// Complete, untruncated accessible name for the row button.
+    pub accessible_label: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -866,39 +887,113 @@ fn activity_entries(model: &Model, index: &CausalIndex) -> Vec<LocatedActivity> 
     rows
 }
 
+/// Format a positive exact share for the position amount. An exact positive
+/// value that rounds to zero cents displays as "<0.01 CUR" (spoken "less than
+/// 0.01 CUR"); ordinary values use the standard ties-to-even display.
+fn position_amount(exact: &accounting::Exact, currency: &str) -> (String, String) {
+    let (cents, _) = accounting::round_half_even_rational(exact, 2);
+    if cents == BigInt::from(0) && exact.numer() != &BigInt::from(0) {
+        (
+            format!("<0.01 {currency}"),
+            format!("less than 0.01 {currency}"),
+        )
+    } else {
+        let text = accounting::format_rational_display(exact, currency).0;
+        (text.clone(), text)
+    }
+}
+
 fn expense_row(model: &Model, group_id: Uuid, expense: &Expense) -> ExpenseRowVm {
-    let your_share = model.selected_identity(group_id).map(|viewer| {
+    let payer_name = name_of(model, expense.paid_by);
+    let original_total = plain_amount(&expense.money.amount, &expense.currency);
+    let paid_text = format!("{payer_name} paid {original_total}");
+    let tracked_text = if expense.is_rated() {
+        let tracked = plain_amount(expense.tracking_amount(), expense.tracking_currency());
+        format!("Tracked as {tracked}")
+    } else {
+        String::new()
+    };
+    let split_mode_label = match expense.money.split_mode {
+        SplitMode::Equal => "Split equally",
+        SplitMode::Custom => "Split custom",
+        SplitMode::Remainder => "Split remainder",
+    };
+
+    // Row 05 share semantics: evaluate the payer first, since the payer can be
+    // outside the split. All arithmetic is in the tracking currency — the
+    // converted amount when rated, else the original (fx-multi-currency §4.1).
+    let position = model.selected_identity(group_id).map(|viewer| {
+        let tracking_total = accounting::exact_decimal(expense.tracking_amount());
         let own_share = accounting::share_of(expense, viewer);
-        let (kind, verb, exact) = if expense.paid_by == viewer {
-            // Payer and split membership are independent: a payer outside the
-            // split lent the whole total.
-            (
-                YourShareKind::Lent,
-                "lent",
-                accounting::exact_decimal(&expense.money.amount) - own_share,
-            )
+        let currency = expense.tracking_currency();
+        if expense.paid_by == viewer {
+            let net = tracking_total - own_share;
+            if net > exact_zero() {
+                let (amount, amount_spoken) = position_amount(&net, currency);
+                PositionVm {
+                    kind: PositionKind::Lent,
+                    label: "You lent".into(),
+                    amount,
+                    amount_spoken,
+                }
+            } else {
+                // Paid solely for oneself (or closer to zero than exact):
+                // involved with no net effect on the group.
+                PositionVm {
+                    kind: PositionKind::NoNetChange,
+                    label: "No net change".into(),
+                    amount: String::new(),
+                    amount_spoken: String::new(),
+                }
+            }
+        } else if own_share > exact_zero() {
+            let (amount, amount_spoken) = position_amount(&own_share, currency);
+            PositionVm {
+                kind: PositionKind::Owe,
+                label: "You owe".into(),
+                amount,
+                amount_spoken,
+            }
         } else {
-            // ui-screen-data: a non-payer outside the split owes exact zero.
-            (YourShareKind::Owe, "owe", own_share)
-        };
-        let amount = accounting::format_rational_display(&exact, &expense.currency).0;
-        YourShareVm {
-            kind,
-            text: format!("you {verb} {amount}"),
+            // Non-payer outside the split owes exact zero.
+            PositionVm {
+                kind: PositionKind::NotInvolved,
+                label: "Not involved".into(),
+                amount: String::new(),
+                amount_spoken: String::new(),
+            }
         }
     });
-    let split = match expense.money.split_mode {
-        SplitMode::Equal => "equally",
-        SplitMode::Custom => "custom",
-        SplitMode::Remainder => "remainder",
-    };
+
+    // One complete, untruncated accessible name: full date with year, full
+    // description, payer, original total, conversion when present, split mode
+    // and the applicable personal result. Missing identity omits the result.
+    let date_full = expense.datetime.format("%B %-d, %Y").to_string();
+    let mut accessible_label = format!(
+        "Edit {}. {}. {}. {}",
+        expense.description, date_full, paid_text, split_mode_label
+    );
+    if !tracked_text.is_empty() {
+        accessible_label = format!("{accessible_label}. {tracked_text}");
+    }
+    if let Some(ref pos) = position {
+        if pos.amount_spoken.is_empty() {
+            accessible_label = format!("{accessible_label}. {}.", pos.label);
+        } else {
+            accessible_label = format!("{accessible_label}. {} {}.", pos.label, pos.amount_spoken);
+        }
+    } else {
+        accessible_label = format!("{accessible_label}.");
+    }
+
     ExpenseRowVm {
         id: expense.id,
         date_text: expense.datetime.format("%b %-d").to_string(),
         description: expense.description.clone(),
-        meta: format!("{} paid, split {split}", name_of(model, expense.paid_by)),
-        total_text: plain_amount(&expense.money.amount, &expense.currency),
-        your_share,
+        paid_text,
+        tracked_text,
+        position,
+        accessible_label,
     }
 }
 

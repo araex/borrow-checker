@@ -56,8 +56,10 @@ frontends say the same thing.
 
 | Where | String |
 |---|---|
-| Expense row share | `you lent {amount}` / `you owe {amount}` — payer lent total minus own share; others owe their share (zero if not in the split) |
-| Expense row meta | `{payer} paid, split {equally\|custom\|remainder}` (comma, not a middot) |
+| Expense row payer line | `{payer} paid {original total}` — always the original payment and currency; a saved conversion adds `Tracked as {amount} {currency}` below |
+| Expense row position label | `You lent` / `You owe` above the amount; `Not involved` (non-payer outside the split) or `No net change` (exact zero net effect) as a single muted label |
+| Expense row position amount | `{amount} {currency}` in mint (lent) or coral (owe); an exact positive share rounding to zero cents shows `<0.01 {currency}` (spoken "less than 0.01 {currency}") |
+| Expense row accessible label | `Edit {description}. {full date with year}. {payer} paid {total}. Split {equally\|custom\|remainder}. [Tracked as {amount}.] [{position label} {amount}.]` — one complete name on the row button |
 | Activity row | `{actor} {verb} {summary}` (spaces; summary like `Lunch, 12.00 EUR`) |
 | Review choice | `{author}, {time}` (comma) + summary + amount; a deletion version's summary is `Deleted` and shows no amount |
 

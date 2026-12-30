@@ -80,6 +80,18 @@ Always show a small label inside the field outline (it turns focus-colored).
 Optional leading icon or prefix. One line. Amount fields use the decimal
 keyboard. Placeholders are examples, never labels.
 
+### Expense rows (row 05, design A)
+
+Flat rows on the surface background — no card, no border, no icon. A single
+1 px `outline` rule separates neighbors (none after the last). Each row is a
+`Target` with one complete accessible label. Layout: 48 px date column
+(`muted` 12 px), flexible middle (description 15 px medium `ink`, ellipsized;
+payer line 12 px `muted`, wraps; optional "Tracked as …" line), and a
+content-sized right column (position label 12 px `muted` above the amount
+16 px semibold in `positive`/`negative`, or a single muted label for neutral
+states). 12 px vertical padding; content can grow the row beyond the 48 dp
+minimum.
+
 ### Bottom sheets
 
 One sheet at a time. Tap the scrim, press Back, or navigate away to close.

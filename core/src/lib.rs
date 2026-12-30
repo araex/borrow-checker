@@ -5651,7 +5651,7 @@ mod tests {
         let vm = core.view();
         let group = vm.group.unwrap();
         assert_eq!(group.expenses.len(), 1);
-        assert_eq!(group.expenses[0].meta, "Bo paid, split equally");
+        assert_eq!(group.expenses[0].paid_text, "Bo paid 12.00 EUR");
     }
 
     #[test]
@@ -5708,11 +5708,11 @@ mod tests {
         let row = &group.expenses[0];
         assert_eq!(row.date_text, expense.datetime.format("%b %-d").to_string());
         assert_eq!(row.description, "Lunch");
-        assert_eq!(row.meta, "Ana paid, split equally");
-        assert_eq!(row.total_text, "12.00 EUR");
-        let share = row.your_share.as_ref().unwrap();
-        assert_eq!(share.kind, YourShareKind::Lent);
-        assert_eq!(share.text, "you lent 6.00 EUR");
+        assert_eq!(row.paid_text, "Ana paid 12.00 EUR");
+        let position = row.position.as_ref().unwrap();
+        assert_eq!(position.kind, PositionKind::Lent);
+        assert_eq!(position.label, "You lent");
+        assert_eq!(position.amount, "6.00 EUR");
         let balances: Vec<(&str, &str)> = group
             .balances
             .iter()
@@ -5733,9 +5733,10 @@ mod tests {
         let vm = core.view();
         let group = vm.group.as_ref().unwrap();
         assert_eq!(group.header.text, "You owe 6.00 EUR");
-        let share = group.expenses[0].your_share.as_ref().unwrap();
-        assert_eq!(share.kind, YourShareKind::Owe);
-        assert_eq!(share.text, "you owe 6.00 EUR");
+        let position = group.expenses[0].position.as_ref().unwrap();
+        assert_eq!(position.kind, PositionKind::Owe);
+        assert_eq!(position.label, "You owe");
+        assert_eq!(position.amount, "6.00 EUR");
 
         // One last-event index entry per record: 2 entities + ledger + expense.
         let persists = persist_effects(&core, select(&core, ana));
@@ -6057,7 +6058,11 @@ mod tests {
         let persisted = persist_effects(&core, Event::SubmitExpense);
         assert_eq!(core.view().editor.error, None);
         let group = core.view().group.unwrap();
-        assert!(group.expenses[0].meta.contains("split remainder"));
+        assert!(
+            group.expenses[0]
+                .accessible_label
+                .contains("Split remainder")
+        );
         let expense = &persisted[0].model.expenses[0];
         assert_eq!(expense.money.split_mode, SplitMode::Remainder);
         let kind_of = |id: Uuid| {
@@ -7381,7 +7386,7 @@ mod tests {
         let group = vm.group.unwrap();
         assert!(!group.disputed);
         assert!(!group.balances.is_empty());
-        assert_eq!(group.expenses[0].total_text, "12.00 EUR");
+        assert_eq!(group.expenses[0].paid_text, "Ana paid 12.00 EUR");
     }
 
     #[test]
@@ -9243,7 +9248,7 @@ mod tests {
         let group = core.view().group.unwrap();
         assert!(!group.disputed);
         assert!(!group.balances.is_empty());
-        assert_eq!(group.expenses[0].total_text, "12.00 EUR");
+        assert!(group.expenses[0].paid_text.ends_with("12.00 EUR"));
     }
 
     #[test]
@@ -9322,7 +9327,11 @@ mod tests {
         core.process_event(Event::SetDraftAmount("1000000000000.00".into()));
         persist_effects(&core, Event::SubmitExpense);
         let group = core.view().group.unwrap();
-        assert_eq!(group.expenses[0].total_text, "1000000000000.00 EUR");
+        assert!(
+            group.expenses[0]
+                .paid_text
+                .ends_with("1000000000000.00 EUR")
+        );
         assert_eq!(group.header.text, "You are owed 500000000000.00 EUR");
     }
 
@@ -9337,13 +9346,14 @@ mod tests {
         core.process_event(select(&core, bo));
 
         let group = core.view().group.unwrap();
-        let share = group.expenses[0].your_share.as_ref().unwrap();
-        assert_eq!(share.kind, YourShareKind::Owe);
-        assert_eq!(share.text, "you owe 0.02 EUR");
+        let position = group.expenses[0].position.as_ref().unwrap();
+        assert_eq!(position.kind, PositionKind::Owe);
+        assert_eq!(position.label, "You owe");
+        assert_eq!(position.amount, "0.02 EUR");
     }
 
     #[test]
-    fn excluded_viewer_owes_zero_and_header_waits_for_all_to_settle() {
+    fn excluded_viewer_not_involved_and_header_waits_for_all_to_settle() {
         let core = setup_three_members();
         let ana = entity_id(&core, "Ana");
         let bo = entity_id(&core, "Bo");
@@ -9359,9 +9369,10 @@ mod tests {
 
         let vm = core.view();
         let group = vm.group.as_ref().unwrap();
-        let share = group.expenses[0].your_share.as_ref().unwrap();
-        assert_eq!(share.kind, YourShareKind::Owe);
-        assert_eq!(share.text, "you owe 0.00 EUR");
+        let position = group.expenses[0].position.as_ref().unwrap();
+        assert_eq!(position.kind, PositionKind::NotInvolved);
+        assert_eq!(position.label, "Not involved");
+        assert_eq!(position.amount, "");
         assert_eq!(group.header.kind, HeaderKind::Neutral);
         assert_eq!(group.header.text, "Your balance is settled");
 
@@ -9432,9 +9443,10 @@ mod tests {
         persist_effects(&core, Event::SubmitExpense);
 
         let group = core.view().group.unwrap();
-        let share = group.expenses[0].your_share.as_ref().unwrap();
-        assert_eq!(share.kind, YourShareKind::Lent);
-        assert_eq!(share.text, "you lent 12.00 EUR");
+        let position = group.expenses[0].position.as_ref().unwrap();
+        assert_eq!(position.kind, PositionKind::Lent);
+        assert_eq!(position.label, "You lent");
+        assert_eq!(position.amount, "12.00 EUR");
     }
 
     #[test]
@@ -9459,8 +9471,8 @@ mod tests {
         assert_eq!(vm.activity[0].version, created.events[0].id);
         assert_eq!(vm.activity[0].text, "Bo added Lunch, 12.00 EUR");
         assert_eq!(
-            vm.group.unwrap().expenses[0].meta,
-            "Ana paid, split equally"
+            vm.group.unwrap().expenses[0].paid_text,
+            "Ana paid 12.00 EUR"
         );
     }
 

@@ -179,9 +179,12 @@ fn home_fixture_tabs_sync_ledger_and_debug_hook() {
     i_slint_backend_testing::init_no_event_loop();
     let app = fixture("home.json");
     assert_label(&app, "You are owed 6.00 EUR");
-    assert_label(&app, "Ana paid, split equally");
-    assert_label(&app, "12.00 EUR");
-    assert_label(&app, "you lent 6.00 EUR");
+    // Row 05: one complete accessible label on the row button; the inner
+    // texts carry no separate labels (no duplicate announcements).
+    assert_label(
+        &app,
+        "Edit Lunch. December 25, 2026. Ana paid 12.00 EUR. Split equally. You lent 6.00 EUR.",
+    );
 
     click(&button(&app, "Balances"));
     assert_eq!(app.get_tab(), 1);

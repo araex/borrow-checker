@@ -5,12 +5,19 @@
 export struct ExpenseItem {
     version: string,
     date: string,
-    payer: string,
     description: string,
-    total: string,
-    meta: string,
-    share_text: string,
-    share_lent: bool,
+    // "Ana paid 18.00 EUR" — always the original payment and currency.
+    paid_text: string,
+    // "Tracked as 95.20 EUR" when a manual conversion is saved, else empty.
+    tracked_text: string,
+    // Whether the personal result block is shown (false when no identity).
+    has_position: bool,
+    // "You lent", "You owe", "Not involved", "No net change".
+    position_label: string,
+    // "9.00 EUR", "<0.01 EUR", or empty for neutral kinds.
+    position_amount: string,
+    // 1 = lent (positive/mint), -1 = owe (negative/coral), 0 = neutral (muted).
+    position_direction: int,
     accessible_label: string,
 }
 
