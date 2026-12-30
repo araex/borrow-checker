@@ -27,7 +27,7 @@ use borrowchecker_core::domain::{Screen, SplitMode};
 use borrowchecker_core::{
     BalanceDirection, BorrowChecker, Effect, Event, GroupSettingsMemberVm, GroupSummaryVm,
     HeaderKind, ManagementOperationKind, ManagementOutcome, ManagementOutcomeVm, MemberVm,
-    RecoveryAction, SaveFailure, SaveOutcome, SaveState, StagedPersonVm, ViewModel, YourShareKind,
+    RecoveryAction, SaveFailure, SaveOutcome, SaveState, StagedPersonVm, ViewModel,
 };
 use borrowchecker_storage::{LookupOutcome, Storage, StorageError};
 
@@ -318,25 +318,35 @@ fn ledger_item(group: &GroupSummaryVm) -> LedgerItem {
 }
 
 fn expense_item(expense: &borrowchecker_core::ExpenseRowVm) -> ExpenseItem {
-    let (share_text, share_lent) = expense.your_share.as_ref().map_or_else(
-        || (ss(""), false),
-        |share| (ss(share.text.clone()), share.kind == YourShareKind::Lent),
-    );
+    let (has_position, position_label, position_amount, position_direction) =
+        expense.position.as_ref().map_or_else(
+            || (false, ss(""), ss(""), 0),
+            |pos| {
+                let direction = match pos.kind {
+                    borrowchecker_core::PositionKind::Lent => 1,
+                    borrowchecker_core::PositionKind::Owe => -1,
+                    borrowchecker_core::PositionKind::NotInvolved
+                    | borrowchecker_core::PositionKind::NoNetChange => 0,
+                };
+                (
+                    true,
+                    ss(pos.label.clone()),
+                    ss(pos.amount.clone()),
+                    direction,
+                )
+            },
+        );
     ExpenseItem {
         version: ss(expense.id.to_string()),
         date: ss(expense.date_text.clone()),
-        // The core deliberately supplies `meta`, not a separate payer field.
-        // No formatted meta string is parsed to reconstruct one here.
-        payer: ss(""),
         description: ss(expense.description.clone()),
-        total: ss(expense.total_text.clone()),
-        meta: ss(expense.meta.clone()),
-        share_text,
-        share_lent,
-        accessible_label: ss(format!(
-            "{}, {}, {}",
-            expense.description, expense.meta, expense.total_text
-        )),
+        paid_text: ss(expense.paid_text.clone()),
+        tracked_text: ss(expense.tracked_text.clone()),
+        has_position,
+        position_label,
+        position_amount,
+        position_direction,
+        accessible_label: ss(expense.accessible_label.clone()),
     }
 }
 

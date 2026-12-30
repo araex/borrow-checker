@@ -615,47 +615,82 @@ component SegmentedControl inherits Rectangle {
 
 component ExpenseRow inherits Target {
     in property <ExpenseItem> item;
-    background: Colors.card;
-    border-color: Colors.outline;
-    border-width: 1px;
-    border-radius: Metrics.radius-card;
+    in property <bool> is-last: false;
+    background: transparent;
     accessible-label: root.item.accessible_label;
     VerticalLayout {
-        padding: Metrics.s4;
-        spacing: Metrics.s1;
+        spacing: 0;
         HorizontalLayout {
-            spacing: Metrics.s2;
-            Small {
+            padding-top: 12px;
+            padding-bottom: 12px;
+            padding-left: 0;
+            padding-right: 0;
+            spacing: 10px;
+            // Left: 48px date column, aligned with the first text line.
+            Text {
                 text: root.item.date;
-                width: 56px;
-                horizontal-stretch: 0;
-            }
-            Icon {
-                kind: "expense";
+                font-size: 12px;
                 color: Colors.muted;
-                width: 14px;
-                height: 14px;
+                width: 48px;
                 horizontal-stretch: 0;
-                vertical-stretch: 0;
+                vertical-alignment: top;
+                overflow: elide;
             }
+            // Middle: description, payer line, optional tracking line.
             VerticalLayout {
                 horizontal-stretch: 1;
-                spacing: Metrics.s1;
-                Body { text: root.item.description; accessible-label: root.item.description; }
-                Small { text: root.item.meta; accessible-label: root.item.meta; }
+                spacing: 2px;
+                Text {
+                    text: root.item.description;
+                    font-size: 15px;
+                    font-weight: 500;
+                    color: Colors.ink;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+                Text {
+                    text: root.item.paid_text;
+                    font-size: 12px;
+                    color: Colors.muted;
+                    horizontal-stretch: 1;
+                    wrap: word-wrap;
+                }
+                if root.item.tracked_text != "": Text {
+                    text: root.item.tracked_text;
+                    font-size: 12px;
+                    color: Colors.muted;
+                    horizontal-stretch: 1;
+                    wrap: word-wrap;
+                }
             }
-            Body {
-                text: root.item.total;
-                horizontal-alignment: right;
+            // Right: personal result, sized to contents, trailing-aligned.
+            if root.item.has_position: VerticalLayout {
                 horizontal-stretch: 0;
-                accessible-label: root.item.total;
+                spacing: 2px;
+                alignment: center;
+                Text {
+                    text: root.item.position_label;
+                    font-size: 12px;
+                    color: Colors.muted;
+                    horizontal-alignment: right;
+                    horizontal-stretch: 0;
+                }
+                if root.item.position_amount != "": Text {
+                    text: root.item.position_amount;
+                    font-size: 16px;
+                    font-weight: 600;
+                    color: root.item.position_direction > 0 ? Colors.positive :
+                        root.item.position_direction < 0 ? Colors.negative : Colors.muted;
+                    horizontal-alignment: right;
+                    horizontal-stretch: 0;
+                }
             }
         }
-        Small {
-            text: root.item.share_text;
-            color: root.item.share_lent ? Colors.positive : Colors.negative;
-            horizontal-alignment: right;
-            accessible-label: root.item.share_text;
+        // Single 1px rule between neighbors; none after the last row.
+        if !root.is-last: Rectangle {
+            height: 1px;
+            background: Colors.outline;
+            horizontal-stretch: 1;
         }
     }
 }
@@ -3280,10 +3315,11 @@ export component AppWindow inherits Window {
                                 clicked => { root.record-event("review_dispute"); root.review-clicked(); }
                             }
                             if root.tab == 0: VerticalLayout {
-                                spacing: Metrics.s3;
+                                spacing: 0;
                                 if root.expenses.length == 0: EmptyState { text: root.empty-expenses-text; }
-                                for expense in root.expenses: ExpenseRow {
+                                for expense[index] in root.expenses: ExpenseRow {
                                     item: expense;
+                                    is-last: index == root.expenses.length - 1;
                                     clicked => { root.record-event("edit_expense"); root.edit-clicked(expense.version); }
                                 }
                             }

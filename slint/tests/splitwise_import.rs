@@ -229,9 +229,9 @@ fn splitwise_csv_import_through_the_real_ui_adds_expenses_to_the_current_group()
         .find(|e| e.description == "Dinner")
         .expect("dinner imported");
     assert!(
-        dinner.meta.contains("Bo"),
+        dinner.paid_text.contains("Bo"),
         "Dinner should be paid by Bo after the remap: {}",
-        dinner.meta
+        dinner.paid_text
     );
     let ls = labels(&app);
     assert!(
@@ -415,9 +415,9 @@ fn splitwise_import_can_assign_the_same_member_to_several_columns() {
     let dinner = &group.expenses[0];
     assert_eq!(dinner.description, "Dinner");
     assert!(
-        dinner.meta.contains("Ana"),
+        dinner.paid_text.contains("Ana"),
         "paid by Ana (the duplicated member): {}",
-        dinner.meta
+        dinner.paid_text
     );
 
     let _ = fs::remove_dir_all(&dir);

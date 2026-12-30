@@ -227,22 +227,43 @@ fn ledger(value: &Value) -> LedgerItem {
 
 fn expense(value: &Value) -> ExpenseItem {
     let description = text(value, "description");
-    let meta = text(value, "meta");
-    let total = text(value, "total");
+    let paid_text = text(value, "paid_text");
+    let position_label = text(value, "position_label");
+    let position_amount = text(value, "position_amount");
+    // Accept either an explicit integer direction or a kind string
+    // ("lent"/"owe"/"uninvolved"/"no-net-change") and derive the direction.
+    let position_direction = if at(value, "position_direction").is_null() {
+        match text(value, "position_kind").as_str() {
+            "lent" => 1,
+            "owe" => -1,
+            _ => 0,
+        }
+    } else {
+        int(value, "position_direction")
+    };
+    let has_position = if at(value, "has_position").is_null() {
+        // Default: a position exists when a label, amount, or kind is provided.
+        !position_label.is_empty()
+            || !position_amount.is_empty()
+            || !text(value, "position_kind").is_empty()
+    } else {
+        boolean(value, "has_position")
+    };
     ExpenseItem {
         version: text(value, "version"),
         date: text(value, "date"),
-        payer: text(value, "payer"),
+        description: description.clone(),
+        paid_text: paid_text.clone(),
+        tracked_text: text(value, "tracked_text"),
+        has_position,
+        position_label: position_label.clone(),
+        position_amount: position_amount.clone(),
+        position_direction,
         accessible_label: text_or(
             value,
             "accessible_label",
-            format!("{description}, {meta}, {total}"),
+            format!("Edit {description}. {paid_text}."),
         ),
-        description,
-        total,
-        meta,
-        share_text: text(value, "share_text"),
-        share_lent: boolean(value, "share_lent"),
     }
 }
 

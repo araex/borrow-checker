@@ -347,7 +347,8 @@ fn seeded_expenses_render_through_the_real_ui() {
         "balance header shows the payer's share: {l2:?}"
     );
     assert!(
-        l2.iter().any(|l| l == &format!("you lent {owed1}")),
+        l2.iter()
+            .any(|l| l.contains("You lent") && l.contains(owed1)),
         "your-share line shows the payer's share: {l2:?}"
     );
 

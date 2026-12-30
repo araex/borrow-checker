@@ -38,10 +38,13 @@
       "version": "30000000-0000-0000-0000-000000000001",
       "date": "Dec 25",
       "description": "Lunch",
-      "total": "12.00 EUR",
-      "meta": "Ana paid, split equally",
-      "share_text": "you lent 6.00 EUR",
-      "share_lent": true
+      "paid_text": "Ana paid 12.00 EUR",
+      "tracked_text": "",
+      "has_position": true,
+      "position_label": "You lent",
+      "position_amount": "6.00 EUR",
+      "position_direction": 1,
+      "accessible_label": "Edit Lunch. December 25, 2026. Ana paid 12.00 EUR. Split equally. You lent 6.00 EUR."
     }
   ],
   "balances": [

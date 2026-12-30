@@ -15,9 +15,13 @@ model; the product uses separate queries and commands instead of one call.
 - The core validates everything. Split-bar and total previews in the editor
   are draft-only estimates computed from the user's own input. Compare exact
   values, so a valid split never looks invalid because display values rounded.
-- "Your share" on a row is your position: if you paid, you lent total minus
-  your own share; otherwise you owe your share (zero if you're not in the
-  split).
+- "Your share" on a row is your position, computed entirely in the tracking
+  currency (the converted amount when rated, else the original): if you paid,
+  you lent tracking total minus your own share (a payer outside the split lent
+  the whole total); otherwise you owe your share. A non-payer outside the
+  split is "Not involved"; an exact zero net effect (e.g. paid solely for
+  oneself) is "No net change". No identity selected: the personal block is
+  omitted entirely.
 - Failed load ≠ empty. A failure is an error with Retry; the UI keeps the
   last good view. Empty is a real state with its own copy.
 - The product view model adds what the PoC hardcoded: which group is open,
@@ -40,7 +44,7 @@ Shipped row shapes:
 |---|---|---|
 | `pending` | number | unsynced changes; shows the attention dot on the sync button (exact count in its accessible label) |
 | `syncing` | bool | true while a sync attempt is computing; the sync button's arrow spins |
-| `expenses[]` | `ExpenseRowVm` | `id`, `date_text`, `description`, `meta` ("{payer} paid, split {mode}"), `total_text`, `your_share: Option<YourShareVm { kind: lent\|owe, text }>`; no separate payer field (the shell sets `payer: ""` deliberately — slint/src/lib.rs `expense_item`), no `participants[]`, no `form` |
+| `expenses[]` | `ExpenseRowVm` | `id`, `date_text`, `description`, `paid_text` ("{payer} paid {original total}"), `tracked_text` ("Tracked as {amount} {currency}" when rated, else empty), `position: Option<PositionVm { kind: Lent\|Owe\|NotInvolved\|NoNetChange, label, amount, amount_spoken }>`, `accessible_label` (complete row button name); None position when no identity is selected |
 | `balances[]` | `BalanceRowVm` | `member_id`, `name`, `color_index`, `amount_text` (`+6.00 EUR`), `direction: Positive\|Negative\|Neutral`; hidden while this group is disputed |
 | `history[]` | `ActivityVm` | newest first: `version` (opaque row key), `actor`, `verb`, `summary`, `text` (fully formatted row), `pending` |
 | `disputes[]` | `DisputeVm` | `expense_id`, `picked`, `choices[]` (`ChoiceVm`): `version_id`, `author_name`, `color_index`, `time_text`, `summary`, `amount_text` (null = deletion; summary is `Deleted`) |
