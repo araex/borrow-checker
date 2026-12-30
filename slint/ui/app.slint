@@ -1,3 +1,7 @@
+import "fonts/Inter_400Regular.ttf";
+import "fonts/Inter_700Bold.ttf";
+import "fonts/Manrope_700Bold.ttf";
+
 import { Colors, Metrics } from "theme.slint";
 import {
     ActivityItem, BalanceAmountItem, BalanceItem, ChoiceItem, CustomShareItem, DisputeItem,
@@ -29,8 +33,9 @@ component Small inherits Body {
 }
 
 component Heading inherits Body {
+    font-family: "Manrope";
     font-size: 16px;
-    font-weight: 600;
+    font-weight: 700;
     min-height: 24px;
 }
 
@@ -160,8 +165,8 @@ component Btn inherits Target {
         height: root.chip ? 36px : 44px;
         border-radius: root.chip ? 18px : 22px;
         border-width: 1px;
-        border-color: !root.enabled ? Colors.outline : root.negative ? Colors.negative : root.filled ? Colors.positive : Colors.outline;
-        background: !root.enabled ? Colors.card : root.negative ? Colors.card : root.filled ? Colors.positive : Colors.card;
+        border-color: !root.enabled ? Colors.outline : root.negative ? Colors.negative : root.filled ? Colors.action : Colors.outline;
+        background: !root.enabled ? Colors.card : root.negative ? Colors.card : root.filled ? Colors.action : Colors.card;
         Rectangle {
             border-radius: parent.border-radius;
             background: Colors.ink.with-alpha(root.pressed ? 0.15 : root.hovered ? 0.08 : 0);
@@ -173,8 +178,8 @@ component Btn inherits Target {
             height: parent.height;
             text: root.text;
             font-size: 14px;
-            font-weight: 600;
-            color: !root.enabled ? Colors.disabled : root.negative ? Colors.negative : root.filled ? Colors.on-positive : Colors.ink;
+            font-weight: 700;
+            color: !root.enabled ? Colors.disabled : root.negative ? Colors.negative : root.filled ? Colors.on-action : Colors.ink;
             horizontal-alignment: center;
             vertical-alignment: center;
             overflow: elide;
@@ -261,7 +266,7 @@ component PendingChip inherits Rectangle {
         text: root.label;
         color: Colors.warning;
         font-size: 12px;
-        font-weight: 600;
+        font-weight: 700;
         horizontal-alignment: center;
         vertical-alignment: center;
     }
@@ -281,7 +286,7 @@ component Avatar inherits Rectangle {
         text: root.initial;
         color: Colors.surface;
         font-size: 16px;
-        font-weight: 600;
+        font-weight: 700;
         horizontal-alignment: center;
         vertical-alignment: center;
     }
@@ -540,7 +545,7 @@ component BalanceHeader inherits Rectangle {
         if root.hidden: Text {
             text: root.amount;
             font-size: 16px;
-            font-weight: 600;
+            font-weight: 700;
             color: Colors.warning-ink;
             min-height: 40px;
             vertical-alignment: center;
@@ -555,7 +560,7 @@ component BalanceHeader inherits Rectangle {
         if !root.hidden && root.lines.length == 0: Text {
             text: root.amount;
             font-size: 30px;
-            font-weight: 600;
+            font-weight: 700;
             color: root.direction > 0 ? Colors.positive : root.direction < 0 ? Colors.negative : Colors.ink;
             min-height: 40px;
             vertical-alignment: center;
@@ -569,7 +574,7 @@ component BalanceHeader inherits Rectangle {
                 visible: root.expanded || index < 2;
                 text: line.text;
                 font-size: index == 0 ? 30px : 18px;
-                font-weight: index == 0 ? 600 : 400;
+                font-weight: index == 0 ? 700 : 400;
                 color: line.direction > 0 ? Colors.positive : line.direction < 0 ? Colors.negative : Colors.ink;
                 min-height: index == 0 ? 40px : 24px;
                 vertical-alignment: center;
@@ -619,9 +624,9 @@ component SegmentedControl inherits Rectangle {
                 border-width: 1px;
                 Text {
                     text: name;
-                    color: root.selected == index ? Colors.positive : Colors.muted;
+                    color: root.selected == index ? Colors.action : Colors.muted;
                     font-size: 14px;
-                    font-weight: root.selected == index ? 600 : 400;
+                    font-weight: root.selected == index ? 700 : 400;
                     horizontal-alignment: center;
                     vertical-alignment: center;
                 }
@@ -695,7 +700,7 @@ component ExpenseRow inherits Target {
                 if root.item.position_amount != "": Text {
                     text: root.item.position_amount;
                     font-size: 16px;
-                    font-weight: 600;
+                    font-weight: 700;
                     color: root.item.position_direction > 0 ? Colors.positive :
                         root.item.position_direction < 0 ? Colors.negative : Colors.muted;
                     horizontal-alignment: right;
@@ -870,7 +875,7 @@ component RecordedRow inherits Rectangle {
             }
             Icon {
                 kind: "check";
-                color: Colors.positive;
+                color: Colors.action;
                 width: 14px;
                 height: 14px;
                 vertical-stretch: 0;
@@ -913,13 +918,13 @@ component Fab inherits Target {
     width: Metrics.s14;
     height: Metrics.s14;
     border-radius: Metrics.s7;
-    background: Colors.positive;
+    background: Colors.action;
     accessible-label: "Add expense";
     Icon {
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
         kind: "plus";
-        color: Colors.on-positive;
+        color: Colors.on-action;
         width: 30px;
         height: 30px;
     }
@@ -1005,9 +1010,9 @@ component TextField inherits Rectangle {
                     text: root.prefix;
                     accessible-role: AccessibleRole.button;
                     accessible-label: "Currency: " + root.prefix;
-                    color: root.big ? Colors.positive : Colors.muted;
+                    color: root.big ? Colors.action : Colors.muted;
                     font-size: root.big ? 30px : 14px;
-                    font-weight: 600;
+                    font-weight: 700;
                     vertical-alignment: center;
                     horizontal-stretch: 0;
                 }
@@ -1223,7 +1228,7 @@ component LoadingSpinner inherits Rectangle {
         Path {
             width: 100%; height: 100%; viewbox-width: 24; viewbox-height: 24;
             commands: "M 12 2 A 10 10 0 1 1 2 12";
-            stroke: Colors.positive; stroke-width: 2px; fill: transparent;
+            stroke: Colors.action; stroke-width: 2px; fill: transparent;
         }
     }
 }
@@ -1575,7 +1580,7 @@ component BottomSheet inherits Rectangle {
                                         avatar-color: option.avatar_color;
                                     }
                                     Body { text: option.name; horizontal-stretch: 1; overflow: elide; accessible-label: option.name; }
-                                    Icon { kind: "check"; color: Colors.positive; visible: root.payer-id == option.id; width: 14px; height: 14px; horizontal-stretch: 0; vertical-stretch: 0; }
+                                    Icon { kind: "check"; color: Colors.action; visible: root.payer-id == option.id; width: 14px; height: 14px; horizontal-stretch: 0; vertical-stretch: 0; }
                                 }
                             }
                         }
@@ -1603,7 +1608,7 @@ component BottomSheet inherits Rectangle {
                                     HorizontalLayout {
                                         spacing: Metrics.s3;
                                         Body { text: ledger.name; horizontal-stretch: 1; overflow: elide; accessible-label: ledger.detail_label; }
-                                        Icon { kind: "check"; color: Colors.positive; visible: ledger.current; width: 14px; height: 14px; horizontal-stretch: 0; vertical-stretch: 0; }
+                                        Icon { kind: "check"; color: Colors.action; visible: ledger.current; width: 14px; height: 14px; horizontal-stretch: 0; vertical-stretch: 0; }
                                     }
                                     if ledger.secondary_detail != "": Small {
                                         text: ledger.secondary_detail;
@@ -1777,7 +1782,7 @@ component BottomSheet inherits Rectangle {
                                     }
                                     Icon {
                                         kind: "check";
-                                        color: Colors.positive;
+                                        color: Colors.action;
                                         visible: opt.checked;
                                         width: 14px;
                                         height: 14px;
@@ -1875,7 +1880,7 @@ component BottomSheet inherits Rectangle {
                                     }
                                     Icon {
                                         kind: "plus";
-                                        color: Colors.positive;
+                                        color: Colors.action;
                                         width: 18px;
                                         height: 18px;
                                         horizontal-stretch: 0;
@@ -2175,7 +2180,7 @@ component SplitScreen inherits Rectangle {
                     }
                     Body {
                         text: root.context-total;
-                        font-weight: 600;
+                        font-weight: 700;
                         horizontal-stretch: 0;
                         horizontal-alignment: right;
                         vertical-alignment: center;
@@ -2218,7 +2223,7 @@ component SplitScreen inherits Rectangle {
                             width: 44px;
                             height: 26px;
                             border-radius: 13px;
-                            background: root.switch-on ? Colors.positive : Colors.outline;
+                            background: root.switch-on ? Colors.action : Colors.outline;
                             x: (parent.width - self.width) / 2;
                             y: (parent.height - self.height) / 2;
                             Rectangle {
@@ -2274,13 +2279,13 @@ component SplitScreen inherits Rectangle {
                                         height: 24px;
                                         border-radius: 6px;
                                         border-width: 2px;
-                                        border-color: row.included ? Colors.positive : Colors.outline;
-                                        background: row.included ? Colors.positive : Colors.card;
+                                        border-color: row.included ? Colors.action : Colors.outline;
+                                        background: row.included ? Colors.action : Colors.card;
                                         vertical-stretch: 0;
                                         horizontal-stretch: 0;
                                         if row.included: Icon {
                                             kind: "check";
-                                            color: Colors.on-positive;
+                                            color: Colors.on-action;
                                             width: 14px;
                                             height: 14px;
                                             x: (parent.width - self.width) / 2;
@@ -2383,7 +2388,7 @@ component SplitScreen inherits Rectangle {
             vertical-stretch: 0;
             Body {
                 text: root.footer-title;
-                font-weight: 600;
+                font-weight: 700;
                 color: root.footer-ok ? Colors.ink : Colors.error;
                 accessible-label: root.footer-title;
                 accessible-live-region: AccessibleLiveness.polite;
@@ -2421,7 +2426,7 @@ component ChoiceRow inherits Target {
                     width: 12px;
                     height: 12px;
                     border-radius: 6px;
-                    background: Colors.positive;
+                    background: Colors.action;
                 }
             }
         }
@@ -2451,6 +2456,8 @@ export component AppWindow inherits Window {
     title: "BorrowChecker";
     preferred-width: 420px;
     preferred-height: 790px;
+    icon: @image-url("../../flathub/icons/io.github.araex.BorrowChecker-128x128.png");
+    default-font-family: "Inter";
     default-font-size: 14px;
     background: Colors.surface;
 
@@ -3418,7 +3425,7 @@ export component AppWindow inherits Window {
                                 }
                                 if entity.selected: Icon {
                                     kind: "check";
-                                    color: Colors.positive;
+                                    color: Colors.action;
                                     width: 18px;
                                     height: 18px;
                                 }
@@ -4208,7 +4215,7 @@ export component AppWindow inherits Window {
                                             Body { text: currency; horizontal-stretch: 1; accessible-label: currency; }
                                             Icon {
                                                 kind: "check";
-                                                color: Colors.positive;
+                                                color: Colors.action;
                                                 visible: root.form-currency == currency;
                                                 width: 14px;
                                                 height: 14px;
@@ -4359,7 +4366,7 @@ export component AppWindow inherits Window {
                                         spacing: Metrics.s1;
                                         Body {
                                             text: root.split-form-summary-title;
-                                            font-weight: 600;
+                                            font-weight: 700;
                                             color: root.split-footer-ok ? Colors.ink : Colors.error;
                                             overflow: elide;
                                             accessible-label: root.split-form-summary-title;

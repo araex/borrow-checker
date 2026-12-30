@@ -10,7 +10,7 @@ gets no stability promises.
 | `io.github.araex.BorrowChecker.yml` | flatpak-builder manifest (git source pinned to a tag/commit) |
 | `io.github.araex.BorrowChecker.metainfo.xml` | AppStream metadata (installed into the flatpak from the app source) |
 | `io.github.araex.BorrowChecker.desktop` | desktop entry (installed from the app source) |
-| `icons/` | SVG + PNG 128/256/512 (poster palette, font-free) |
+| `icons/` | SVG + PNG 128/256/512 (receipt-splitting crab, font-free) |
 | `cargo-sources.json` | vendored crates for the offline build (generated, see below) |
 | `screenshots/` | store screenshots, referenced by raw.githubusercontent URLs in the metainfo |
 
