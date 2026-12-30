@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
-# Build the debug APK for the Slint POC.
+# Build the APK for the Slint app: debug by default, release profile via
+# BUILD_TYPE=release. Release APKs are signed when ANDROID_KEYSTORE_PATH
+# (plus the password/alias env vars) is set — see android/app/build.gradle
+# and docs/RELEASING.md; without them the release APK is unsigned.
 #
 # Prerequisites (see README.md):
 #   - Android SDK at ANDROID_HOME with platforms;android-35, build-tools;35.0.0
@@ -8,9 +11,16 @@
 #   - cargo-ndk:  cargo install cargo-ndk --root "$HOME/.local"   # ~/.local/bin is on PATH
 #
 # Usage: ./scripts/build-android-apk.sh
+#        BUILD_TYPE=release ./scripts/build-android-apk.sh
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
+
+BUILD_TYPE="${BUILD_TYPE:-debug}"
+if [ "$BUILD_TYPE" != debug ] && [ "$BUILD_TYPE" != release ]; then
+    echo "error: BUILD_TYPE must be 'debug' or 'release' (got '$BUILD_TYPE')." >&2
+    exit 1
+fi
 
 if ! cargo ndk --version >/dev/null 2>&1; then
     echo "error: cargo-ndk is not installed." >&2
@@ -72,20 +82,25 @@ for t in "${RUST_TRIPLES[@]}"; do
     rustup target add "$t" >/dev/null 2>&1 || rustup target install "$t"
 done
 
-echo "==> building Rust cdylib for ${ABIS[*]} (API 33)"
+echo "==> building Rust cdylib for ${ABIS[*]} (API 33, $BUILD_TYPE profile)"
 # cargo-ndk passes linker flags via _CARGO_NDK_LDFLAGS, which cargo does NOT put in
 # its fingerprint — without this, changing ndk flags (e.g. --link-libcxx-shared)
 # would not relink the cached cdylib. Cleaning just our crate keeps deps cached.
 for t in "${RUST_TRIPLES[@]}"; do
     cargo clean -p borrowchecker-slint --target "$t" 2>/dev/null || true
 done
+# Scalar (not array) so an empty value expands to no argument under set -u.
+PROFILE_FLAG=""
+if [ "$BUILD_TYPE" = release ]; then
+    PROFILE_FLAG="--release"
+fi
 cargo ndk \
     $(for abi in "${ABIS[@]}"; do printf -- '-t %s ' "$abi"; done) \
     --platform 33 \
     --link-libcxx-shared \
     -o android/app/src/main/jniLibs \
     --manifest-path slint/Cargo.toml \
-    build --lib
+    build $PROFILE_FLAG --lib
 
 # Gradle 8.13 cannot run on JDK > 24 ("Unsupported class file major version").
 # If the default java is newer, prefer a JDK 17 for the Gradle invocation.
@@ -99,8 +114,26 @@ if command -v java >/dev/null 2>&1; then
     fi
 fi
 
-echo "==> packaging APK with Gradle"
+echo "==> packaging APK with Gradle ($BUILD_TYPE)"
 cd android
-./gradlew assembleDebug
+case "$BUILD_TYPE" in
+    debug)   ./gradlew assembleDebug ;;
+    release) ./gradlew assembleRelease ;;
+esac
 
-echo "==> APK: android/app/build/outputs/apk/debug/app-debug.apk"
+# Gradle names the release output app-release.apk when a signingConfig is
+# present (env-provided, see android/app/build.gradle) and
+# app-release-unsigned.apk otherwise. Resolve whichever exists and print the
+# absolute path as APK=... for callers (CI) to capture.
+APK_DIR="app/build/outputs/apk/$BUILD_TYPE"
+if [ -f "$APK_DIR/app-$BUILD_TYPE.apk" ]; then
+    APK="$APK_DIR/app-$BUILD_TYPE.apk"
+elif [ "$BUILD_TYPE" = release ] && [ -f "$APK_DIR/app-release-unsigned.apk" ]; then
+    APK="$APK_DIR/app-release-unsigned.apk"
+    echo "==> WARNING: unsigned release APK (no signingConfig env). Set ANDROID_KEYSTORE_PATH + ANDROID_STORE_PASSWORD/ANDROID_KEY_ALIAS/ANDROID_KEY_PASSWORD to sign — see docs/RELEASING.md." >&2
+else
+    echo "error: no APK found under $APK_DIR after the Gradle build." >&2
+    exit 1
+fi
+APK="$PWD/$APK"
+echo "APK=$APK"

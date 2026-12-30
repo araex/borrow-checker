@@ -69,6 +69,7 @@ Prerequisites: JDK 17, Android SDK with `platforms;android-35` and
 
 ```sh
 ./scripts/build-android-apk.sh          # builds .so files + app-debug.apk
+BUILD_TYPE=release ./scripts/build-android-apk.sh   # release profile; signed when the keystore env is set
 adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 adb shell am start -n dev.borrowchecker.poc/android.app.NativeActivity
 ```
@@ -85,3 +86,9 @@ minSdk 33, targetSdk 35.
 - Android: APK build (push-only, no emulator — runners have no KVM)
 - flatpak: desktop-file/appstream validation, cargo-sources.json freshness,
   manifest pin check, flatpak-builder build (runs on PRs)
+
+## Releases
+
+Tag push `v*` triggers `.github/workflows/release.yml`: gates, builds the
+`.flatpak` bundle + release APK, and attaches them with `checksums.txt` to a
+draft pre-release for human review. Runbook: [docs/RELEASING.md](docs/RELEASING.md).

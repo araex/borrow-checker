@@ -1,0 +1,241 @@
+name: Release
+
+# Fires on tag push (v*): gates, builds the .flatpak bundle + release APK,
+# and attaches them with checksums.txt to a DRAFT pre-release. A human
+# reviews the draft and clicks publish. See docs/RELEASING.md.
+#
+# The committed manifest pin is irrelevant to this workflow: like CI, the
+# build sed-rewrites the git source to the tag checkout. The pin matters
+# only for the eventual Flathub submission (re-pinned post-tag, per
+# docs/RELEASING.md).
+
+on:
+  push:
+    tags:
+      - "v*"
+
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: false
+
+# contents: write is needed to create the draft release and upload assets.
+permissions:
+  contents: write
+
+jobs:
+  # Gate: version consistency + tests + metadata validations. Nothing is
+  # built unless this job is green.
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # Full history: the pin-exists check below runs `git cat-file -e`
+          # against the committed pin, which may point at an older ref.
+          fetch-depth: 0
+      - name: version gate (tag == workspace crates == metainfo == android)
+        run: ./scripts/check-release-version.sh "${{ github.ref_name }}"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: install system dependencies
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          # Same set as CI's linux job (fontconfig.pc for yeslogic-fontconfig-sys,
+          # lld for RUSTFLAGS, GLib/GStreamer .pc files for the camera backend,
+          # xvfb + libxkbcommon for anything that touches the window stack).
+          sudo apt-get -o Acquire::Retries=3 install -y libfontconfig1-dev lld xvfb libxkbcommon-x11-0 libglib2.0-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+      - name: test
+        run: cargo test --workspace
+      - name: install validation tools
+        run: |
+          sudo apt-get -o Acquire::Retries=3 install -y flatpak-builder appstream desktop-file-utils python3-venv
+      - name: validate desktop entry + metainfo
+        run: |
+          desktop-file-validate flathub/io.github.araex.BorrowChecker.desktop
+          appstreamcli validate --no-net flathub/io.github.araex.BorrowChecker.metainfo.xml
+      - name: cargo-sources.json is fresh
+        run: |
+          python3 -m venv /tmp/fcgenv
+          /tmp/fcgenv/bin/pip install -q aiohttp tomlkit pyyaml
+          curl -fsSL "https://raw.githubusercontent.com/flatpak/flatpak-builder-tools/9d86d336a39b9af38b86f114b6ce5820fe260f91/cargo/flatpak-cargo-generator.py" -o /tmp/flatpak-cargo-generator.py
+          /tmp/fcgenv/bin/python /tmp/flatpak-cargo-generator.py Cargo.lock -o /tmp/cargo-sources.json
+          diff -u flathub/cargo-sources.json /tmp/cargo-sources.json
+      - name: manifest source pin exists in this repo
+        run: |
+          # Accepts either a `commit:` pin (SHA) or a `tag:` pin (tag name).
+          ref=$(sed -n -e 's/^        commit: \(.*\)/\1/p' -e 's/^        tag: \(.*\)/\1/p' flathub/io.github.araex.BorrowChecker.yml | head -1)
+          git cat-file -e "$ref^{commit}"
+
+  # Flatpak: full packaging build from the tag checkout, then a single-file
+  # bundle. Unsigned by design (no PGP) — checksums.txt covers integrity.
+  flatpak:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: read runtime version (for cache keys)
+        id: runtime
+        run: |
+          echo "version=$(sed -n 's/^runtime-version: "\(.*\)"/\1/p' flathub/io.github.araex.BorrowChecker.yml)" >> "$GITHUB_OUTPUT"
+      # Same cache keys as CI's flatpak job, so release builds reuse CI's warm caches.
+      - name: cache Freedesktop SDK/runtime
+        uses: actions/cache@v6
+        with:
+          path: ~/.local/share/flatpak
+          key: flatpak-sdk-${{ runner.os }}-${{ steps.runtime.outputs.version }}
+      - name: cache flatpak-builder state (incl. cargo target dir)
+        uses: actions/cache@v6
+        with:
+          path: .flatpak-builder
+          key: flatpak-state-v1-${{ runner.os }}-${{ steps.runtime.outputs.version }}-${{ hashFiles('Cargo.lock', 'flathub/cargo-sources.json') }}
+          restore-keys: |
+            flatpak-state-v1-${{ runner.os }}-${{ steps.runtime.outputs.version }}-
+      - name: install tools
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y flatpak-builder appstream desktop-file-utils python3-venv
+      - name: user flathub remote + runtime/sdk
+        run: |
+          flatpak remotes --user | grep -qx flathub || flatpak remote-add --user flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y flathub org.freedesktop.Sdk//26.08 org.freedesktop.Platform//26.08 org.freedesktop.Sdk.Extension.rust-stable//26.08
+      - name: flatpak-builder build (manifest sed-rewritten to the tag checkout)
+        run: |
+          mkdir -p .flatpak-builder/ccache
+          sed -e "s|^        url: https://github.com/araex/borrow-checker.git|        url: file://${GITHUB_WORKSPACE}|" \
+              -e "s|^        commit: .*|        commit: ${GITHUB_SHA}|" \
+              -e "s|^        tag: .*|        commit: ${GITHUB_SHA}|" \
+              -e "s|^      - cargo-sources.json|      - ${GITHUB_WORKSPACE}/flathub/cargo-sources.json|" \
+              -e "s|^      - cargo build --release --locked|      - mkdir -p /run/ccache/cargo-target \&\& ln -sfn /run/ccache/cargo-target target\n      - cargo build --release --locked|" \
+              flathub/io.github.araex.BorrowChecker.yml > /tmp/manifest-ci.yml
+          # --repo is REQUIRED here: without it (and without --install)
+          # flatpak-builder exports no repository, and build-bundle below
+          # would have nothing to bundle. CI never notices because it only
+          # compiles. Kept outside the build dir so --force-clean /
+          # --delete-build-dirs cannot touch it.
+          flatpak-builder --user --force-clean --delete-build-dirs --ccache \
+            --repo=build/flatpak-repo build/flatpak-ci /tmp/manifest-ci.yml
+      - name: build single-file bundle
+        run: |
+          # LOCATION is the ostree repo exported above; the manifest's branch
+          # is `stable`. --runtime-repo lets installing users pull the
+          # Freedesktop runtime from flathub automatically.
+          flatpak build-bundle build/flatpak-repo "borrow-checker-${TAG#v}.flatpak" \
+            io.github.araex.BorrowChecker stable \
+            --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flatpak-bundle
+          path: borrow-checker-*.flatpak
+
+  # Android: release-profile APK (cargo-ndk --release + assembleRelease).
+  # Signed when the keystore secrets exist (one-time setup in
+  # docs/RELEASING.md); unsigned with a warning until then.
+  android:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android, x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
+      - name: install SDK components (platform, build-tools, NDK)
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-35" "build-tools;35.0.0" "platform-tools" "ndk;28.2.13676358"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+      - name: decode release keystore (if the secret exists)
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          STORE_PW: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PW: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "::warning::ANDROID_KEYSTORE_BASE64 not set — the release APK will be UNSIGNED. One-time setup (repo admin): docs/RELEASING.md"
+            exit 0
+          fi
+          for v in STORE_PW KEY_ALIAS KEY_PW; do
+            if [ -z "${!v}" ]; then
+              echo "error: ANDROID_KEYSTORE_BASE64 is set but a matching secret is missing ($v)." >&2
+              exit 1
+            fi
+          done
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+          {
+            echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/release.keystore"
+            echo "ANDROID_STORE_PASSWORD=$STORE_PW"
+            echo "ANDROID_KEY_ALIAS=$KEY_ALIAS"
+            echo "ANDROID_KEY_PASSWORD=$KEY_PW"
+          } >> "$GITHUB_ENV"
+      - name: build release APK
+        id: apk
+        env:
+          ANDROID_NDK_ROOT: ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
+          BUILD_TYPE: release
+        run: |
+          ./scripts/build-android-apk.sh | tee "$RUNNER_TEMP/build.log"
+          APK=$(grep '^APK=' "$RUNNER_TEMP/build.log" | tail -1 | cut -d= -f2-)
+          if [ -z "$APK" ] || [ ! -f "$APK" ]; then
+            echo "error: APK path not found in build output" >&2
+            exit 1
+          fi
+          echo "path=$APK" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: ${{ steps.apk.outputs.path }}
+
+  # Attach everything to a draft pre-release with auto-generated notes plus
+  # the mandatory pre-1.0 backup warning. Re-runs update a draft's assets;
+  # a published release is never touched.
+  release:
+    needs: [flatpak, android]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: checksums + draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd release-assets
+          sha256sum -- * > checksums.txt
+          cat checksums.txt
+          WARNING="Pre-1.0: the on-disk storage format may still change — back up ~/.var/app/io.github.araex.BorrowChecker (flatpak) and your ledger file before updating."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            if [ "$(gh release view "$TAG" --json isDraft -q .isDraft)" = "true" ]; then
+              echo "draft $TAG exists — updating assets"
+              gh release upload "$TAG" --clobber -- *
+            else
+              echo "::warning::release $TAG is already published — leaving it untouched"
+            fi
+          else
+            gh release create "$TAG" --draft --prerelease --generate-notes --title "$TAG" -- *
+            BODY=$(gh release view "$TAG" --json body -q .body)
+            gh release edit "$TAG" --notes "${BODY}"$'\n\n'"${WARNING}"
+          fi
+          gh release view "$TAG" --json assets -q '.assets[].name'

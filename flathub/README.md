@@ -7,7 +7,7 @@ gets no stability promises.
 
 | File | Purpose |
 |---|---|
-| `io.github.araex.BorrowChecker.yml` | flatpak-builder manifest (git source pinned to a commit) |
+| `io.github.araex.BorrowChecker.yml` | flatpak-builder manifest (git source pinned to a tag/commit) |
 | `io.github.araex.BorrowChecker.metainfo.xml` | AppStream metadata (installed into the flatpak from the app source) |
 | `io.github.araex.BorrowChecker.desktop` | desktop entry (installed from the app source) |
 | `icons/` | SVG + PNG 128/256/512 (poster palette, font-free) |
@@ -40,8 +40,9 @@ commit before building.
 
 ## Keeping things fresh
 
-- `scripts/flatpak-update-source.sh` — re-pin the manifest's `commit:` to HEAD
-  (run before every deploy; switch to a version tag at release time).
+- `scripts/flatpak-update-source.sh` — re-pin the manifest's git source
+  (accepts a commit SHA or a tag name; run before every deploy). At release
+  time this is the post-tag pin PR — see [docs/RELEASING.md](../docs/RELEASING.md).
 - `cargo-sources.json` — regenerate with:
   ```sh
   curl -fsSL <pinned flatpak-cargo-generator.py URL> -o /tmp/fcg.py   # see ci.yml for the pinned URL
