@@ -613,7 +613,8 @@ component SegmentedControl inherits Rectangle {
     border-width: 1px;
     border-radius: 26px;
     HorizontalLayout {
-        padding: Metrics.s1;
+        padding-left: Metrics.s1;
+        padding-right: Metrics.s1;
         spacing: Metrics.s2;
         for name[index] in root.segments: Target {
             horizontal-stretch: 1;
@@ -621,7 +622,9 @@ component SegmentedControl inherits Rectangle {
             accessible-checked: root.selected == index;
             clicked => { root.tab-selected(index); }
             Rectangle {
-                border-radius: 20px;
+                y: Metrics.s1;
+                height: parent.height - 2 * Metrics.s1;
+                border-radius: self.height / 2;
                 background: root.selected == index ? Colors.action : Colors.card;
                 border-color: root.selected == index ? Colors.focus : Colors.card;
                 border-width: 1px;
