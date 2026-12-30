@@ -129,6 +129,16 @@ pub struct FormContext {
     /// raw-editor refresh even though page/mode/row IDs stayed unchanged.
     force_raw_editor: bool,
     handled_management_outcome: Option<Uuid>,
+    /// Stable identity of the open record-payment draft, recorded by the
+    /// transfer-row callback from the OpenSettle arguments (from_id/to_id/
+    /// currency/open cents) — never display names, which are not unique, so
+    /// two same-named pairs can never share a key. Cleared when the draft
+    /// closes.
+    settle_open_key: String,
+    /// The draft identity the amount input's raw text was last synced to: the
+    /// input is rewritten only when this differs from `settle_open_key`, so
+    /// typing never fights the render loop over the caret.
+    settle_draft_key: String,
     /// Shell-side Splitwise import error (file unreadable), shown in the
     /// import sheet alongside the core's validation errors.
     import_file_error: Option<String>,
@@ -159,6 +169,8 @@ impl FormContext {
             custom_rows: Vec::new(),
             force_raw_editor: false,
             handled_management_outcome: None,
+            settle_open_key: String::new(),
+            settle_draft_key: String::new(),
             import_file_error: None,
             toast_timer: None,
             sync_outcome_rx: None,
@@ -175,7 +187,7 @@ fn page_for_screen(screen: Screen) -> &'static str {
         Screen::GroupSettings => "group-settings",
         Screen::Editor => "editor",
         Screen::Dispute => "review",
-        // Groups/Me/Settle/Friends/Activity remain core-compatible headless
+        // Groups/Me/Friends/Activity remain core-compatible headless
         // states, but have no product UI in the PoC surface.
         _ => "home",
     }
@@ -1161,6 +1173,23 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
     ui.set_history(mrc(group
         .map(|group| group.activity.iter().map(activity_item).collect::<Vec<_>>())
         .unwrap_or_default()));
+    // Recorded payments of the current group, newest first (core order);
+    // the same entries remain in the activity feed.
+    ui.set_recorded_payments(mrc(group
+        .map(|group| {
+            group
+                .recorded_payments
+                .iter()
+                .map(|payment| RecordedPaymentItem {
+                    payer_name: ss(payment.payer_name.clone()),
+                    receiver_name: ss(payment.receiver_name.clone()),
+                    amount_text: ss(payment.amount_text.clone()),
+                    currency: ss(payment.currency.clone()),
+                    accessible_label: ss(payment.accessible_label.clone()),
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()));
     ui.set_disputes(mrc(vm.disputes.iter().map(dispute_item).collect()));
     ui.set_review_disputes(mrc(vm.disputes.iter().map(dispute_item).collect()));
     let dispute_count = vm.disputes.len();
@@ -1202,7 +1231,9 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
         "Create member".to_string()
     }));
     ui.set_ledgers(mrc(vm.groups.iter().map(ledger_item).collect()));
-    // Proposed settlement transfers for the settle-up confirm sheet.
+    // Proposed settlement transfers for the Balances tab's "Who owes whom"
+    // section. Ids and raw cents travel with each row so row actions bind to
+    // stable ids; the accessible label is core's verbatim.
     ui.set_settlement_plan_requested(vm.settlement_plan_requested);
     ui.set_settlement_transfers(mrc(vm
         .settlement_plans
@@ -1211,17 +1242,18 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
             plan.transfers
                 .iter()
                 .map(|transfer| SettlementTransferItem {
+                    from_id: ss(transfer.from.to_string()),
+                    to_id: ss(transfer.to.to_string()),
+                    amount_cents: ss(transfer.amount_cents.to_string()),
                     from_name: ss(transfer.from_name.clone()),
                     to_name: ss(transfer.to_name.clone()),
+                    direction_text: ss(transfer.direction_text.clone()),
+                    direction: transfer.direction,
+                    avatar_initial: ss(transfer.avatar_initial.clone()),
+                    avatar_color_index: i32::from(transfer.avatar_color_index),
                     amount_text: ss(transfer.amount_text.clone()),
                     currency: ss(transfer.currency.clone()),
-                    accessible_label: ss(format!(
-                        "{} pays {} {} {}",
-                        transfer.from_name,
-                        transfer.to_name,
-                        transfer.amount_text,
-                        transfer.currency
-                    )),
+                    accessible_label: ss(transfer.accessible_label.clone()),
                 })
         })
         .collect()));
@@ -1234,9 +1266,55 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
         })
         .collect()));
     ui.set_has_settlement_plan(!vm.settlement_plans.is_empty());
-    ui.set_settlement_plan_proven(
-        !vm.settlement_plans.is_empty() && vm.settlement_plans.iter().all(|plan| plan.proven),
-    );
+
+    // Record-payment sheet draft (core SettleVm). Empty when no draft is
+    // open; the sheet auto-closes in that state (see the end of push_view).
+    let settle = &vm.settle;
+    let settle_open = !settle.payer_name.is_empty();
+    ui.set_settle_payer_name(ss(settle.payer_name.clone()));
+    ui.set_settle_payer_initial(ss(settle.payer_initial.clone()));
+    ui.set_settle_payer_color_index(i32::from(settle.payer_color_index));
+    ui.set_settle_receiver_name(ss(settle.receiver_name.clone()));
+    ui.set_settle_receiver_initial(ss(settle.receiver_initial.clone()));
+    ui.set_settle_receiver_color_index(i32::from(settle.receiver_color_index));
+    ui.set_settle_direction_text(ss(settle.direction_text.clone()));
+    ui.set_settle_currency(ss(settle.currency.clone()));
+    ui.set_settle_open_amount_text(ss(if settle_open {
+        settle.open_amount_text.clone()
+    } else {
+        String::new()
+    }));
+    // The amount input follows the editor's raw-input preservation: the text
+    // is written when a different draft opens or the draft cleared; while
+    // typing, the value the callback applied locally before dispatch is
+    // preserved so the caret never jumps. The draft identity is the stable
+    // id-key the transfer-row callback recorded from the OpenSettle arguments
+    // (ids/currency/open cents) — display names are not unique, so they must
+    // never key this sync. Empty when no draft is open.
+    let open_key = if settle_open {
+        last_form_context.borrow().settle_open_key.clone()
+    } else {
+        String::new()
+    };
+    let settle_draft_changed = {
+        let mut context = last_form_context.borrow_mut();
+        let changed = context.settle_draft_key != open_key;
+        context.settle_draft_key = open_key;
+        if !settle_open {
+            context.settle_open_key.clear();
+        }
+        changed
+    };
+    if settle_draft_changed {
+        ui.set_settle_amount_text(ss(settle.amount_text.clone()));
+    }
+    ui.set_settle_remaining_text(ss(if settle_open {
+        format!("{} remaining", settle.remaining_text)
+    } else {
+        String::new()
+    }));
+    ui.set_settle_error(ss(settle.error.clone().unwrap_or_default()));
+    ui.set_settle_blocked(settle.blocked);
 
     let new_group = &vm.group_new;
     ui.set_new_group_name(ss(new_group.name.clone()));
@@ -1425,6 +1503,32 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
     // Preview/selection/error fields always refresh. Ordinary raw text and
     // custom inputs are otherwise written only when the form context changes.
     set_editor_view(ui, vm);
+
+    // The record-payment sheet never lingers on an empty draft: OpenSettle
+    // rejections leave the draft empty (session.error surfaces instead), and
+    // a successful confirm ack clears it. Dispatch is synchronous and the UI
+    // opens the sheet immediately before dispatching OpenSettle, so no
+    // render runs between the tap and the draft update — the only renders
+    // that see an open sheet with an empty draft are exactly these cases.
+    if ui.get_sheet().as_str() == "record-payment" && vm.settle.payer_name.is_empty() {
+        let opener = ui.get_sheet_opener().to_string();
+        ui.invoke_close_sheet();
+        // The opener row may be gone (the recorded transfer left the plan):
+        // restore focus to the "Who owes whom" heading instead of nowhere.
+        if let Some(index) = opener
+            .strip_prefix("transfer-")
+            .and_then(|suffix| suffix.parse::<usize>().ok())
+        {
+            let remaining: usize = vm
+                .settlement_plans
+                .iter()
+                .map(|plan| plan.transfers.len())
+                .sum();
+            if index >= remaining {
+                ui.invoke_request_focus(ss("who-owes-whom"));
+            }
+        }
+    }
 }
 
 fn complete_management_ui(ui: &AppWindow, completion: &ManagementOutcomeVm) -> Option<String> {
@@ -2550,6 +2654,11 @@ fn dispatch_backend(
     if let Some(target) = focus_target {
         ui.invoke_request_focus(ss(target));
     }
+    // Re-propose the settlement plan when an event cleared it while the
+    // Balances tab is active (recorded-payment ack, expense submit/delete
+    // ack, sync/reconcile reload). Guarded inside so this never dispatches
+    // on every render or loops against core's own blocks.
+    maybe_propose_settlement_plan(ui, core, shared, last_form_context);
 }
 
 fn back_action(
@@ -2576,7 +2685,13 @@ fn back_action(
         return true;
     }
     if !ui.get_sheet().is_empty() {
+        let sheet = ui.get_sheet().to_string();
         ui.invoke_close_sheet();
+        // Hardware Back dismisses the record-payment draft in core too (the
+        // on-screen dismiss path routes through on_dismiss_sheet instead).
+        if sheet == "record-payment" {
+            dispatch(ui, core, storage, Event::DismissSettle, last_form_context);
+        }
         return true;
     }
     if ui.get_page().as_str() == "group-new" && ui.get_new_group_person_editor_open() {
@@ -2822,6 +2937,49 @@ fn current_group_id(vm: &ViewModel) -> Option<Uuid> {
     })
 }
 
+/// Propose a settlement plan when the Balances tab is showing and no proposal
+/// is in effect for the current group (plans were cleared by a financial
+/// change, an ack, a group switch or a reload — or never requested yet).
+///
+/// The guards mirror core's own blocks (dispute, unresolved save, no group)
+/// so the proposal never raises a core error notification, and the
+/// requested-flag check prevents dispatch loops: a proposal — even an empty
+/// or failed one — marks the plan requested for the current group.
+///
+/// Re-proposal is allowed while the record-payment sheet is open: a stale
+/// confirm clears the plans and tells the user to review the refreshed plan,
+/// so the plan must refresh behind the scrim and be visible the moment the
+/// sheet closes. The sheet shows the draft (not the plan), so a refresh behind
+/// it never disturbs the open draft, and the requested-flag guard still
+/// prevents loops.
+fn maybe_propose_settlement_plan(
+    ui: &AppWindow,
+    core: &SharedCore,
+    storage: &SharedStorage,
+    last_form_context: &RefCell<FormContext>,
+) {
+    if ui.get_page().as_str() != "home" || ui.get_tab() != 1 {
+        return;
+    }
+    let vm = core.borrow().view();
+    if vm.group.is_none()
+        || vm.group.as_ref().is_some_and(|group| group.disputed)
+        || vm.save_state != SaveState::Idle
+        || vm.loading_group
+        || vm.settlement_plan_requested
+    {
+        return;
+    }
+    drop(vm);
+    dispatch(
+        ui,
+        core,
+        storage,
+        Event::ProposeSettlementPlan,
+        last_form_context,
+    );
+}
+
 fn wire_callbacks(
     ui: &AppWindow,
     core: &SharedCore,
@@ -2852,34 +3010,101 @@ fn wire_callbacks(
     ui.set_scan_available(scan::capture_available());
 
     wire!(on_sync_clicked, (), { Event::Sync });
-    // The group view's sum icon: ask core to compute the settlement plan
-    // (core/src/settlement.rs) for the current group's balances, then open
-    // the confirm sheet so the proposed transfers can be reviewed.
+    // A transfer row in the Balances tab's "Who owes whom" section: open the
+    // record-payment draft for that exact obligation (parties and currency
+    // fixed, full open amount prefilled). The sheet itself was opened by the
+    // UI before this callback runs; rejections leave the draft empty and
+    // surface session.error, and push_view closes the empty sheet.
     {
         let ui_handle = ui.as_weak();
         let core = core.clone();
         let storage = storage.clone();
         let last_form_context = last_form_context.clone();
-        ui.on_settle_clicked(move || {
+        ui.on_transfer_clicked(move |from_id, to_id, amount_cents, currency| {
             if let Some(ui) = ui_handle.upgrade() {
+                // Cents travel as a string end-to-end: core amounts are i64 and
+                // large obligations (e.g. JPY) exceed Slint's i32 int, so the
+                // value is parsed back losslessly here and never clamped. A
+                // malformed value — only reachable from a hand-edited fixture,
+                // since core always formats a valid i64 — rejects the open with
+                // a surfaced error rather than a wrong, clamped amount.
+                let cents = match amount_cents.as_str().parse::<i64>() {
+                    Ok(cents) => cents,
+                    Err(_) => {
+                        tracing::error!(
+                            amount_cents = %amount_cents,
+                            "record-payment: unparseable amount_cents"
+                        );
+                        if ui.get_sheet().as_str() == "record-payment" {
+                            ui.invoke_close_sheet();
+                        }
+                        ui.set_error_text(ss(format!(
+                            "Could not open the payment: invalid amount \"{amount_cents}\"."
+                        )));
+                        return;
+                    }
+                };
+                let event = if ui.get_write_locked() {
+                    None
+                } else {
+                    match (
+                        current_group_id(&core.borrow().view()),
+                        parse_id(&from_id),
+                        parse_id(&to_id),
+                    ) {
+                        (Some(group_id), Some(from), Some(to)) => Some(Event::OpenSettle {
+                            group_id,
+                            from,
+                            to,
+                            currency: currency.to_string(),
+                            open_amount_cents: cents,
+                        }),
+                        _ => None,
+                    }
+                };
+                match event {
+                    Some(event) => {
+                        // Record the draft's stable identity (ids/currency/open
+                        // cents, never display names) before dispatch so the
+                        // push_view it triggers re-syncs the raw amount input
+                        // for this draft.
+                        last_form_context.borrow_mut().settle_open_key =
+                            format!("{}:{}:{}:{}", from_id, to_id, currency, cents);
+                        dispatch(&ui, &core, &storage, event, last_form_context.as_ref())
+                    }
+                    // No dispatch means no push_view, so close the sheet the
+                    // UI opened here rather than lingering on an empty draft.
+                    None => {
+                        if ui.get_sheet().as_str() == "record-payment" {
+                            ui.invoke_close_sheet();
+                        }
+                    }
+                }
+            }
+        });
+    }
+    // The record-payment amount input: apply the text locally before
+    // dispatch so push_view's raw-input preservation cannot restore the
+    // previous value (the same pattern as the editor's amount field).
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_settle_amount_changed(move |text| {
+            if let Some(ui) = ui_handle.upgrade() {
+                ui.set_settle_amount_text(text.clone());
                 dispatch(
                     &ui,
                     &core,
                     &storage,
-                    Event::ProposeSettlementPlan,
+                    Event::SetSettleAmount(text.to_string()),
                     last_form_context.as_ref(),
                 );
-                ui.set_sheet_opener(ss("settle-up"));
-                ui.set_sheet(ss("settle"));
             }
         });
     }
-    wire!(on_record_settlement_plan, (), {
-        Event::RecordSettlementPlan
-    });
-    wire!(on_dismiss_settlement_plan, (), {
-        Event::DismissSettlementPlan
-    });
+    wire!(on_record_payment_confirm, (), { Event::RecordSettlement });
     wire!(on_setup_backend_changed, (kind), {
         Event::SetSetupBackendKind(kind.to_string())
     });
@@ -3909,9 +4134,18 @@ fn wire_callbacks(
     });
     {
         let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
         ui.on_tab_selected(move |index| {
             if let Some(ui) = ui_handle.upgrade() {
                 ui.set_tab(index);
+                // Selecting the Balances tab proposes a settlement plan for
+                // the current group (guarded inside: no dispute, no
+                // unresolved save, no proposal already in effect).
+                if index == 1 {
+                    maybe_propose_settlement_plan(&ui, &core, &storage, last_form_context.as_ref());
+                }
             }
         });
     }
@@ -3958,19 +4192,22 @@ fn wire_callbacks(
         let last_form_context = last_form_context.clone();
         ui.on_dismiss_sheet(move || {
             if let Some(ui) = ui_handle.upgrade() {
-                // Closing the settle sheet without confirming discards the
-                // proposed plan in core as well.
-                if ui.get_sheet().as_str() == "settle" {
+                // The UI calls this callback before close-sheet(), so the
+                // sheet kind is still readable here.
+                let sheet = ui.get_sheet().to_string();
+                // Closing the record-payment sheet without confirming
+                // discards the draft in core (plans stay for the tab).
+                if sheet == "record-payment" {
                     dispatch(
                         &ui,
                         &core,
                         &storage,
-                        Event::DismissSettlementPlan,
+                        Event::DismissSettle,
                         last_form_context.as_ref(),
                     );
                 }
                 // Closing any import sheet discards the staged export/mapping.
-                if ui.get_sheet().as_str().starts_with("import") {
+                if sheet.starts_with("import") {
                     dispatch(
                         &ui,
                         &core,
@@ -3979,7 +4216,9 @@ fn wire_callbacks(
                         last_form_context.as_ref(),
                     );
                 }
-                ui.set_sheet(ss(""));
+                // Close through the UI function so focus returns to the
+                // opener (a plain set_sheet would skip the focus restore).
+                ui.invoke_close_sheet();
             }
         });
     }
@@ -4681,7 +4920,7 @@ mod tests {
         assert_eq!(page_for_screen(Screen::Dispute), "review");
         assert_eq!(page_for_screen(Screen::Groups), "home");
         assert_eq!(page_for_screen(Screen::Me), "home");
-        assert_eq!(page_for_screen(Screen::Settle), "home");
+        assert_eq!(page_for_screen(Screen::Activity), "home");
         assert_eq!(screen_for_page("home"), Screen::GroupDetail);
         assert_eq!(screen_for_page("group-new"), Screen::GroupNew);
         assert_eq!(screen_for_page("group-settings"), Screen::GroupSettings);

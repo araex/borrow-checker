@@ -174,8 +174,35 @@ export struct StagedPersonItem {
 }
 
 export struct SettlementTransferItem {
+    // Stable ids and raw cents so row actions bind to ids, never names or
+    // positions. Cents travel as a string: core amounts are i64 and large
+    // obligations (e.g. JPY) exceed Slint's i32 int, so the shell parses the
+    // string back to i64 losslessly instead of clamping into an i32.
+    from_id: string,
+    to_id: string,
+    amount_cents: string,
     from_name: string,
     to_name: string,
+    // Direction copy relative to the selected identity ("Bo owes you",
+    // "You owe Cleo", or "Bo owes Cleo" for third-party/no identity).
+    direction_text: string,
+    // 1 = pays the viewer (positive/mint), -1 = viewer pays
+    // (negative/coral), 0 = other (muted).
+    direction: int,
+    // Avatar of the counterparty when the transfer involves the viewer,
+    // otherwise of the payer; the color index maps through the avatar
+    // palette (Colors.avatar0..7, same order as the host-side helpers).
+    avatar_initial: string,
+    avatar_color_index: int,
+    amount_text: string,
+    currency: string,
+    accessible_label: string,
+}
+
+export struct RecordedPaymentItem {
+    payer_name: string,
+    receiver_name: string,
+    // Number-only amount; the currency code lives in `currency`.
     amount_text: string,
     currency: string,
     accessible_label: string,

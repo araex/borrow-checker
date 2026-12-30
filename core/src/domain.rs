@@ -446,7 +446,8 @@ impl EventEnvelope {
 ///
 /// Navigation model per docs/spec/ui.md: bottom nav Groups · Friends ·
 /// Activity · Me; Groups hosts the group list, the group detail, the expense
-/// editor, the conflict review and settle-up. Onboarding is the identity
+/// editor and the conflict review. The record-payment sheet is shell-side
+/// state over the group detail, not a core screen. Onboarding is the identity
 /// gate shown until a first group (with its creator membership) exists.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Screen {
@@ -464,7 +465,6 @@ pub enum Screen {
     #[serde(alias = "ExpenseForm")]
     Editor,
     Dispute,
-    Settle,
     Friends,
     Activity,
     #[serde(alias = "Settings")]
@@ -489,8 +489,7 @@ impl Screen {
             | Screen::GroupNew
             | Screen::GroupSettings
             | Screen::Editor
-            | Screen::Dispute
-            | Screen::Settle => Some(NavTab::Groups),
+            | Screen::Dispute => Some(NavTab::Groups),
             Screen::Friends => Some(NavTab::Friends),
             Screen::Activity => Some(NavTab::Activity),
             Screen::Me => Some(NavTab::Me),
@@ -671,11 +670,25 @@ impl NewGroupDraft {
 /// Backwards-compatible name for the original shell projection.
 pub type NewLedgerDraft = NewGroupDraft;
 
-/// The settle-up dialog state.
+/// The record-payment sheet state: ONE payment bound to a single reviewed
+/// transfer, in an explicit obligation currency (original currencies only —
+/// no currency conversion). Parties are fixed when the sheet opens.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SettleDraft {
     pub from: Option<Uuid>,
     pub to: Option<Uuid>,
     pub amount_text: String,
     pub error: Option<String>,
+    /// The obligation currency this payment settles in.
+    #[serde(default)]
+    pub currency: String,
+    /// The open obligation captured when the sheet opened, in payment units
+    /// (cents). Confirmation re-checks it against current balances and
+    /// rejects the payment when it changed (stale plan).
+    #[serde(default)]
+    pub open_amount_cents: i64,
+    /// The group this draft was opened for; confirmation rejects a draft
+    /// whose group is not the current one.
+    #[serde(default)]
+    pub group_id: Uuid,
 }

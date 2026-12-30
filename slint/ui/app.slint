@@ -1,8 +1,8 @@
 import { Colors, Metrics } from "theme.slint";
 import {
-    ActivityItem, BalanceItem, ChoiceItem, CustomShareItem, DisputeItem,
+    ActivityItem, BalanceAmountItem, BalanceItem, ChoiceItem, CustomShareItem, DisputeItem,
     EntityItem, ExpenseItem, HeaderLineItem, ImportMapRow, LedgerItem, NewGroupParticipantItem,
-    ParticipantItem, SettlementPlanErrorItem, SettlementTransferItem, SettingsMemberItem,
+    ParticipantItem, RecordedPaymentItem, SettlementPlanErrorItem, SettlementTransferItem, SettingsMemberItem,
     SplitRowItem, StagedPersonItem
 } from "model.slint";
 
@@ -57,8 +57,7 @@ component Icon inherits Path {
         root.kind == "warn" ? "M 12 3 L 22 20 L 2 20 Z M 12 9 L 12 14 M 12 16 L 12 17" :
         root.kind == "plus" ? "M 12 5 L 12 19 M 5 12 L 19 12" :
         root.kind == "diamond" ? "M 12 3 L 21 12 L 12 21 L 3 12 Z" :
-        root.kind == "storage" ? "M 5 5 L 19 5 L 19 19 L 5 19 Z M 5 9 A 7 2.5 0 0 0 19 9 M 5 14 A 7 2.5 0 0 0 19 14" :
-        root.kind == "sum" ? "M 17 6 L 7 6 L 13 12 L 7 18 L 17 18" : "";
+        root.kind == "storage" ? "M 5 5 L 19 5 L 19 19 L 5 19 Z M 5 9 A 7 2.5 0 0 0 19 9 M 5 14 A 7 2.5 0 0 0 19 14" : "";
 }
 
 component Card inherits Rectangle {
@@ -288,6 +287,44 @@ component Avatar inherits Rectangle {
     }
 }
 
+// Avatar colored by a core color_index (the same palette order as the
+// host-side avatar_color() in slint/src/lib.rs and the fixture color()
+// helper): model items carry the index, not a parsed color.
+component IndexedAvatar inherits Avatar {
+    in property <int> color-index: 0;
+    avatar-color: root.color-index == 1 ? Colors.avatar1 :
+        root.color-index == 2 ? Colors.avatar2 :
+        root.color-index == 3 ? Colors.avatar3 :
+        root.color-index == 4 ? Colors.avatar4 :
+        root.color-index == 5 ? Colors.avatar5 :
+        root.color-index == 6 ? Colors.avatar6 :
+        root.color-index == 7 ? Colors.avatar7 : Colors.avatar0;
+}
+
+// Left-aligned section heading that can receive restored focus (the
+// record-payment sheet falls back to the "Who owes whom" heading when the
+// opener row is gone after a payment was recorded). Same focus-id machinery
+// as Target, without the button role.
+component FocusHeading inherits FocusScope {
+    in property <string> text;
+    in property <string> focus-id: "";
+    in property <string> requested-focus-id: "";
+    in property <int> focus-generation: 0;
+    changed focus-generation => {
+        if root.focus-id != "" && root.focus-id == root.requested-focus-id {
+            self.focus();
+        }
+    }
+    height: heading-text.preferred-height;
+    accessible-role: groupbox;
+    accessible-label: root.text;
+    heading-text := Heading {
+        text: root.text;
+        width: parent.width;
+        accessible-label: root.text;
+    }
+}
+
 component AppBar inherits Rectangle {
     in property <string> page;
     in property <string> title;
@@ -299,7 +336,6 @@ component AppBar inherits Rectangle {
     in property <bool> editing;
     in property <bool> save-enabled;
     in property <bool> debug: false;
-    in property <bool> has-group: false;
     // True while a sync is computing: the sync arrow spins (home page only).
     in property <bool> syncing: false;
     in property <bool> reduced-motion: false;
@@ -307,7 +343,6 @@ component AppBar inherits Rectangle {
     callback sync-clicked();
     callback storage-clicked();
     callback ledger-clicked();
-    callback settle-clicked();
     callback save-clicked();
     callback delete-clicked();
     callback inject-clicked();
@@ -335,7 +370,6 @@ component AppBar inherits Rectangle {
             preferred-width: chooser-content.preferred-width + 56px;
             max-width: min(chooser-content.preferred-width + 56px,
                 parent.width - parent.padding-left - parent.padding-right - Metrics.touch
-                    - (root.has-group ? Metrics.touch + parent.spacing : 0px)
                     - (root.debug ? Metrics.touch + parent.spacing : 0px) - parent.spacing);
             accessible-label: root.group-chooser-label;
             focus-id: "group-chooser";
@@ -429,23 +463,6 @@ component AppBar inherits Rectangle {
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
                 kind: "storage";
-                color: Colors.ink;
-                width: 24px;
-                height: 24px;
-            }
-        }
-        if root.page == "home" && root.has-group: Target {
-            width: Metrics.touch;
-            horizontal-stretch: 0;
-            accessible-label: "Settle up";
-            focus-id: "settle-up";
-            requested-focus-id: root.requested-focus-id;
-            focus-generation: root.focus-generation;
-            clicked => { root.settle-clicked(); }
-            Icon {
-                x: (parent.width - self.width) / 2;
-                y: (parent.height - self.height) / 2;
-                kind: "sum";
                 color: Colors.ink;
                 width: 24px;
                 height: 24px;
@@ -695,46 +712,175 @@ component ExpenseRow inherits Target {
     }
 }
 
+// One currency amount line of a BalanceRow: mint (positive) / coral
+// (negative) / muted (zero, "Settled"), unbroken with its currency code.
+component BalanceAmountLine inherits Body {
+    in property <BalanceAmountItem> entry;
+    text: root.entry.amount;
+    color: root.entry.direction > 0 ? Colors.positive : root.entry.direction < 0 ? Colors.negative : Colors.muted;
+    horizontal-alignment: right;
+    horizontal-stretch: 0;
+    wrap: no-wrap;
+    accessible-label: root.entry.amount;
+}
+
+// Flat like ExpenseRow: transparent background, no card border/radius, a
+// single 1px separator between rows (none after the last). Amounts sit side
+// by side where they fit and stack on narrow windows — Slint has no wrap
+// layout, so the orientation switches at a row-width threshold.
 component BalanceRow inherits Rectangle {
     in property <BalanceItem> item;
-    min-height: 72px;
-    background: Colors.card;
-    border-color: Colors.outline;
-    border-width: 1px;
-    border-radius: Metrics.radius-card;
-    HorizontalLayout {
-        padding: Metrics.s4;
-        spacing: Metrics.s3;
-        Avatar {
-            name: root.item.person;
-            initial: root.item.initial;
-            avatar-color: root.item.avatar_color;
+    in property <bool> is-last: false;
+    VerticalLayout {
+        spacing: 0;
+        HorizontalLayout {
+            padding-top: 12px;
+            padding-bottom: 12px;
+            spacing: Metrics.s3;
+            Avatar {
+                name: root.item.person;
+                initial: root.item.initial;
+                avatar-color: root.item.avatar_color;
+            }
+            Body {
+                text: root.item.person;
+                horizontal-stretch: 1;
+                overflow: elide;
+                accessible-label: root.item.person;
+                vertical-alignment: center;
+            }
+            VerticalLayout {
+                spacing: Metrics.s1;
+                horizontal-stretch: 0;
+                alignment: center;
+                if root.width >= 360px: HorizontalLayout {
+                    spacing: Metrics.s3;
+                    horizontal-stretch: 0;
+                    alignment: end;
+                    for amount in root.item.amounts: BalanceAmountLine {
+                        entry: amount;
+                    }
+                }
+                if root.width < 360px: VerticalLayout {
+                    spacing: Metrics.s1;
+                    horizontal-stretch: 0;
+                    alignment: end;
+                    for amount in root.item.amounts: BalanceAmountLine {
+                        entry: amount;
+                    }
+                }
+                if root.item.estimated-total != "": Small {
+                    text: root.item.estimated-total;
+                    color: Colors.muted;
+                    horizontal-alignment: right;
+                    horizontal-stretch: 0;
+                    wrap: no-wrap;
+                    accessible-label: root.item.estimated-total;
+                }
+            }
         }
-        Body {
-            text: root.item.person;
+        // Single 1px rule between neighbors; none after the last row.
+        if !root.is-last: Rectangle {
+            height: 1px;
+            background: Colors.outline;
             horizontal-stretch: 1;
-            overflow: elide;
-            accessible-label: root.item.person;
-            vertical-alignment: center;
         }
-        VerticalLayout {
-            spacing: Metrics.s1;
-            horizontal-stretch: 0;
-            alignment: center;
-            for amount in root.item.amounts: Body {
-                text: amount.amount;
-                color: amount.direction > 0 ? Colors.positive : amount.direction < 0 ? Colors.negative : Colors.muted;
-                horizontal-alignment: right;
-                horizontal-stretch: 0;
-                accessible-label: amount.amount;
+    }
+}
+
+// One open transfer of the "Who owes whom" section: a single accessible
+// action (core's accessible_label names payer, receiver, amount, code) that
+// opens the record-payment sheet for this obligation. Flat row with the
+// shared separator pattern; the amount stays unbroken with its code.
+component TransferRow inherits Target {
+    in property <SettlementTransferItem> item;
+    in property <bool> is-last: false;
+    accessible-label: root.item.accessible_label;
+    VerticalLayout {
+        spacing: 0;
+        HorizontalLayout {
+            padding-top: 12px;
+            padding-bottom: 12px;
+            spacing: Metrics.s3;
+            IndexedAvatar {
+                name: root.item.direction_text;
+                initial: root.item.avatar_initial;
+                color-index: root.item.avatar_color_index;
+                accessible-role: none;
+                accessible-label: "";
             }
-            if root.item.estimated-total != "": Small {
-                text: root.item.estimated-total;
+            Body {
+                text: root.item.direction_text;
+                horizontal-stretch: 1;
+                overflow: elide;
+                vertical-alignment: center;
+            }
+            Body {
+                text: root.item.amount_text + " " + root.item.currency;
+                color: root.item.direction > 0 ? Colors.positive : root.item.direction < 0 ? Colors.negative : Colors.muted;
+                horizontal-stretch: 0;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+                wrap: no-wrap;
+            }
+            Icon {
+                kind: "chevron";
                 color: Colors.muted;
-                horizontal-alignment: right;
-                horizontal-stretch: 0;
-                accessible-label: root.item.estimated-total;
+                width: 16px;
+                height: 16px;
+                vertical-stretch: 0;
+                accessible-role: none;
             }
+        }
+        if !root.is-last: Rectangle {
+            height: 1px;
+            background: Colors.outline;
+            horizontal-stretch: 1;
+        }
+    }
+}
+
+// One recorded payment of the "Recorded" section (newest first). Not
+// clickable: the row exposes core's accessible_label, the amount stays
+// unbroken with its code, and the check mark marks it completed.
+component RecordedRow inherits Rectangle {
+    in property <RecordedPaymentItem> item;
+    in property <bool> is-last: false;
+    accessible-role: groupbox;
+    accessible-label: root.item.accessible_label;
+    VerticalLayout {
+        spacing: 0;
+        HorizontalLayout {
+            padding-top: 12px;
+            padding-bottom: 12px;
+            spacing: Metrics.s3;
+            Body {
+                text: root.item.payer_name + " paid " + root.item.receiver_name;
+                horizontal-stretch: 1;
+                overflow: elide;
+                vertical-alignment: center;
+            }
+            Body {
+                text: root.item.amount_text + " " + root.item.currency;
+                color: Colors.ink;
+                horizontal-stretch: 0;
+                horizontal-alignment: right;
+                vertical-alignment: center;
+                wrap: no-wrap;
+            }
+            Icon {
+                kind: "check";
+                color: Colors.positive;
+                width: 14px;
+                height: 14px;
+                vertical-stretch: 0;
+                accessible-role: none;
+            }
+        }
+        if !root.is-last: Rectangle {
+            height: 1px;
+            background: Colors.outline;
+            horizontal-stretch: 1;
         }
     }
 }
@@ -1265,11 +1411,21 @@ component BottomSheet inherits Rectangle {
     in property <string> recovery-change-id: "";
     in property <string> group-id: "";
     in property <string> add-person-group-id: "";
-    in property <[SettlementTransferItem]> settlement-transfers: [];
-    in property <[SettlementPlanErrorItem]> settlement-plan-errors: [];
-    in property <bool> settlement-plan-requested: false;
-    in property <bool> has-settlement-plan: false;
-    in property <bool> settlement-plan-proven: false;
+    // Record-payment sheet (mirrors core SettleVm): one payment bound to a
+    // single reviewed transfer, parties fixed, original currency only.
+    in property <string> settle-payer-name: "";
+    in property <string> settle-payer-initial: "";
+    in property <int> settle-payer-color-index: 0;
+    in property <string> settle-receiver-name: "";
+    in property <string> settle-receiver-initial: "";
+    in property <int> settle-receiver-color-index: 0;
+    in property <string> settle-direction-text: "";
+    in property <string> settle-currency: "";
+    in property <string> settle-open-amount-text: "";
+    in-out property <string> settle-amount-text: "";
+    in property <string> settle-remaining-text: "";
+    in property <string> settle-error: "";
+    in property <bool> settle-blocked: false;
     in-out property <string> import-csv-path: "";
     in property <string> import-error: "";
     in property <string> import-title: "Import Splitwise CSV";
@@ -1304,8 +1460,8 @@ component BottomSheet inherits Rectangle {
     callback retry();
     callback dismiss-error();
     callback cancel-save();
-    callback record-settlement-plan();
-    callback dismiss-settlement-plan();
+    callback settle-amount-changed(text: string);
+    callback record-payment-confirm();
     callback import-csv-path-changed(text: string);
     callback import-csv-submitted(path: string);
     callback import-map-row-tapped(index: int);
@@ -1313,7 +1469,7 @@ component BottomSheet inherits Rectangle {
     callback import-confirmed();
     background: Colors.scrim;
     accessible-role: groupbox;
-    accessible-label: root.kind == "payer" ? "Choose payer" : root.kind == "settle" ? "Settle up" : root.kind == "member" ? root.member.label : root.kind == "add-member" ? "Add member" : (root.kind == "import" || root.kind == "import-map" || root.kind == "import-pick") ? root.import-title : root.groups-title;
+    accessible-label: root.kind == "payer" ? "Choose payer" : root.kind == "record-payment" ? "Record payment" : root.kind == "member" ? root.member.label : root.kind == "add-member" ? "Add member" : (root.kind == "import" || root.kind == "import-map" || root.kind == "import-pick") ? root.import-title : root.groups-title;
     accessible-description: root.kind == "member" && root.member.is_self ? root.member.label : "";
     TouchArea { clicked => { root.dismiss(); } }
     sheet-focus := FocusScope {
@@ -1323,7 +1479,7 @@ component BottomSheet inherits Rectangle {
             x: root.safe-left;
             y: root.height - max(root.safe-bottom, root.keyboard-height) - self.height;
             width: root.width - root.safe-left - root.safe-right;
-            height: min(root.kind == "add-member" ? 640px : root.kind == "member" ? 440px : root.kind == "ledger" ? 440px : root.kind == "settle" ? 440px : root.kind == "import-map" ? 560px : root.kind == "import-pick" ? 480px : root.kind == "import" ? 360px : 320px, max(0px, root.height - root.safe-top - max(root.safe-bottom, root.keyboard-height) - Metrics.s4));
+            height: min(root.kind == "add-member" ? 640px : root.kind == "member" ? 440px : root.kind == "ledger" ? 440px : root.kind == "record-payment" ? 480px : root.kind == "import-map" ? 560px : root.kind == "import-pick" ? 480px : root.kind == "import" ? 360px : 320px, max(0px, root.height - root.safe-top - max(root.safe-bottom, root.keyboard-height) - Metrics.s4));
             background: Colors.sheet;
             border-color: Colors.outline;
             border-width: 1px;
@@ -1333,15 +1489,45 @@ component BottomSheet inherits Rectangle {
             VerticalLayout {
                 padding: Metrics.s4;
                 spacing: Metrics.s3;
-                sheet-heading := FocusScope {
-                    height: sheet-heading-text.preferred-height;
+                // The record-payment sheet carries its own header actions:
+                // Back and Close both dismiss without saving (the dismiss
+                // path discards the draft in core).
+                HorizontalLayout {
+                    spacing: Metrics.s2;
                     vertical-stretch: 0;
-                    accessible-role: groupbox;
-                    accessible-label: root.kind == "payer" ? "Choose payer" : root.kind == "settle" ? "Settle up" : root.kind == "member" ? root.member.label : root.kind == "add-member" ? "Add member" : (root.kind == "import" || root.kind == "import-map" || root.kind == "import-pick") ? root.import-title : root.groups-title;
-                    init => { self.focus(); }
-                    sheet-heading-text := Heading {
-                        text: root.kind == "payer" ? "Choose payer" : root.kind == "settle" ? "Settle up" : root.kind == "member" ? root.member.label : root.kind == "add-member" ? "Add member" : (root.kind == "import" || root.kind == "import-map" || root.kind == "import-pick") ? root.import-title : root.groups-title;
-                        accessible-label: self.text;
+                    if root.kind == "record-payment": Btn {
+                        leading-icon: "back";
+                        width: Metrics.touch;
+                        horizontal-stretch: 0;
+                        accessible-label: "Back";
+                        focus-id: "record-payment-back";
+                        requested-focus-id: root.requested-focus-id;
+                        focus-generation: root.focus-generation;
+                        clicked => { root.dismiss(); }
+                    }
+                    sheet-heading := FocusScope {
+                        height: sheet-heading-text.preferred-height;
+                        horizontal-stretch: 1;
+                        vertical-stretch: 0;
+                        accessible-role: groupbox;
+                        accessible-label: root.kind == "payer" ? "Choose payer" : root.kind == "record-payment" ? "Record payment" : root.kind == "member" ? root.member.label : root.kind == "add-member" ? "Add member" : (root.kind == "import" || root.kind == "import-map" || root.kind == "import-pick") ? root.import-title : root.groups-title;
+                        init => { self.focus(); }
+                        sheet-heading-text := Heading {
+                            text: root.kind == "payer" ? "Choose payer" : root.kind == "record-payment" ? "Record payment" : root.kind == "member" ? root.member.label : root.kind == "add-member" ? "Add member" : (root.kind == "import" || root.kind == "import-map" || root.kind == "import-pick") ? root.import-title : root.groups-title;
+                            width: parent.width;
+                            overflow: elide;
+                            accessible-label: self.text;
+                        }
+                    }
+                    if root.kind == "record-payment": Btn {
+                        leading-icon: "x";
+                        width: Metrics.touch;
+                        horizontal-stretch: 0;
+                        accessible-label: "Close";
+                        focus-id: "record-payment-close";
+                        requested-focus-id: root.requested-focus-id;
+                        focus-generation: root.focus-generation;
+                        clicked => { root.dismiss(); }
                     }
                 }
                 if root.management-sheet && root.recovery-matches && root.save-pending: StatusLine {
@@ -1744,58 +1930,133 @@ component BottomSheet inherits Rectangle {
                                 clicked => { root.dismiss(); }
                             }
                         }
-                        if root.kind == "settle": VerticalLayout {
-                            spacing: Metrics.s2;
-                            if root.settlement-plan-requested && !root.has-settlement-plan && root.settlement-plan-errors.length == 0: EmptyState {
-                                text: "All settled";
-                                detail: "There are no balances to settle in this group.";
+                        if root.kind == "record-payment": VerticalLayout {
+                            spacing: Metrics.s3;
+                            // Save state surfaces inside the sheet (the global
+                            // banners are hidden while a sheet is open): the
+                            // same StatusLine/ErrorBanner/Cancel pattern the
+                            // management sheets use.
+                            if root.save-pending: StatusLine {
+                                text: "Saving…";
+                                status-ok: true;
+                                show-icon: false;
+                                live-region: AccessibleLiveness.polite;
                             }
-                            if root.has-settlement-plan && root.settlement-plan-proven: Small {
-                                text: "Fewest possible transfers.";
-                                color: Colors.muted;
-                                accessible-label: "Fewest possible transfers";
+                            if root.error-text != "": ErrorBanner {
+                                text: root.error-text;
+                                live-region: AccessibleLiveness.assertive;
+                                retry-visible: root.error-retry-visible;
+                                dismissible: true;
+                                retry-accessible-label: root.retry-accessible-label;
+                                dismiss => { root.dismiss-error(); }
+                                retry => { root.retry(); }
                             }
-                            for transfer in root.settlement-transfers: Rectangle {
-                                background: Colors.card;
-                                border-color: Colors.outline;
-                                border-width: 1px;
-                                border-radius: Metrics.radius-card;
-                                accessible-role: groupbox;
-                                accessible-label: transfer.accessible_label;
-                                HorizontalLayout {
-                                    padding: Metrics.s3;
-                                    spacing: Metrics.s3;
-                                    Body {
-                                        text: transfer.from_name + " → " + transfer.to_name;
-                                        horizontal-stretch: 1;
-                                        overflow: elide;
-                                        accessible-label: transfer.from_name + " pays " + transfer.to_name;
-                                    }
-                                    Body {
-                                        text: transfer.amount_text + " " + transfer.currency;
-                                        horizontal-stretch: 0;
-                                        accessible-label: transfer.amount_text + " " + transfer.currency;
-                                    }
+                            if root.cancel-save-visible: Btn {
+                                text: "Cancel";
+                                clicked => { root.cancel-save(); }
+                            }
+                            // Parties are fixed at open: payer → receiver, split
+                            // across the full width. Keep every child a direct
+                            // child of this HorizontalLayout: nesting a
+                            // fixed-width avatar inside a VerticalLayout column
+                            // would give that column a finite max-width (cross-
+                            // axis min-of-children) and clamp the whole sheet
+                            // body to content width. The spacer rectangles keep
+                            // the main-axis max unbounded so the row fills.
+                            HorizontalLayout {
+                                spacing: Metrics.s2;
+                                IndexedAvatar {
+                                    name: root.settle-payer-name;
+                                    initial: root.settle-payer-initial;
+                                    color-index: root.settle-payer-color-index;
+                                    accessible-role: none;
+                                    accessible-label: "";
+                                }
+                                Body {
+                                    text: root.settle-payer-name;
+                                    horizontal-stretch: 0;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                    accessible-label: root.settle-payer-name;
+                                }
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    accessible-role: none;
+                                }
+                                Icon {
+                                    kind: "chevron";
+                                    color: Colors.muted;
+                                    width: 20px;
+                                    height: 20px;
+                                    vertical-stretch: 0;
+                                    accessible-role: none;
+                                }
+                                Rectangle {
+                                    horizontal-stretch: 1;
+                                    accessible-role: none;
+                                }
+                                IndexedAvatar {
+                                    name: root.settle-receiver-name;
+                                    initial: root.settle-receiver-initial;
+                                    color-index: root.settle-receiver-color-index;
+                                    accessible-role: none;
+                                    accessible-label: "";
+                                }
+                                Body {
+                                    text: root.settle-receiver-name;
+                                    horizontal-stretch: 0;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                    accessible-label: root.settle-receiver-name;
                                 }
                             }
-                            for plan-error in root.settlement-plan-errors: Small {
-                                text: plan-error.message;
-                                color: Colors.warning-ink;
-                                accessible-label: plan-error.message;
-                                accessible-live-region: AccessibleLiveness.polite;
+                            if root.settle-direction-text != "": Small {
+                                text: root.settle-direction-text;
+                                accessible-label: root.settle-direction-text;
                             }
-                            if root.has-settlement-plan: Btn {
-                                text: "Record payments";
-                                filled: true;
-                                enabled: !root.write-locked;
-                                focus-id: "record-settlement-plan";
+                            TextField {
+                                label: "Amount paid";
+                                prefix: root.settle-currency;
+                                input-type: InputType.decimal;
+                                value <=> root.settle-amount-text;
+                                enabled: !root.write-locked && !root.save-pending;
+                                focus-id: "record-payment-amount";
                                 requested-focus-id: root.requested-focus-id;
                                 focus-generation: root.focus-generation;
-                                clicked => { root.record-settlement-plan(); }
+                                keyboard-height: root.keyboard-height;
+                                scroll-offset <=> root.scroll-offset;
+                                viewport-height: sheet-scroll.height;
+                                viewport-y: sheet-scroll.absolute-position.y;
+                                edited(text) => { root.settle-amount-changed(text); }
                             }
-                            settle-close := Btn {
-                                text: "Close";
-                                clicked => { root.dismiss-settlement-plan(); }
+                            if root.settle-open-amount-text != "": Small {
+                                text: "of " + root.settle-open-amount-text + " open";
+                                accessible-label: "of " + root.settle-open-amount-text + " open";
+                            }
+                            if root.settle-remaining-text != "": Small {
+                                text: root.settle-remaining-text;
+                                accessible-label: root.settle-remaining-text;
+                                accessible-live-region: AccessibleLiveness.polite;
+                            }
+                            if root.settle-error != "": Small {
+                                text: root.settle-error;
+                                color: Colors.warning-ink;
+                                wrap: word-wrap;
+                                accessible-label: root.settle-error;
+                                accessible-live-region: AccessibleLiveness.polite;
+                            }
+                            Small {
+                                text: "This updates the group balance. No money is sent.";
+                                accessible-label: "This updates the group balance. No money is sent.";
+                            }
+                            Btn {
+                                text: "Record payment";
+                                filled: true;
+                                enabled: root.settle-amount-text != "" && root.settle-error == "" && !root.settle-blocked && !root.write-locked && !root.save-pending;
+                                focus-id: "record-payment-confirm";
+                                requested-focus-id: root.requested-focus-id;
+                                focus-generation: root.focus-generation;
+                                clicked => { root.record-payment-confirm(); }
                             }
                         }
                     }
@@ -2241,7 +2502,23 @@ export component AppWindow inherits Window {
     in-out property <[SettlementPlanErrorItem]> settlement-plan-errors: [];
     in-out property <bool> settlement-plan-requested: false;
     in-out property <bool> has-settlement-plan: false;
-    in-out property <bool> settlement-plan-proven: false;
+    // Recorded payments of the current group, newest first (Balances tab).
+    in-out property <[RecordedPaymentItem]> recorded-payments: [];
+    // Record-payment sheet draft (mirrors core SettleVm; flat props so the
+    // sheet body binds like the editor's form fields).
+    in-out property <string> settle-payer-name: "";
+    in-out property <string> settle-payer-initial: "";
+    in-out property <int> settle-payer-color-index: 0;
+    in-out property <string> settle-receiver-name: "";
+    in-out property <string> settle-receiver-initial: "";
+    in-out property <int> settle-receiver-color-index: 0;
+    in-out property <string> settle-direction-text: "";
+    in-out property <string> settle-currency: "";
+    in-out property <string> settle-open-amount-text: "";
+    in-out property <string> settle-amount-text: "";
+    in-out property <string> settle-remaining-text: "";
+    in-out property <string> settle-error: "";
+    in-out property <bool> settle-blocked: false;
     in-out property <string> balance-caption: "";
     in-out property <string> balance-amount: "All settled";
     in-out property <int> balance-direction: 0;
@@ -2449,9 +2726,9 @@ export component AppWindow inherits Window {
     changed keyboard-height => { root.ime-back-consumed = false; }
 
     callback sync-clicked();
-    callback settle-clicked();
-    callback record-settlement-plan();
-    callback dismiss-settlement-plan();
+    callback transfer-clicked(from_id: string, to_id: string, amount_cents: string, currency: string);
+    callback settle-amount-changed(text: string);
+    callback record-payment-confirm();
     callback add-clicked();
     callback resume-draft-clicked();
     callback cancel-clicked();
@@ -2715,8 +2992,10 @@ export component AppWindow inherits Window {
             root.split-screen-cancelled();
             true
         } else if root.sheet != "" {
-            root.close-sheet();
+            // Dismiss first: the shell reads the sheet kind to dispatch the
+            // matching core event, then close-sheet restores focus.
             root.dismiss-sheet();
+            root.close-sheet();
             true
         } else if root.page == "group-new" && root.new-group-person-editor-open {
             root.dismiss-new-person();
@@ -3201,13 +3480,11 @@ export component AppWindow inherits Window {
                             requested-focus-id: root.focus-target;
                             focus-generation: root.focus-generation;
                             debug: root.debug;
-                            has-group: root.has-group;
                             syncing: root.syncing;
                             reduced-motion: root.reduced-motion;
                             sync-clicked => { root.record-event("sync"); root.sync-clicked(); }
                             storage-clicked => { root.record-event("storage_settings"); root.storage-clicked(); }
                             ledger-clicked => { root.record-event("open_ledger"); root.show-sheet("ledger", "group-chooser"); root.open-ledger(); }
-                            settle-clicked => { root.record-event("settle_up"); root.show-sheet("settle", "settle-up"); root.settle-clicked(); }
                             inject-clicked => { root.record-event("inject_test_dispute"); root.inject-test-dispute(); }
                         }
                         if !root.has-groups && !root.has-group: VerticalLayout {
@@ -3324,25 +3601,86 @@ export component AppWindow inherits Window {
                                 }
                             }
                             if root.tab == 1: VerticalLayout {
-                                spacing: Metrics.s3;
+                                spacing: Metrics.s4;
                                 if root.disputed: Card {
                                     Small { text: "Balances are hidden while a conflict is open"; color: Colors.warning-ink; accessible-label: "Balances are hidden while a conflict is open"; }
                                     Btn { text: "Review conflict"; filled: true; clicked => { root.record-event("review_dispute"); root.review-clicked(); } }
                                 }
-                                if !root.disputed && root.balances.length == 0: EmptyState { text: "All settled"; }
-                                if !root.disputed && root.fx-rates-date != "": Small {
-                                    text: "Estimated totals use daily rates as of " + root.fx-rates-date;
-                                    color: Colors.muted;
-                                    accessible-label: "Estimated totals use daily rates as of " + root.fx-rates-date;
+                                if !root.disputed: VerticalLayout {
+                                    spacing: Metrics.s3;
+                                    // Section 1: per-member balances in their
+                                    // original currencies.
+                                    Heading {
+                                        text: "Member balances";
+                                        accessible-label: "Member balances";
+                                    }
+                                    if root.balances.length == 0: EmptyState { text: "All settled"; }
+                                    if root.fx-rates-date != "": Small {
+                                        text: "Estimated totals use daily rates as of " + root.fx-rates-date;
+                                        color: Colors.muted;
+                                        accessible-label: "Estimated totals use daily rates as of " + root.fx-rates-date;
+                                    }
+                                    if root.fx-rates-note != "": Small {
+                                        text: root.fx-rates-note;
+                                        color: root.fx-rates-note-error ? Colors.warning-ink : Colors.muted;
+                                        accessible-label: root.fx-rates-note;
+                                    }
+                                    for balance[index] in root.balances: BalanceRow {
+                                        item: balance;
+                                        is-last: index == root.balances.length - 1;
+                                    }
                                 }
-                                if !root.disputed && root.fx-rates-note != "": Small {
-                                    text: root.fx-rates-note;
-                                    color: root.fx-rates-note-error ? Colors.warning-ink : Colors.muted;
-                                    accessible-label: root.fx-rates-note;
+                                if !root.disputed: VerticalLayout {
+                                    spacing: Metrics.s3;
+                                    // Section 2: the proposed open transfers.
+                                    // The heading is the focus fallback when
+                                    // the record-payment sheet's opener row is
+                                    // gone after a payment was recorded.
+                                    FocusHeading {
+                                        text: "Who owes whom";
+                                        focus-id: "who-owes-whom";
+                                        requested-focus-id: root.focus-target;
+                                        focus-generation: root.focus-generation;
+                                    }
+                                    if root.settlement-plan-requested && !root.has-settlement-plan && root.settlement-plan-errors.length == 0: EmptyState {
+                                        text: "All settled";
+                                        detail: "Nobody in " + root.group-title + " owes anything.";
+                                    }
+                                    for transfer[index] in root.settlement-transfers: TransferRow {
+                                        item: transfer;
+                                        is-last: index == root.settlement-transfers.length - 1;
+                                        enabled: !root.write-locked;
+                                        focus-id: "transfer-" + index;
+                                        requested-focus-id: root.focus-target;
+                                        focus-generation: root.focus-generation;
+                                        clicked => {
+                                            root.record-event("open_record_payment");
+                                            root.show-sheet("record-payment", "transfer-" + index);
+                                            root.transfer-clicked(transfer.from_id, transfer.to_id, transfer.amount_cents, transfer.currency);
+                                        }
+                                    }
+                                    // A solver error never hides the valid
+                                    // currencies' rows above.
+                                    for plan-error in root.settlement-plan-errors: Small {
+                                        text: plan-error.message;
+                                        color: Colors.warning-ink;
+                                        wrap: word-wrap;
+                                        accessible-label: plan-error.message;
+                                        accessible-live-region: AccessibleLiveness.polite;
+                                    }
                                 }
-                                for balance in root.balances: BalanceRow {
-                                    item: balance;
-                                    visible: !root.disputed;
+                                // Section 3: recorded payments, newest first;
+                                // hidden entirely when the list is empty.
+                                if !root.disputed && root.recorded-payments.length > 0: VerticalLayout {
+                                    spacing: Metrics.s3;
+                                    Heading {
+                                        text: "Recorded";
+                                        accessible-label: "Recorded";
+                                    }
+                                    for payment[index] in root.recorded-payments: RecordedRow {
+                                        item: payment;
+                                        is-last: index == root.recorded-payments.length - 1;
+                                    }
                                 }
                             }
                             if root.tab == 2: VerticalLayout {
@@ -4237,11 +4575,19 @@ export component AppWindow inherits Window {
             recovery-change-id: root.recovery-change-id;
             group-id: root.settings-group-id;
             add-person-group-id: root.add-person-group-id;
-            settlement-transfers: root.settlement-transfers;
-            settlement-plan-errors: root.settlement-plan-errors;
-            settlement-plan-requested: root.settlement-plan-requested;
-            has-settlement-plan: root.has-settlement-plan;
-            settlement-plan-proven: root.settlement-plan-proven;
+            settle-payer-name: root.settle-payer-name;
+            settle-payer-initial: root.settle-payer-initial;
+            settle-payer-color-index: root.settle-payer-color-index;
+            settle-receiver-name: root.settle-receiver-name;
+            settle-receiver-initial: root.settle-receiver-initial;
+            settle-receiver-color-index: root.settle-receiver-color-index;
+            settle-direction-text: root.settle-direction-text;
+            settle-currency: root.settle-currency;
+            settle-open-amount-text: root.settle-open-amount-text;
+            settle-amount-text <=> root.settle-amount-text;
+            settle-remaining-text: root.settle-remaining-text;
+            settle-error: root.settle-error;
+            settle-blocked: root.settle-blocked;
             import-csv-path <=> root.import-csv-path;
             import-error: root.import-error;
             import-title: root.import-title;
@@ -4263,9 +4609,11 @@ export component AppWindow inherits Window {
             keyboard-height: root.keyboard-height;
             reduced-motion: root.reduced-motion;
             dismiss => {
-                root.close-sheet();
+                // Dismiss first: the shell reads the sheet kind to dispatch
+                // the matching core event, then close-sheet restores focus.
                 root.record-event("dismiss_sheet");
                 root.dismiss-sheet();
+                root.close-sheet();
             }
             payer-selected(id, name) => {
                 root.form-payer-id = id;
@@ -4316,16 +4664,8 @@ export component AppWindow inherits Window {
             retry => { root.record-event("retry_save"); root.retry-save(); }
             dismiss-error => { root.record-event("dismiss_error"); root.dismiss-error(); }
             cancel-save => { root.record-event("cancel_save"); root.cancel-save(); }
-            record-settlement-plan => {
-                root.close-sheet();
-                root.record-event("record_settlement_plan");
-                root.record-settlement-plan();
-            }
-            dismiss-settlement-plan => {
-                root.close-sheet();
-                root.record-event("dismiss_settlement_plan");
-                root.dismiss-settlement-plan();
-            }
+            settle-amount-changed(text) => { root.record-event("set_settle_amount"); root.settle-amount-changed(text); }
+            record-payment-confirm => { root.record-event("record_payment"); root.record-payment-confirm(); }
             import-csv-path-changed(text) => { root.record-event("import_csv_path"); root.import-csv-path-changed(text); }
             import-csv-submitted(path) => { root.record-event("import_csv_submit"); root.import-csv-submitted(path); }
             import-map-row-tapped(index) => { root.record-event("import_map_row"); root.import-map-row-tapped(index); }

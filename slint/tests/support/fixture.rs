@@ -8,7 +8,8 @@ use std::path::Path;
 use borrowchecker_slint::{
     ActivityItem, AppWindow, BalanceAmountItem, BalanceItem, ChoiceItem, CustomShareItem,
     DisputeItem, EntityItem, ExpenseItem, HeaderLineItem, ImportMapRow, LedgerItem,
-    NewGroupParticipantItem, ParticipantItem, SettingsMemberItem, SplitRowItem, StagedPersonItem,
+    NewGroupParticipantItem, ParticipantItem, RecordedPaymentItem, SettingsMemberItem,
+    SettlementPlanErrorItem, SettlementTransferItem, SplitRowItem, StagedPersonItem,
 };
 use serde_json::Value;
 use slint::{ComponentHandle as _, Model as _, ModelRc, SharedString, VecModel};
@@ -32,6 +33,25 @@ fn text_or(value: &Value, key: &str, default: String) -> SharedString {
 
 fn int(value: &Value, key: &str) -> i32 {
     i32::try_from(at(value, key).as_i64().unwrap_or(0)).unwrap_or(0)
+}
+
+/// Raw cents as a string, matching the string-typed model field (core amounts
+/// are i64 and exceed Slint's i32 int). Accepts a JSON string (canonical) or a
+/// number, which is formatted without decimals.
+fn cents_text(value: &Value, key: &str) -> SharedString {
+    match at(value, key) {
+        Value::String(s) => SharedString::from(s.as_str()),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                SharedString::from(i.to_string())
+            } else if let Some(u) = n.as_u64() {
+                SharedString::from(u.to_string())
+            } else {
+                SharedString::from(n.as_f64().unwrap_or(0.0).to_string())
+            }
+        }
+        _ => SharedString::from(""),
+    }
 }
 
 fn boolean(value: &Value, key: &str) -> bool {
@@ -291,6 +311,69 @@ fn balance(value: &Value) -> BalanceItem {
         estimated_total: text(value, "estimated_total"),
         avatar_color: color(value),
         initial: text(value, "initial"),
+    }
+}
+
+fn settlement_transfer(value: &Value) -> SettlementTransferItem {
+    let from_name = text(value, "from_name");
+    let to_name = text(value, "to_name");
+    let direction_text = text_or(
+        value,
+        "direction_text",
+        format!("{from_name} owes {to_name}"),
+    );
+    let amount_text = text(value, "amount_text");
+    let currency = text(value, "currency");
+    SettlementTransferItem {
+        from_id: text(value, "from_id"),
+        to_id: text(value, "to_id"),
+        amount_cents: cents_text(value, "amount_cents"),
+        from_name: from_name.clone(),
+        to_name: to_name.clone(),
+        direction_text: direction_text.clone(),
+        direction: int(value, "direction"),
+        avatar_initial: text_or(
+            value,
+            "avatar_initial",
+            from_name
+                .chars()
+                .next()
+                .map(|c| c.to_uppercase().collect::<String>())
+                .unwrap_or_default(),
+        ),
+        avatar_color_index: int(value, "avatar_color_index"),
+        amount_text: amount_text.clone(),
+        currency: currency.clone(),
+        accessible_label: text_or(
+            value,
+            "accessible_label",
+            format!("Record payment: {direction_text} {amount_text} {currency}"),
+        ),
+    }
+}
+
+fn recorded_payment(value: &Value) -> RecordedPaymentItem {
+    let payer_name = text(value, "payer_name");
+    let receiver_name = text(value, "receiver_name");
+    let amount_text = text(value, "amount_text");
+    let currency = text(value, "currency");
+    RecordedPaymentItem {
+        payer_name: payer_name.clone(),
+        receiver_name: receiver_name.clone(),
+        amount_text: amount_text.clone(),
+        currency: currency.clone(),
+        accessible_label: text_or(
+            value,
+            "accessible_label",
+            format!("{payer_name} paid {receiver_name} {amount_text} {currency}"),
+        ),
+    }
+}
+
+fn settlement_plan_error(value: &Value) -> SettlementPlanErrorItem {
+    SettlementPlanErrorItem {
+        currency: text(value, "currency"),
+        message: text(value, "message"),
     }
 }
 
@@ -751,6 +834,50 @@ pub(super) fn fixture(name: &str) -> AppWindow {
         app.set_history(model(
             items(&value, "history").iter().map(activity).collect(),
         ));
+    }
+    bool_property!("settlement-plan-requested", set_settlement_plan_requested);
+    bool_property!("has-settlement-plan", set_has_settlement_plan);
+    if value.get("transfers").is_some() {
+        app.set_settlement_transfers(model(
+            items(&value, "transfers")
+                .iter()
+                .map(settlement_transfer)
+                .collect(),
+        ));
+    }
+    if value.get("settlement-plan-errors").is_some() {
+        app.set_settlement_plan_errors(model(
+            items(&value, "settlement-plan-errors")
+                .iter()
+                .map(settlement_plan_error)
+                .collect(),
+        ));
+    }
+    if value.get("recorded").is_some() {
+        app.set_recorded_payments(model(
+            items(&value, "recorded")
+                .iter()
+                .map(recorded_payment)
+                .collect(),
+        ));
+    }
+    // The record-payment sheet draft maps onto the flat settle-* props.
+    // "accessible_label" is accepted and ignored: the sheet's accessible
+    // label is its title ("Record payment").
+    if let Some(settle) = value.get("record-payment") {
+        app.set_settle_payer_name(text(settle, "payer_name"));
+        app.set_settle_payer_initial(text(settle, "payer_initial"));
+        app.set_settle_payer_color_index(int(settle, "payer_color_index"));
+        app.set_settle_receiver_name(text(settle, "receiver_name"));
+        app.set_settle_receiver_initial(text(settle, "receiver_initial"));
+        app.set_settle_receiver_color_index(int(settle, "receiver_color_index"));
+        app.set_settle_direction_text(text(settle, "direction_text"));
+        app.set_settle_currency(text(settle, "currency"));
+        app.set_settle_open_amount_text(text(settle, "open_amount_text"));
+        app.set_settle_amount_text(text(settle, "amount_input"));
+        app.set_settle_remaining_text(text(settle, "remaining_text"));
+        app.set_settle_error(text(settle, "error_text"));
+        app.set_settle_blocked(boolean(settle, "blocked"));
     }
     if value.get("disputes").is_some() {
         app.set_disputes(model(
