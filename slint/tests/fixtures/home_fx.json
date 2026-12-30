@@ -41,7 +41,7 @@
         { "amount": "+47.60 EUR", "direction": 1 },
         { "amount": "+20.00 USD", "direction": 1 }
       ],
-      "estimated_total": "~ 66.00 EUR",
+      "estimated_total": "66.00 EUR",
       "color_index": 0,
       "initial": "A"
     },
@@ -51,7 +51,7 @@
         { "amount": "-47.60 EUR", "direction": -1 },
         { "amount": "-20.00 USD", "direction": -1 }
       ],
-      "estimated_total": "~ -66.00 EUR",
+      "estimated_total": "-66.00 EUR",
       "color_index": 1,
       "initial": "B"
     }

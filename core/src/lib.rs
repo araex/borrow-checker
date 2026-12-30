@@ -9062,12 +9062,12 @@ mod tests {
     }
 
     #[test]
-    fn ratio_share_view_uses_exact_rounding_and_approximate_flag() {
+    fn ratio_share_view_rounds_exact_share_once_for_display() {
         let core = setup_three_members();
         let bo = entity_id(&core, "Bo");
         core.process_event(Event::OpenExpenseForm(None));
         core.process_event(Event::SetDraftAmount("0.045".into()));
-        assert_eq!(core.view().editor.each_text, "~0.02 EUR each");
+        assert_eq!(core.view().editor.each_text, "0.02 EUR each");
         persist_effects(&core, Event::SubmitExpense);
         core.process_event(select(&core, bo));
 
@@ -9075,8 +9075,6 @@ mod tests {
         let share = group.expenses[0].your_share.as_ref().unwrap();
         assert_eq!(share.kind, YourShareKind::Owe);
         assert_eq!(share.text, "you owe 0.02 EUR");
-        assert!(share.approximate);
-        assert!(!share.text.contains('~'));
     }
 
     #[test]
@@ -9099,7 +9097,6 @@ mod tests {
         let share = group.expenses[0].your_share.as_ref().unwrap();
         assert_eq!(share.kind, YourShareKind::Owe);
         assert_eq!(share.text, "you owe 0.00 EUR");
-        assert!(!share.approximate);
         assert_eq!(group.header.kind, HeaderKind::Neutral);
         assert_eq!(group.header.text, "Your balance is settled");
 
@@ -9173,7 +9170,6 @@ mod tests {
         let share = group.expenses[0].your_share.as_ref().unwrap();
         assert_eq!(share.kind, YourShareKind::Lent);
         assert_eq!(share.text, "you lent 12.00 EUR");
-        assert!(!share.approximate);
     }
 
     #[test]
@@ -10692,7 +10688,7 @@ mod fx_tests {
     #[test]
     fn group_vm_notes_loading_then_shows_estimates_once_rates_arrive() {
         let (mut model, _, _, _) = model_with_foreign_expense();
-        // Rates not yet loaded: the balances tab explains why no ~ totals show.
+        // Rates not yet loaded: the balances tab explains why no estimated totals show.
         let group = view::build(&model).group.expect("group vm");
         assert_eq!(
             group.fx_rates_note.as_deref(),

@@ -918,7 +918,7 @@ mod tests {
         // every 256 steps), so a zero-duration budget forces the exact search
         // to time out and the heuristic fallback to produce the plan.
         // Balances: [6, -5, 6, -5, 6, -5, 6, -5, 6, -10] — verified to need
-        // ~673 exact-search ticks.
+        // about 673 exact-search ticks.
         let ids = uuids(10);
         let values = bigints(&[6, -5, 6, -5, 6, -5, 6, -5, 6, -10]);
         let balances: Vec<(Uuid, BigInt)> = ids

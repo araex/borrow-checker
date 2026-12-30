@@ -14,7 +14,7 @@
 **Recommendation:** multi-currency enters through **expense-time conversion with an
 optional manual rate**, not through a payment-time conversion flow. A rated expense
 keeps its original data forever but is *tracked* in the converted currency. Balances
-stay exact per currency; a converted overview total is explicitly approximate (`~`).
+stay exact per currency; a converted overview total is explicitly approximate.
 Settlement offers per-currency plans (today's solver) plus a **settle-all** mode whose
 rate is agreed, confirmed and frozen exact into the event.
 
@@ -25,14 +25,14 @@ rate is agreed, confirmed and frozen exact into the event.
 | D1 | Conversion happens **at expense time** via an optional manual rate; the payment-time quote/confirm flow is **dropped** (too complicated). | Simplest model that preserves exact accounting; matches how people actually record "I paid in CHF, count it as EUR". |
 | D2 | A rated expense **preserves original amount, currency and rate as data** (dual-tracked data, single debt). The debt lives in the converted currency. | Immutable history never loses information; the expense list can show both. |
 | D3 | Rate quote is **payment-currency-first**: "1 CHF = 0.952 EUR" for expenses, "1 EUR = 0.952 CHF" for settlements. Math is `debt = paid × rate` in both. | Matches the existing code (`obligation == amount × rate`); the spec docs are updated to the code, not vice versa. |
-| D4 | Balance view: **one entry per person** listing all their non-zero currency balances, plus a per-person estimated total in the **home currency** prefixed `~` when they hold foreign balances. (Revised from per-currency sections per user feedback.) | Per-person numbers are exact and offline-safe; the estimate is honestly labeled. |
-| D5 | `~` because the overview uses **only the daily rate**, not historic rates. Offline or fetch failure → per-currency sections only, no total. | The estimate label says exactly what the number is. |
+| D4 | Balance view: **one entry per person** listing all their non-zero currency balances, plus a per-person estimated total in the **home currency** when they hold foreign balances. (Revised from per-currency sections per user feedback.) | Per-person numbers are exact and offline-safe; the estimate is honestly labeled. |
+| D5 | The overview uses **only the daily rate**, not historic rates. Offline or fetch failure → per-currency sections only, no total. | The estimate label says exactly what the number is. |
 | D6 | **Home currency is an explicit group setting saved in the backend** (synced domain event, editable in group settings). When never set, it is **derived from the first expense's tracking currency** (EUR only when the group has no expenses yet) — revised 2026-12-29 (was: default EUR, never derived; that default broke existing non-EUR groups' balance header). An explicit setting always wins. | Derivation is deterministic across devices (same replayed event log) and keeps existing non-EUR groups on their own currency; the setting stays visible and editable. |
 | D7 | **Allowed currency list is hardcoded per software version**: USD, EUR, GBP, CHF, JPY (EUR default). Same list for every picker. Lists only **grow** across versions. | Same as the old app; simple; known tradeoff accepted: older versions can't validate newer currencies in synced events (format_version gating). |
 | D8 | Rate provider: **exchangerate-api.com v4** (`https://api.exchangerate-api.com/v4/latest/<BASE>`), the provider the pre-rewrite PoC used — switched to per user decision 2026-12-28 after frankfurter rates never appeared on device. No key, free tier, daily updates, same `date` + `rates` JSON shape as the original frankfurter choice (supersedes the earlier frankfurter.app/.dev decision). | Matches the proven PoC integration; no key management; daily cadence matches the daily cache. |
 | D9 | Rate cache: **in memory only**, fetched **lazily** (first time rates are needed in a session), at most once per session per base currency, refetched on next launch. Failed fetches are remembered for the session (no auto-retry) and surfaced in the UI. | Bounds API usage to ~one call per session; single-currency users never trigger a fetch; no persistence to go stale or sync. |
-| D10 | Settlement: **two modes** — per-currency plans (existing solver) and **settle-all in one wanted currency** (default: home currency). Settle-all rate comes from the provider or a manually typed rate (manual wins), is confirmed by the user and **frozen exact into the event — no `~`**. Offline settle-all → manual entry only. | The settled rate is the agreed rate, not an estimate; freezing it makes history exact. |
-| D11 | **Expenses-view balance header lists one exact line per non-zero currency balance of the viewer** (added 2026-12-29; the v1.0 header showed only the home-currency leg, which produced false "Your balance is settled" messages). Lines use the Balances-tab order (home first, then alphabetical), sentence-form copy ("You are owed 10.00 EUR" / "You owe 500.00 JPY"), each colored by its own direction; the first line is the large primary. At most **two lines show collapsed**; when more currencies exist a **down-arrow expands** the header to all lines and an **up-arrow collapses** back (toggle, state resets on navigation). Zero legs are omitted. Settled states: viewer zero in every currency but group not fully settled → "Your balance is settled"; everyone zero everywhere → "All settled". No `~` estimates in the header (D5 estimates stay in the Balances tab). | The header stays exact and offline-safe; checking every currency (not just home) makes the settled messages truthful; the cap keeps the phone header compact. |
+| D10 | Settlement: **two modes** — per-currency plans (existing solver) and **settle-all in one wanted currency** (default: home currency). Settle-all rate comes from the provider or a manually typed rate (manual wins), is confirmed by the user and **frozen exact into the event**. Offline settle-all → manual entry only. | The settled rate is the agreed rate, not an estimate; freezing it makes history exact. |
+| D11 | **Expenses-view balance header lists one exact line per non-zero currency balance of the viewer** (added 2026-12-29; the v1.0 header showed only the home-currency leg, which produced false "Your balance is settled" messages). Lines use the Balances-tab order (home first, then alphabetical), sentence-form copy ("You are owed 10.00 EUR" / "You owe 500.00 JPY"), each colored by its own direction; the first line is the large primary. At most **two lines show collapsed**; when more currencies exist a **down-arrow expands** the header to all lines and an **up-arrow collapses** back (toggle, state resets on navigation). Zero legs are omitted. Settled states: viewer zero in every currency but group not fully settled → "Your balance is settled"; everyone zero everywhere → "All settled". No estimates in the header (D5 estimates stay in the Balances tab). | The header stays exact and offline-safe; checking every currency (not just home) makes the settled messages truthful; the cap keeps the phone header compact. |
 
 ## 2. Domain model changes
 
@@ -100,7 +100,7 @@ rounding applied **once**, whole payment units (0.01).
 | Rates unavailable offline | manual rate entry only; no silent 1:1 (the old app's `unwrap_or(1.0)` bug is impossible) |
 
 **Overview total (daily provider rate, never frozen):** convert each per-currency
-payable balance into the home currency at the cached daily rate, sum, prefix `~`.
+payable balance into the home currency at the cached daily rate, sum.
 Never an input to any accounting math.
 
 ## 4. User flows
@@ -138,7 +138,7 @@ Never an input to any accounting math.
   persons keep a single neutral home-currency line.
 - When a person holds balances outside the home currency and daily rates are
   cached, their entry gains an **estimated total line** in the home currency,
-  prefixed `~` ("~ EUR 66.00") — an estimate, daily rates only. A rate-date
+  an estimate, daily rates only. A rate-date
   caption ("Estimated totals use daily rates as of …") shows once above the list.
 - Rates load lazily on first need; until loaded (or on failure) only the exact
   lines show. A failed fetch is not auto-retried within the session. While rates
@@ -148,7 +148,7 @@ Never an input to any accounting math.
 - The **expenses-view balance header** (above the tabs) follows D11: one exact
   line per non-zero currency balance of the viewer, in Balances-tab order, at most
   two lines collapsed with a down-arrow/up-arrow toggle for the rest. It never
-  shows `~` estimates and never claims "Your balance is settled" while any
+  shows estimates and never claims "Your balance is settled" while any
   currency balance of the viewer is non-zero.
 
 ### 4.4 Settlement — two modes
@@ -158,8 +158,8 @@ Never an input to any accounting math.
 - **Settle all in {currency}**: defaults to the home currency, target pickable from
   the 5. The app quotes the provider rate per involved currency (or accepts a typed
   rate, which wins), shows both amounts and the rate together, and on confirm records
-  one event per currency cleared, each freezing its rate. No `~` anywhere in this
-  flow: the confirmed rate is the agreed rate.
+  one event per currency cleared, each freezing its rate. No estimates anywhere in
+  this flow: the confirmed rate is the agreed rate.
 - Offline: settle-all offers manual rate entry only.
 
 ## 5. FX provider and cache
@@ -196,7 +196,7 @@ Never an input to any accounting math.
 |---|---|
 | Home currency setting | `Home currency` · `Rates as of {date}` |
 | Expense conversion | `Fixed rate to home (optional): 1 {original} = … {home}` · `→ tracked as {amount} {currency}` · `Currency: {code}` (dropdown button) |
-| Per-person estimate | `~ {amount} {home}` (line inside the person's balance entry) · `Estimated totals use daily rates as of {date}` |
+| Per-person estimate | `{amount} {home}` (line inside the person's balance entry) · `Estimated totals use daily rates as of {date}` |
 | Offline rates | `Loading exchange rates…` (muted, while in flight) · `Estimated totals unavailable — exchange rates could not be loaded.` (warning color, on failure) |
 | Settle-all | `Settle all in {currency}` · `Rate: 1 {payment} = {rate} {obligation}` · `Pay {amount} {payment} → clears {amount} {obligation}` |
 | Manual rate | `Enter rate manually` · `Rates unavailable offline. Enter the rate you agreed.` |
@@ -217,7 +217,7 @@ Sentence case, complete translatable sentences; the host formats interpolations.
    ViewModel and editor UI.
 4. New core effect `fetch_fx_rates` + answering event; shell executor with the FOSS
    HTTP client; in-memory session cache in the shell.
-5. Balance ViewModel: per-currency sections + `~` home-currency total (computed in
+5. Balance ViewModel: per-currency sections + home-currency estimated total (computed in
    core from cached rates passed in, or in the shell — decide at implementation;
    recommendation: core computes, shell supplies rates, so display math stays exact
    and testable).
@@ -240,7 +240,7 @@ fields are retained byte-exact; new optional fields ride along.
   (via the normal edit flow, history preserving both versions).
 - Same-currency rate, mismatched converted amount, unreduced rate, splits not summing
   to the converted amount: all rejected on command and replay.
-- Balance view with CHF and EUR balances: two exact sections; `~` total in the home
+- Balance view with CHF and EUR balances: two exact sections; estimated total in the home
   currency after rates load; no total offline; retry on next open after a failure.
 - Home currency change: acknowledged, synced, total re-targets; groups without the
   setting default to EUR.
@@ -254,7 +254,7 @@ fields are retained byte-exact; new optional fields ride along.
 
 ## 9. Out of scope
 
-- Historic rate lookup (the `~` total deliberately uses only the daily rate).
+- Historic rate lookup (the estimated total deliberately uses only the daily rate).
 - Persistent/offline rate cache (in-memory only, confirmed).
 - Currencies beyond the hardcoded 5 (grow the list in a future version).
 - Cross-currency settlement *optimization* (netting CHF against EUR debts); settle-all

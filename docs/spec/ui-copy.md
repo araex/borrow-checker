@@ -7,8 +7,8 @@ frontends say the same thing.
 
 - The host formats every amount and date. The UI shows them as-is and never
   parses them back into an input.
-- Display rounding: nearest payment unit, ties to even. Mark a share
-  approximate when rounding changed it ([accounting](accounting.md#payable-balances)).
+- Display rounding: nearest payment unit, ties to even
+  ([accounting](accounting.md#payable-balances)).
   Amounts carry a currency code (`6.00 EUR`). Only EUR is selectable in this
   milestone (core/src/validation.rs `SUPPORTED_CURRENCIES`); a group's
   currency is taken from its expenses and falls back to the constant "EUR"

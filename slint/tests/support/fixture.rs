@@ -243,7 +243,6 @@ fn expense(value: &Value) -> ExpenseItem {
         meta,
         share_text: text(value, "share_text"),
         share_lent: boolean(value, "share_lent"),
-        approximate: boolean(value, "approximate"),
     }
 }
 

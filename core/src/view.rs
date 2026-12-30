@@ -204,8 +204,6 @@ pub enum YourShareKind {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct YourShareVm {
     pub kind: YourShareKind,
-    /// Text never contains "~"; frontends use this flag to add the marker.
-    pub approximate: bool,
     pub text: String,
 }
 
@@ -243,7 +241,7 @@ pub struct BalanceRowVm {
     /// (fx-multi-currency design D4, per-person layout).
     pub amounts: Vec<BalanceAmountVm>,
     /// Estimated total in the home currency when this person holds balances
-    /// outside it and the daily rates are cached ("~ 66.00 EUR"). None when
+    /// outside it and the daily rates are cached ("66.00 EUR"). None when
     /// any needed rate is unavailable — the exact lines stay visible.
     pub estimated_total: Option<String>,
 }
@@ -713,12 +711,7 @@ fn plain_amount(amount: &BigDecimal, currency: &str) -> String {
 }
 
 fn approximate_amount(amount: &accounting::Exact, currency: &str) -> String {
-    let (text, approximate) = accounting::format_rational_display(amount, currency);
-    if approximate {
-        format!("~{text}")
-    } else {
-        text
-    }
+    accounting::format_rational_display(amount, currency).0
 }
 
 fn exact_zero() -> accounting::Exact {
@@ -861,10 +854,9 @@ fn expense_row(model: &Model, group_id: Uuid, expense: &Expense) -> ExpenseRowVm
             // ui-screen-data: a non-payer outside the split owes exact zero.
             (YourShareKind::Owe, "owe", own_share)
         };
-        let (amount, approximate) = accounting::format_rational_display(&exact, &expense.currency);
+        let amount = accounting::format_rational_display(&exact, &expense.currency).0;
         YourShareVm {
             kind,
-            approximate,
             text: format!("you {verb} {amount}"),
         }
     });
@@ -973,10 +965,10 @@ fn balance_rows(model: &Model, group: &Group, home: &str) -> Vec<BalanceRowVm> {
 }
 
 /// One person's balances across all currencies converted into the home
-/// currency at the cached daily rates, rounded once half-even and prefixed
-/// with "~" — an estimate, because only the daily rate is used, never
-/// historic rates (fx-multi-currency design D5). None when any needed rate
-/// is not cached (offline / not yet loaded).
+/// currency at the cached daily rates, rounded once half-even — an
+/// estimate, because only the daily rate is used, never historic rates
+/// (fx-multi-currency design D5). None when any needed rate is not
+/// cached (offline / not yet loaded).
 fn estimated_total_for(
     model: &Model,
     exact: &HashMap<(Uuid, String), accounting::Exact>,
@@ -1001,10 +993,7 @@ fn estimated_total_for(
         return None;
     }
     let rounded = accounting::round_to_payment_unit(&total);
-    Some(format!(
-        "~ {}",
-        accounting::format_display(&rounded, home).0
-    ))
+    Some(accounting::format_display(&rounded, home).0)
 }
 
 /// Why no estimated totals show despite foreign balances: rates still
@@ -2454,9 +2443,9 @@ mod fx_view_tests {
         let rows = balance_rows(&model, &group, "EUR");
         let ana_row = rows.iter().find(|row| row.member_id == ana).unwrap();
         // Ana: 47.60 EUR + 20 USD × 0.92 = 66.00 EUR.
-        assert_eq!(ana_row.estimated_total.as_deref(), Some("~ 66.00 EUR"));
+        assert_eq!(ana_row.estimated_total.as_deref(), Some("66.00 EUR"));
         let bo_row = rows.iter().find(|row| row.member_id == bo).unwrap();
-        assert_eq!(bo_row.estimated_total.as_deref(), Some("~ -66.00 EUR"));
+        assert_eq!(bo_row.estimated_total.as_deref(), Some("-66.00 EUR"));
     }
 
     #[test]
