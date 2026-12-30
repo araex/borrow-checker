@@ -16,7 +16,8 @@ background are close in brightness.
 | `muted` | `#B4C4B6` | meta text, placeholders |
 | `outline` | `#495348` | borders, dividers, split-bar track |
 | `positive` | `#A5D87A` | owed to you, lent, successful status |
-| `action` | `#F3F4D6` | filled buttons and selections |
+| `action` | `#F3F4D6` | selections and emphasis |
+| `primary` | `#75B54B` | primary buttons and floating add button |
 | `on-action` | `#111511` | text on `action` |
 | `negative` | `#FFA18D` | you owe, delete |
 | `error` / `error-bg` / `error-ink` | `#FF8A80` / `#3A1D1D` / `#FFB4AB` | error banner |

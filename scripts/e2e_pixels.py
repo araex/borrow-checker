@@ -62,7 +62,7 @@ SEEDED_EXPENSE = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DUMP_CMD = ["cargo", "run", "--quiet", "--example", "e2e_seed", "--", "dump"]
 
-ACTION = "#F3F4D6"
+ACTION = "#75B54B"
 NEGATIVE = "#FFA18D"
 WARNING_INK = "#FFB4AB"
 DISABLED_INK = "#696C6F"
