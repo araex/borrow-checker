@@ -257,8 +257,9 @@ pub struct BalanceRowVm {
     pub color_index: u8,
     /// One entry per person listing all of their non-zero balances, one
     /// line per currency (home currency first, then stable order). A person
-    /// with no non-zero balance gets a single neutral home-currency line
-    /// (fx-multi-currency design D4, per-person layout).
+    /// with no non-zero balance gets a single muted "Settled" line
+    /// (fx-multi-currency design D4, per-person layout). The selected
+    /// identity's row reads "You (name)".
     pub amounts: Vec<BalanceAmountVm>,
     /// Estimated total in the home currency when this person holds balances
     /// outside it and the daily rates are cached ("66.00 EUR"). None when
@@ -289,6 +290,10 @@ pub struct GroupVm {
     pub expenses: Vec<ExpenseRowVm>,
     pub balances: Vec<BalanceRowVm>,
     pub activity: Vec<ActivityVm>,
+    /// Recorded payments of this group (the Recorded section), newest first.
+    /// The same settlement entries stay in `activity`.
+    #[serde(default)]
+    pub recorded_payments: Vec<RecordedPaymentVm>,
     /// The provider's rate date behind any per-person estimated totals,
     /// when at least one is shown (fx-multi-currency design D5).
     pub fx_rates_date: Option<String>,
@@ -448,13 +453,28 @@ pub struct DisputeVm {
     pub picked: Option<Uuid>,
 }
 
+/// The record-payment sheet: ONE payment bound to a single reviewed
+/// transfer, in an explicit obligation currency. Parties are fixed at open.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SettleVm {
-    pub from: Option<Uuid>,
-    pub to: Option<Uuid>,
-    pub amount_text: String,
-    pub options: Vec<MemberVm>,
+    pub payer_name: String,
+    pub payer_initial: String,
+    pub payer_color_index: u8,
+    pub receiver_name: String,
+    pub receiver_initial: String,
+    pub receiver_color_index: u8,
+    /// Direction copy relative to the selected identity ("Bo owes you",
+    /// "You owe Cleo", or "Bo owes Cleo" for third-party/no identity).
+    pub direction_text: String,
+    /// The obligation currency this payment settles in.
     pub currency: String,
+    /// The open obligation captured at open, formatted with the currency
+    /// code (e.g. "6.00 USD").
+    pub open_amount_text: String,
+    /// The draft's amount input (raw text, decimal separator normalized).
+    pub amount_text: String,
+    /// Live remaining (open − amount), formatted with the currency code.
+    pub remaining_text: String,
     pub error: Option<String>,
     pub blocked: bool,
 }
@@ -462,11 +482,40 @@ pub struct SettleVm {
 /// One transfer in a proposed settlement plan, with display names resolved.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlannedTransferVm {
+    pub from: Uuid,
+    pub to: Uuid,
+    /// Raw cents so the shell never parses formatted strings back.
+    pub amount_cents: i64,
     pub from_name: String,
     pub to_name: String,
     /// Formatted amount, e.g. "6.00".
     pub amount_text: String,
     pub currency: String,
+    /// Direction copy relative to the selected identity ("Bo owes you",
+    /// "You owe Cleo", or "Bo owes Cleo" for third-party/no identity).
+    pub direction_text: String,
+    /// 1 when the transfer pays the viewer, -1 when the viewer pays, 0
+    /// otherwise (including no selected identity).
+    pub direction: i32,
+    /// Avatar of the counterparty when the transfer involves the viewer,
+    /// otherwise of the payer.
+    pub avatar_initial: String,
+    pub avatar_color_index: u8,
+    pub accessible_label: String,
+}
+
+/// One recorded payment in the Balances tab's Recorded section, built from
+/// the same settlement-activity path as the activity feed (historical
+/// CausalIndex names, newest first).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecordedPaymentVm {
+    pub payer_name: String,
+    pub receiver_name: String,
+    /// The obligation amount actually paid, formatted like the activity
+    /// line's amount (e.g. "6.00"); the currency lives in `currency`.
+    pub amount_text: String,
+    pub currency: String,
+    pub accessible_label: String,
 }
 
 /// A proposed settlement plan for one currency.
@@ -638,6 +687,44 @@ pub fn avatar_color_index(name: &str) -> u8 {
     (hash % 8) as u8
 }
 
+/// One-letter avatar initial: the first character of the name, uppercased.
+fn avatar_initial(name: &str) -> String {
+    name.chars()
+        .next()
+        .map(|c| c.to_uppercase().collect())
+        .unwrap_or_default()
+}
+
+/// Direction copy and sign for a transfer relative to the selected identity:
+/// incoming ("{from} owes you", 1) when the viewer receives, outgoing ("You
+/// owe {to}", -1) when the viewer pays, and third-party ("{from} owes {to}",
+/// 0) otherwise — including when no identity is selected.
+fn transfer_direction(
+    viewer: Option<Uuid>,
+    from: Uuid,
+    to: Uuid,
+    from_name: &str,
+    to_name: &str,
+) -> (String, i32) {
+    if viewer == Some(to) {
+        (format!("{from_name} owes you"), 1)
+    } else if viewer == Some(from) {
+        (format!("You owe {to_name}"), -1)
+    } else {
+        (format!("{from_name} owes {to_name}"), 0)
+    }
+}
+
+/// The avatar person for a transfer: the counterparty (the other party) when
+/// the transfer involves the viewer, otherwise the payer.
+fn transfer_avatar(viewer: Option<Uuid>, from: Uuid, to: Uuid) -> Uuid {
+    match viewer {
+        Some(viewer) if viewer == from => to,
+        Some(viewer) if viewer == to => from,
+        _ => from,
+    }
+}
+
 fn name_of(model: &Model, id: Uuid) -> String {
     model.member_name(id)
 }
@@ -758,6 +845,14 @@ fn plain_amount(amount: &BigDecimal, currency: &str) -> String {
     accounting::format_display(amount, currency).0
 }
 
+/// The number-only half of `plain_amount`: the same half-even payment-unit
+/// rounding without the currency code, for VMs that carry the currency in
+/// their own field (e.g. RecordedPaymentVm).
+fn plain_amount_number(amount: &BigDecimal) -> String {
+    let (cents, _) = accounting::round_half_even_rational(&accounting::exact_decimal(amount), 2);
+    accounting::format_cents_bigint(&cents)
+}
+
 fn approximate_amount(amount: &accounting::Exact, currency: &str) -> String {
     accounting::format_rational_display(amount, currency).0
 }
@@ -777,6 +872,11 @@ fn expense_summary(expense: &Expense) -> String {
 struct LocatedActivity {
     group_id: Uuid,
     row: ActivityVm,
+    /// The recorded payment behind a "settled" row, when this entry is a
+    /// SettlementRecorded event (None for every other verb). Built here so
+    /// the Recorded section resolves names through the same causal context
+    /// as the activity feed.
+    payment: Option<RecordedPaymentVm>,
 }
 
 /// Build history in storage/append order, then reverse it. Device timestamps
@@ -790,6 +890,7 @@ fn activity_entries(model: &Model, index: &CausalIndex) -> Vec<LocatedActivity> 
     for envelope in &model.session.history {
         let actor = index.actor_name(envelope);
         let name = |id: Uuid| index.member_name(envelope, id);
+        let mut payment: Option<RecordedPaymentVm> = None;
 
         // Expense verbs follow ui-copy (added/updated/deleted). Non-expense
         // rows use explicit object copy: settlements are "settled", groups
@@ -841,18 +942,31 @@ fn activity_entries(model: &Model, index: &CausalIndex) -> Vec<LocatedActivity> 
                         .unwrap_or_else(|| "Expense".to_string()),
                 ),
             },
-            crate::domain::DomainEvent::SettlementRecorded { settlement } => (
-                "settled",
-                format!(
-                    "{} paid {}, {}",
-                    name(settlement.from),
-                    name(settlement.to),
-                    plain_amount(
-                        &settlement.obligation_amount,
-                        &settlement.obligation_currency
-                    )
-                ),
-            ),
+            crate::domain::DomainEvent::SettlementRecorded { settlement } => {
+                let payer_name = name(settlement.from);
+                let receiver_name = name(settlement.to);
+                let amount_text = plain_amount_number(&settlement.obligation_amount);
+                let currency = settlement.obligation_currency.clone();
+                payment = Some(RecordedPaymentVm {
+                    payer_name: payer_name.clone(),
+                    receiver_name: receiver_name.clone(),
+                    amount_text: amount_text.clone(),
+                    currency: currency.clone(),
+                    accessible_label: format!(
+                        "{payer_name} paid {receiver_name} {amount_text} {currency}"
+                    ),
+                });
+                (
+                    "settled",
+                    format!(
+                        "{payer_name} paid {receiver_name}, {}",
+                        plain_amount(
+                            &settlement.obligation_amount,
+                            &settlement.obligation_currency
+                        )
+                    ),
+                )
+            }
         };
         let row = ActivityVm {
             version: envelope.id,
@@ -866,6 +980,7 @@ fn activity_entries(model: &Model, index: &CausalIndex) -> Vec<LocatedActivity> 
         rows.push(LocatedActivity {
             group_id: envelope.group_id,
             row,
+            payment,
         });
 
         match &envelope.payload {
@@ -1062,10 +1177,10 @@ fn balance_rows(model: &Model, group: &Group, home: &str) -> Vec<BalanceRowVm> {
                 });
             }
             if amounts.is_empty() {
-                // Fully settled: keep one neutral home-currency line so every
-                // person still gets an entry, as before.
+                // Fully settled: one muted "Settled" line so every person
+                // still gets an entry, as before.
                 amounts.push(BalanceAmountVm {
-                    amount_text: format!("0.00 {home}"),
+                    amount_text: "Settled".to_string(),
                     direction: BalanceDirection::Neutral,
                 });
             }
@@ -1075,10 +1190,17 @@ fn balance_rows(model: &Model, group: &Group, home: &str) -> Vec<BalanceRowVm> {
                 None
             };
             let name = name_of(model, member_id);
+            // The selected identity's row reads "You (name)"; the avatar
+            // color still derives from the plain name.
+            let display_name = if model.selected_identity(group.id) == Some(member_id) {
+                format!("You ({name})")
+            } else {
+                name.clone()
+            };
             BalanceRowVm {
                 member_id,
                 color_index: avatar_color_index(&name),
-                name,
+                name: display_name,
                 amounts,
                 estimated_total,
             }
@@ -1300,6 +1422,13 @@ fn build_group(
             .iter()
             .filter(|entry| entry.group_id == group.id)
             .map(|entry| entry.row.clone())
+            .collect(),
+        // Newest first: the activity order is already reversed. Historical
+        // names come from the same causal context as the activity rows.
+        recorded_payments: activity
+            .iter()
+            .filter(|entry| entry.group_id == group.id)
+            .filter_map(|entry| entry.payment.clone())
             .collect(),
         fx_rates_date,
         fx_rates_note,
@@ -2216,31 +2345,61 @@ fn dispute_vm(model: &Model, index: &CausalIndex, dispute: &Dispute) -> DisputeV
 }
 
 fn build_settle(model: &Model) -> SettleVm {
+    let draft = &model.session.settle;
     let current = model.session.current_group;
-    let options = current
-        .map(|group_id| {
-            model
-                .group(group_id)
-                .map(|group| {
-                    group
-                        .members
-                        .iter()
-                        .filter(|member| !member.removed)
-                        .map(|member| member_vm(model, group_id, member))
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default()
-        })
-        .unwrap_or_default();
+    let viewer = current.and_then(|group_id| model.selected_identity(group_id));
+    let (payer_name, receiver_name) = match (draft.from, draft.to) {
+        (Some(from), Some(to)) => (name_of(model, from), name_of(model, to)),
+        _ => (String::new(), String::new()),
+    };
+    let (direction_text, _) = match (draft.from, draft.to) {
+        (Some(from), Some(to)) => transfer_direction(viewer, from, to, &payer_name, &receiver_name),
+        _ => (String::new(), 0),
+    };
+    let open_cents = BigInt::from(draft.open_amount_cents);
+    let open_amount_text = format!(
+        "{} {}",
+        accounting::format_cents_bigint(&open_cents),
+        draft.currency
+    );
+    // Live remaining (open − amount): the full open amount while the input
+    // is blank or unparseable, clamped at zero on overpayment.
+    let remaining_cents = match validation::parse_amount_input(&draft.amount_text) {
+        Some(amount) if validation::is_whole_payment_unit(&amount) => {
+            let cents = accounting::exact_decimal(&amount) * BigInt::from(100);
+            let cents = cents.numer().clone();
+            // Display-only clamp to [0, open]: negative or over-open input is
+            // already rejected by the live error, so the remaining line never
+            // shows below zero or above the open amount.
+            let remaining = &open_cents - &cents;
+            if remaining < BigInt::from(0) {
+                BigInt::from(0)
+            } else if remaining > open_cents {
+                open_cents.clone()
+            } else {
+                remaining
+            }
+        }
+        _ => open_cents.clone(),
+    };
+    let remaining_text = format!(
+        "{} {}",
+        accounting::format_cents_bigint(&remaining_cents),
+        draft.currency
+    );
     SettleVm {
-        from: model.session.settle.from,
-        to: model.session.settle.to,
-        amount_text: model.session.settle.amount_text.clone(),
-        options,
-        currency: current
-            .map(|group_id| validation::group_currency(model, group_id))
-            .unwrap_or_else(|| "EUR".to_string()),
-        error: model.session.settle.error.clone(),
+        payer_initial: avatar_initial(&payer_name),
+        payer_color_index: avatar_color_index(&payer_name),
+        payer_name,
+        receiver_initial: avatar_initial(&receiver_name),
+        receiver_color_index: avatar_color_index(&receiver_name),
+        receiver_name,
+        direction_text,
+        currency: draft.currency.clone(),
+        open_amount_text,
+        amount_text: draft.amount_text.clone(),
+        remaining_text,
+        error: draft.error.clone(),
         blocked: current.is_some_and(|group_id| {
             model
                 .disputes
@@ -2257,6 +2416,12 @@ fn build_settlement_plans(model: &Model) -> Vec<SettlementPlanVm> {
     if model.session.settlement_plans_group != model.session.current_group {
         return Vec::new();
     }
+    // Plans are computed from current state, so current member names are
+    // correct here (unlike the activity feed's historical names).
+    let viewer = model
+        .session
+        .current_group
+        .and_then(|group_id| model.selected_identity(group_id));
     model
         .session
         .settlement_plans
@@ -2266,11 +2431,36 @@ fn build_settlement_plans(model: &Model) -> Vec<SettlementPlanVm> {
             transfers: plan
                 .transfers
                 .iter()
-                .map(|transfer| PlannedTransferVm {
-                    from_name: name_of(model, transfer.from),
-                    to_name: name_of(model, transfer.to),
-                    amount_text: crate::accounting::format_cents(transfer.amount_cents),
-                    currency: plan.currency.clone(),
+                .map(|transfer| {
+                    let from_name = name_of(model, transfer.from);
+                    let to_name = name_of(model, transfer.to);
+                    let amount_text = crate::accounting::format_cents(transfer.amount_cents);
+                    let (direction_text, direction) = transfer_direction(
+                        viewer,
+                        transfer.from,
+                        transfer.to,
+                        &from_name,
+                        &to_name,
+                    );
+                    let avatar_name =
+                        name_of(model, transfer_avatar(viewer, transfer.from, transfer.to));
+                    PlannedTransferVm {
+                        from: transfer.from,
+                        to: transfer.to,
+                        amount_cents: transfer.amount_cents,
+                        from_name,
+                        to_name,
+                        accessible_label: format!(
+                            "Record payment: {direction_text} {amount_text} {}",
+                            plan.currency
+                        ),
+                        amount_text,
+                        currency: plan.currency.clone(),
+                        direction_text,
+                        direction,
+                        avatar_initial: avatar_initial(&avatar_name),
+                        avatar_color_index: avatar_color_index(&avatar_name),
+                    }
                 })
                 .collect(),
             proven: plan.proven,
@@ -2863,7 +3053,7 @@ mod fx_view_tests {
     }
 
     #[test]
-    fn settled_person_gets_one_neutral_home_line_and_no_estimate() {
+    fn settled_person_gets_one_muted_settled_line_and_no_estimate() {
         let (mut model, group, ana, _bo) = model_with_foreign_balances();
         // Settle everything with same-currency payments so both are at zero.
         let group_id = group.id;
@@ -2895,7 +3085,7 @@ mod fx_view_tests {
         assert_eq!(rows.len(), 2);
         for row in &rows {
             assert_eq!(row.amounts.len(), 1);
-            assert_eq!(row.amounts[0].amount_text, "0.00 EUR");
+            assert_eq!(row.amounts[0].amount_text, "Settled");
             assert_eq!(row.amounts[0].direction, BalanceDirection::Neutral);
             assert_eq!(row.estimated_total, None);
         }
@@ -2929,5 +3119,125 @@ mod fx_view_tests {
         assert_eq!(vm.kind, HeaderKind::Owe);
         let texts: Vec<&str> = vm.lines.iter().map(|line| line.text.as_str()).collect();
         assert_eq!(texts, vec!["You owe 47.60 EUR", "You owe 20.00 USD"]);
+    }
+
+    #[test]
+    fn selected_identity_balance_row_reads_you_with_plain_name_color() {
+        let (mut model, group, ana, bo) = model_with_foreign_balances();
+        model.session.identities.insert(group.id, ana);
+        let rows = balance_rows(&model, &group, "EUR");
+        let ana_row = rows.iter().find(|row| row.member_id == ana).unwrap();
+        assert_eq!(ana_row.name, "You (Ana)");
+        // The avatar color still derives from the plain name.
+        assert_eq!(ana_row.color_index, avatar_color_index("Ana"));
+        let bo_row = rows.iter().find(|row| row.member_id == bo).unwrap();
+        assert_eq!(bo_row.name, "Bo");
+
+        // No identity selected: plain names everywhere.
+        model.session.identities.clear();
+        let rows = balance_rows(&model, &group, "EUR");
+        assert_eq!(
+            rows.iter().find(|row| row.member_id == ana).unwrap().name,
+            "Ana"
+        );
+    }
+
+    /// A group with Ana, Bo and Cleo and a stored two-transfer EUR plan:
+    /// Bo→Ana 10.00 and Cleo→Ana 10.00.
+    fn model_with_plan() -> (Model, Group, Uuid, Uuid, Uuid) {
+        let (model, group, ana, bo) = model_with_foreign_balances();
+        let cleo = Uuid::new_v4();
+        let mut model = model;
+        let mut group = group;
+        group.members.push(Member {
+            id: cleo,
+            display_name: "Cleo".to_string(),
+            removed: false,
+        });
+        model.groups[0] = group.clone();
+        model.session.current_group = Some(group.id);
+        model.session.settlement_plans_group = Some(group.id);
+        model.session.settlement_plans = vec![crate::settlement::SettlementPlan {
+            currency: "EUR".to_string(),
+            transfers: vec![
+                crate::settlement::PlannedTransfer {
+                    from: bo,
+                    to: ana,
+                    amount_cents: 1000,
+                },
+                crate::settlement::PlannedTransfer {
+                    from: cleo,
+                    to: ana,
+                    amount_cents: 1000,
+                },
+            ],
+            proven: true,
+            input_balances: Vec::new(),
+        }];
+        (model, group, ana, bo, cleo)
+    }
+
+    #[test]
+    fn planned_transfer_direction_and_avatar_follow_the_selected_identity() {
+        let (mut model, group, ana, bo, cleo) = model_with_plan();
+
+        // No identity selected: third-party copy, payer avatar.
+        let plans = build_settlement_plans(&model);
+        let transfer = &plans[0].transfers[0];
+        assert_eq!(transfer.from, bo);
+        assert_eq!(transfer.to, ana);
+        assert_eq!(transfer.amount_cents, 1000);
+        assert_eq!(transfer.direction_text, "Bo owes Ana");
+        assert_eq!(transfer.direction, 0);
+        assert_eq!(transfer.avatar_initial, "B");
+        assert_eq!(transfer.avatar_color_index, avatar_color_index("Bo"));
+        assert_eq!(
+            transfer.accessible_label,
+            "Record payment: Bo owes Ana 10.00 EUR"
+        );
+
+        // Viewer is the receiver: incoming copy, counterparty avatar.
+        model.session.identities.insert(group.id, ana);
+        let plans = build_settlement_plans(&model);
+        let transfer = &plans[0].transfers[0];
+        assert_eq!(transfer.direction_text, "Bo owes you");
+        assert_eq!(transfer.direction, 1);
+        assert_eq!(transfer.avatar_initial, "B");
+        assert_eq!(
+            transfer.accessible_label,
+            "Record payment: Bo owes you 10.00 EUR"
+        );
+        let second = &plans[0].transfers[1];
+        assert_eq!(second.direction_text, "Cleo owes you");
+        assert_eq!(second.direction, 1);
+        assert_eq!(second.avatar_initial, "C");
+
+        // Viewer is the payer of the first transfer and a third party for
+        // the second: outgoing copy with the counterparty avatar, then
+        // third-party copy with the payer avatar.
+        model.session.identities.insert(group.id, bo);
+        let plans = build_settlement_plans(&model);
+        let transfer = &plans[0].transfers[0];
+        assert_eq!(transfer.direction_text, "You owe Ana");
+        assert_eq!(transfer.direction, -1);
+        assert_eq!(transfer.avatar_initial, "A");
+        assert_eq!(transfer.avatar_color_index, avatar_color_index("Ana"));
+        let second = &plans[0].transfers[1];
+        assert_eq!(second.direction_text, "Cleo owes Ana");
+        assert_eq!(second.direction, 0);
+        assert_eq!(second.avatar_initial, "C");
+        assert_eq!(second.avatar_color_index, avatar_color_index("Cleo"));
+
+        // Viewer is the payer of the second transfer only.
+        model.session.identities.insert(group.id, cleo);
+        let plans = build_settlement_plans(&model);
+        let first = &plans[0].transfers[0];
+        assert_eq!(first.direction_text, "Bo owes Ana");
+        assert_eq!(first.direction, 0);
+        assert_eq!(first.avatar_initial, "B");
+        let second = &plans[0].transfers[1];
+        assert_eq!(second.direction_text, "You owe Ana");
+        assert_eq!(second.direction, -1);
+        assert_eq!(second.avatar_initial, "A");
     }
 }

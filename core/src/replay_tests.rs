@@ -508,6 +508,61 @@ fn settlement_obligation_and_rate_are_validated() {
 }
 
 #[test]
+fn same_currency_settlement_in_a_non_home_currency_validates_exactly() {
+    let (group_id, ana, bo, events) = two_member_group();
+    let basis = heads_of(&events);
+
+    // A USD payment in an EUR-home group (the record-payment sheet's
+    // same-currency rate-one shape in an explicit obligation currency):
+    // amount × rate == obligation exactly, same-currency rate 1/1.
+    let settlement = Settlement::same_currency(
+        Uuid::new_v4(),
+        group_id,
+        bo,
+        ana,
+        BigDecimal::from(10),
+        "USD".to_string(),
+        time(2),
+    );
+    let mut history = events.clone();
+    history.push(envelope(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        group_id,
+        DomainEvent::SettlementRecorded {
+            settlement: settlement.clone(),
+        },
+        bo,
+        vec![],
+        basis,
+        1,
+    ));
+    let model = validate_candidate(&history).expect("same-currency USD settlement validates");
+    assert_eq!(model.settlements.len(), 1);
+    assert_eq!(model.settlements[0].currency, "USD");
+    assert_eq!(model.settlements[0].obligation_currency, "USD");
+    assert_eq!(model.settlements[0].obligation_amount, BigDecimal::from(10));
+    assert_eq!(model.settlements[0].exchange_rate, Ratio::one());
+    // The obligation moved in USD: Bo paid, so Bo's USD balance rises and
+    // Ana's falls by the obligation amount.
+    let balances = crate::accounting::exact_balances(group_id, &model.expenses, &model.settlements);
+    let bo_usd = balances
+        .get(&(bo, "USD".to_string()))
+        .expect("Bo has a USD balance leg");
+    let ana_usd = balances
+        .get(&(ana, "USD".to_string()))
+        .expect("Ana has a USD balance leg");
+    assert_eq!(
+        *bo_usd,
+        crate::accounting::exact_decimal(&BigDecimal::from(10))
+    );
+    assert_eq!(
+        *ana_usd,
+        crate::accounting::exact_decimal(&BigDecimal::from(-10))
+    );
+}
+
+#[test]
 fn basis_cycles_are_rejected() {
     let (group_id, ana, _bo, events) = two_member_group();
 

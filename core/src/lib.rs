@@ -913,19 +913,25 @@ pub enum Event {
     },
     RetryGroupLoad,
     // Settlement
-    OpenSettle,
-    SetSettleFrom(Option<Uuid>),
-    SetSettleTo(Option<Uuid>),
+    /// Open the record-payment sheet for one reviewed transfer. Parties and
+    /// the obligation currency are fixed at open; the amount is prefilled to
+    /// the full open obligation. The sheet itself is shell-side state.
+    OpenSettle {
+        group_id: Uuid,
+        from: Uuid,
+        to: Uuid,
+        currency: String,
+        open_amount_cents: i64,
+    },
     SetSettleAmount(String),
     RecordSettlement,
+    /// Close/Back on the record-payment sheet before saving: discard the
+    /// draft. Session-only — no domain change, nothing persisted; proposed
+    /// plans stay for the Balances tab.
+    DismissSettle,
     /// Compute a proven-minimum (or heuristic fallback) settlement plan for
     /// the current group, across all currencies with nonzero balances.
     ProposeSettlementPlan,
-    /// Persist every transfer in the proposed plan as Settlement records in
-    /// one atomic batch.
-    RecordSettlementPlan,
-    /// Clear the proposed plan without recording anything.
-    DismissSettlementPlan,
     // Disputes (derived from the envelope DAG; InjectTestDispute is a
     // transient e2e fixture over the same review flows)
     InjectTestDispute,
@@ -1175,7 +1181,9 @@ fn clear_settlement_plans(model: &mut Model) {
 }
 
 /// Check whether the proposed plans are still valid for the current state.
-/// Returns an error message if stale, None if valid.
+/// Returns an error message if stale, None if valid. Opening a record-payment
+/// sheet clears stale plans so the shell re-proposes from current balances;
+/// confirmation additionally re-checks the draft's own open obligation.
 fn settlement_plans_stale_error(model: &Model, group_id: Uuid) -> Option<String> {
     if model.session.settlement_plans.is_empty() {
         return None;
@@ -1207,6 +1215,68 @@ fn settlement_plans_stale_error(model: &Model, group_id: Uuid) -> Option<String>
         if current_snapshot != plan_snapshot {
             return Some("Balances changed. Generate a new plan.".to_string());
         }
+    }
+    None
+}
+
+/// The current open obligation for one transfer pair in a currency,
+/// recomputed from live balances with the same deterministic plan search the
+/// proposal uses. `None` when no plan can be computed for the currency;
+/// `Some(0)` when the pair no longer has a direct transfer. Confirmation
+/// compares this against the amount captured when the sheet opened.
+fn current_open_obligation_cents(
+    model: &Model,
+    group_id: Uuid,
+    from: Uuid,
+    to: Uuid,
+    currency: &str,
+) -> Option<i64> {
+    let exact = accounting::exact_balances(group_id, &model.expenses, &model.settlements);
+    let payable = accounting::payable_balances(&exact, currency);
+    let deadline = std::time::Instant::now() + settlement::DEFAULT_REQUEST_BUDGET;
+    let plan = settlement::propose_plan(&payable, currency, deadline).ok()?;
+    Some(
+        plan.transfers
+            .iter()
+            .find(|transfer| transfer.from == from && transfer.to == to)
+            .map(|transfer| transfer.amount_cents)
+            .unwrap_or(0),
+    )
+}
+
+/// Live validation of the record-payment sheet's amount input: well-formed,
+/// positive, a whole payment unit, within the amount limit and not above the
+/// open obligation captured when the sheet opened. Blank input carries no
+/// live error (confirmation re-validates); the stored text keeps what the
+/// user typed, with the decimal separator normalized.
+fn live_settle_amount_error(model: &Model, amount_text: &str) -> Option<String> {
+    let draft = &model.session.settle;
+    let currency = draft.currency.clone();
+    if amount_text.trim().is_empty() {
+        return None;
+    }
+    let Some(amount) = validation::parse_amount_input(amount_text) else {
+        return Some(format!(
+            "The amount must be a positive number in {currency}."
+        ));
+    };
+    if amount <= 0 {
+        return Some(format!(
+            "The amount must be a positive number in {currency}."
+        ));
+    }
+    if validation::amount_too_large(&amount) {
+        return Some("The amount is too large.".to_string());
+    }
+    if !validation::is_whole_payment_unit(&amount) {
+        return Some(validation::payment_unit_error(&currency));
+    }
+    let cents = accounting::exact_decimal(&amount) * BigInt::from(100);
+    if cents > accounting::Exact::from_integer(BigInt::from(draft.open_amount_cents)) {
+        return Some(format!(
+            "The amount exceeds the open balance of {} {currency}.",
+            accounting::format_cents_bigint(&BigInt::from(draft.open_amount_cents))
+        ));
     }
     None
 }
@@ -1514,7 +1584,6 @@ fn event_would_persist(event: &Event) -> bool {
             | Event::SubmitExpense
             | Event::DeleteExpense(_)
             | Event::RecordSettlement
-            | Event::RecordSettlementPlan
             | Event::ResolveKeepVersion { .. }
             | Event::ResolveDeleteExpense { .. }
     )
@@ -2451,7 +2520,10 @@ fn acknowledge_save(
         if editor_changed {
             model.session.screen = Screen::Editor;
         } else if settle_changed {
-            model.session.screen = Screen::Settle;
+            // A newer settle revision keeps both its sheet state and its
+            // draft; the acknowledged operation must not navigate or clean
+            // it up. The record-payment sheet is shell-side, so there is no
+            // core screen to restore.
         } else if new_group_changed {
             // A newer creation revision keeps both its screen and its draft;
             // the acknowledged operation must not navigate or clean it up.
@@ -2728,7 +2800,7 @@ fn render_with_fx(model: &mut Model) -> Command<Effect, Event> {
     let Some(group_id) = model.session.current_group else {
         return command;
     };
-    if !matches!(model.session.screen, Screen::GroupDetail | Screen::Settle) {
+    if model.session.screen != Screen::GroupDetail {
         return command;
     }
     for base in fx_bases_needed(model, group_id) {
@@ -4613,38 +4685,62 @@ impl App for BorrowChecker {
                 .0
             }
 
-            Event::OpenSettle => {
+            Event::OpenSettle {
+                group_id,
+                from,
+                to,
+                currency,
+                open_amount_cents,
+            } => {
+                // The sheet is bound to the group it was opened from.
+                if model.session.current_group != Some(group_id)
+                    || !model.groups.iter().any(|g| g.id == group_id)
+                {
+                    return notify(
+                        "This group is no longer available. Choose another group.".to_string(),
+                    );
+                }
                 if group_has_dispute(model) {
                     model.session.error =
                         Some("Resolve the open conflict before settling up.".to_string());
                     return render::render();
                 }
-                let Some(group_id) = model.session.current_group else {
-                    return notify("Choose a group to see its expenses.".to_string());
+                // Parties are fixed at open: distinct, active members.
+                if let Err(msg) = validation::validate_settlement_parties(model, group_id, from, to)
+                {
+                    model.session.error = Some(msg);
+                    return render::render();
+                }
+                // Stale stored plans must not linger behind the sheet: clear
+                // them so the shell re-proposes from current balances. The
+                // confirm path re-checks the draft's own open obligation.
+                if settlement_plans_stale_error(model, group_id).is_some() {
+                    clear_settlement_plans(model);
+                }
+                let settle = SettleDraft {
+                    group_id,
+                    from: Some(from),
+                    to: Some(to),
+                    currency,
+                    open_amount_cents,
+                    // Prefill the FULL open amount; the shell never parses it
+                    // back.
+                    amount_text: accounting::format_cents_bigint(&BigInt::from(open_amount_cents)),
+                    error: None,
                 };
-                let options = editable_members(model, group_id);
-                let mut settle = SettleDraft::default();
-                settle.from = model
-                    .selected_identity(group_id)
-                    .filter(|id| options.contains(id));
-                settle.to = options.iter().copied().find(|id| Some(*id) != settle.from);
                 model.session.settle = settle;
-                model.session.screen = Screen::Settle;
-                bump_settle_revision(model);
-                render::render()
-            }
-            Event::SetSettleFrom(from) => {
-                model.session.settle.from = from;
-                bump_settle_revision(model);
-                render::render()
-            }
-            Event::SetSettleTo(to) => {
-                model.session.settle.to = to;
+                // The sheet is shell-side: no core screen change here.
                 bump_settle_revision(model);
                 render::render()
             }
             Event::SetSettleAmount(amount_text) => {
-                model.session.settle.amount_text = amount_text;
+                // Accept both comma and period decimal separators; the draft
+                // stores the normalized input, validated live against the
+                // open obligation captured at open.
+                let normalized = amount_text.replace(',', ".");
+                let error = live_settle_amount_error(model, &normalized);
+                model.session.settle.amount_text = normalized;
+                model.session.settle.error = error;
                 bump_settle_revision(model);
                 render::render()
             }
@@ -4652,7 +4748,7 @@ impl App for BorrowChecker {
                 let Some(group_id) = model.session.current_group else {
                     return notify("Choose a group to see its expenses.".to_string());
                 };
-                // A conflict may have appeared after the settle screen opened.
+                // A conflict may have appeared after the sheet opened.
                 // Re-check at confirmation, before validation or mutation.
                 if group_has_dispute(model) {
                     model.session.error =
@@ -4664,22 +4760,72 @@ impl App for BorrowChecker {
                         "This group is no longer available. Choose another group.".to_string(),
                     );
                 }
+                let settle = model.session.settle.clone();
+                // The draft belongs to the group it was opened for.
+                if settle.group_id != group_id {
+                    model.session.settle.error = Some(
+                        "This payment was opened in another group. Review the current group's plan."
+                            .to_string(),
+                    );
+                    bump_settle_revision(model);
+                    return render::render();
+                }
                 let by = match require_actor(model, group_id) {
                     Ok(by) => by,
                     Err(command) => return command,
                 };
-                let settle = model.session.settle.clone();
                 let (Some(from), Some(to)) = (settle.from, settle.to) else {
                     model.session.settle.error = Some("Choose payer and receiver".to_string());
                     bump_settle_revision(model);
                     return render::render();
                 };
-                match validation::validate_settlement(
+                // Parties are fixed at open; re-check they are still distinct,
+                // existing and active before anything else.
+                if let Err(msg) = validation::validate_settlement_parties(model, group_id, from, to)
+                {
+                    model.session.settle.error = Some(msg);
+                    bump_settle_revision(model);
+                    return render::render();
+                }
+                // Plan staleness: the open obligation for this exact transfer
+                // must be unchanged since the sheet opened. When it changed,
+                // reject and clear the stored plans so the shell re-proposes.
+                let current_open =
+                    current_open_obligation_cents(model, group_id, from, to, &settle.currency);
+                if current_open != Some(settle.open_amount_cents) {
+                    clear_settlement_plans(model);
+                    model.session.settle.error = Some(
+                        "Balances changed since this payment was opened. Review the refreshed plan."
+                            .to_string(),
+                    );
+                    bump_settle_revision(model);
+                    return render::render();
+                }
+                // Overpayment at confirm (defensive: the live input check
+                // already caps the amount at the open obligation).
+                if let Some(amount) = validation::parse_amount_input(&settle.amount_text) {
+                    let cents = accounting::exact_decimal(&amount) * BigInt::from(100);
+                    if cents
+                        > accounting::Exact::from_integer(BigInt::from(settle.open_amount_cents))
+                    {
+                        model.session.settle.error = Some(format!(
+                            "The amount exceeds the open balance of {} {}.",
+                            accounting::format_cents_bigint(&BigInt::from(
+                                settle.open_amount_cents
+                            )),
+                            settle.currency
+                        ));
+                        bump_settle_revision(model);
+                        return render::render();
+                    }
+                }
+                match validation::validate_settlement_in_currency(
                     model,
                     group_id,
                     from,
                     to,
                     &settle.amount_text,
+                    &settle.currency,
                 ) {
                     Err(msg) => {
                         model.session.settle.error = Some(msg);
@@ -4687,8 +4833,9 @@ impl App for BorrowChecker {
                         render::render()
                     }
                     Ok((amount, currency)) => {
-                        // The UI emits same-currency rate-one payments; the
-                        // obligation equals the actual amount.
+                        // One payment, bound to the reviewed transfer: a
+                        // same-currency rate-one settlement in the draft's
+                        // explicit obligation currency.
                         let settlement = Settlement::same_currency(
                             Uuid::new_v4(),
                             group_id,
@@ -4701,9 +4848,9 @@ impl App for BorrowChecker {
                         let payload = DomainEvent::SettlementRecorded {
                             settlement: settlement.clone(),
                         };
-                        // Keep the settle form and its values until the save is
-                        // acknowledged, just like the expense editor.
-                        model.session.screen = Screen::Settle;
+                        // Keep the sheet's values until the save is
+                        // acknowledged, just like the expense editor; the
+                        // shell closes the sheet on the ack.
                         domain_change_with_id(
                             model,
                             group_id,
@@ -4716,6 +4863,18 @@ impl App for BorrowChecker {
                         .0
                     }
                 }
+            }
+
+            Event::DismissSettle => {
+                // Close/Back before saving discards the draft. Session-only
+                // like the old plan dismiss: no domain change, no persist.
+                // Proposed plans are deliberately left untouched for the
+                // Balances tab. The revision bump marks the draft as changed
+                // since any in-flight confirm's snapshot, so a late ack never
+                // cleans up over newer sheet state.
+                model.session.settle = SettleDraft::default();
+                bump_settle_revision(model);
+                render::render()
             }
 
             Event::ProposeSettlementPlan => {
@@ -4815,92 +4974,6 @@ impl App for BorrowChecker {
                 model.session.settlement_plans = plans;
                 model.session.settlement_plans_group = Some(group_id);
                 model.session.settlement_plan_errors = errors;
-                render::render()
-            }
-
-            Event::RecordSettlementPlan => {
-                let Some(group_id) = model.session.current_group else {
-                    return notify("Choose a group to see its expenses.".to_string());
-                };
-                if group_has_dispute(model) {
-                    model.session.error =
-                        Some("Resolve the open conflict before settling up.".to_string());
-                    return render::render();
-                }
-                if model.session.settlement_plans.is_empty() {
-                    model.session.error = Some("No settlement plan to record.".to_string());
-                    return render::render();
-                }
-
-                // Reject stale plans: wrong group or changed balances.
-                if let Some(msg) = settlement_plans_stale_error(model, group_id) {
-                    clear_settlement_plans(model);
-                    model.session.error = Some(msg);
-                    return render::render();
-                }
-
-                if !model.groups.iter().any(|g| g.id == group_id) {
-                    return notify(
-                        "This group is no longer available. Choose another group.".to_string(),
-                    );
-                }
-                let by = match require_actor(model, group_id) {
-                    Ok(by) => by,
-                    Err(command) => return command,
-                };
-
-                // Validate every transfer before mutating anything. Reject the
-                // entire batch if any transfer is invalid.
-                let plans = model.session.settlement_plans.clone();
-                let mut payloads = Vec::new();
-                for plan in &plans {
-                    for transfer in &plan.transfers {
-                        let amount =
-                            BigDecimal::from(transfer.amount_cents) / BigDecimal::from(100);
-                        if let Err(msg) = validation::validate_plan_transfer(
-                            model,
-                            group_id,
-                            transfer.from,
-                            transfer.to,
-                            &amount,
-                            &plan.currency,
-                        ) {
-                            clear_settlement_plans(model);
-                            model.session.error =
-                                Some(format!("Cannot record plan: {msg} Generate a new plan."));
-                            return render::render();
-                        }
-                        let settlement = Settlement::same_currency(
-                            Uuid::new_v4(),
-                            group_id,
-                            transfer.from,
-                            transfer.to,
-                            amount,
-                            plan.currency.clone(),
-                            Utc::now(),
-                        );
-                        payloads.push(DomainEvent::SettlementRecorded { settlement });
-                    }
-                }
-
-                // Keep the plan visible until the save is acknowledged, just
-                // like manual settlement keeps its form. The mutation only
-                // adds settlements (via the shared apply path); cleanup happens
-                // on ack via DeferredAction.
-                domain_change_with_id(
-                    model,
-                    group_id,
-                    by,
-                    payloads,
-                    |_| {},
-                    Some(DeferredAction::Settlement),
-                    None,
-                )
-                .0
-            }
-
-            Event::DismissSettlementPlan => {
-                clear_settlement_plans(model);
                 render::render()
             }
 
@@ -5417,6 +5490,32 @@ mod tests {
         }
     }
 
+    /// Open the record-payment sheet for one reviewed transfer (test
+    /// plumbing): parties and currency fixed at open, amount prefilled.
+    pub(crate) fn open_settle(
+        core: &TestCore,
+        from: Uuid,
+        to: Uuid,
+        currency: &str,
+        open_amount_cents: i64,
+    ) {
+        let vm = core.view();
+        let group_id = vm
+            .groups
+            .iter()
+            .find(|group| group.is_current)
+            .or_else(|| vm.groups.first())
+            .expect("a group exists")
+            .id;
+        core.process_event(Event::OpenSettle {
+            group_id,
+            from,
+            to,
+            currency: currency.to_string(),
+            open_amount_cents,
+        });
+    }
+
     /// Test plumbing: the member records of a model's current group.
     fn current_members(model: &Model) -> &Vec<domain::Member> {
         let group_id = model.session.current_group.expect("current group");
@@ -5595,6 +5694,33 @@ mod tests {
         add_expense_description(core, "", amount)
     }
 
+    /// Submit one expense through the public editor events with an explicit
+    /// payer, currency and split (same OpenExpenseForm → draft_from_vm →
+    /// UpdateDraft → SubmitExpense pattern as `add_expense_description`).
+    fn add_expense_split(
+        core: &TestCore,
+        amount: &str,
+        currency: &str,
+        payer: Uuid,
+        mode: SplitMode,
+        among: &[Uuid],
+        custom: Vec<CustomShareDraft>,
+    ) -> PersistOperation {
+        core.process_event(Event::OpenExpenseForm(None));
+        let mut draft = draft_from_vm(&core.view().editor);
+        draft.amount_text = amount.to_string();
+        draft.currency = currency.to_string();
+        draft.paid_by = Some(payer);
+        draft.split_mode = mode;
+        draft.split_among = among.to_vec();
+        draft.custom = custom;
+        core.process_event(Event::UpdateDraft(draft));
+        persist_effects(core, Event::SubmitExpense)
+            .into_iter()
+            .next()
+            .expect("valid expense persists")
+    }
+
     fn manual_dispute(expense: &Expense, author: Uuid, version_id: Uuid) -> Dispute {
         Dispute {
             expense_id: expense.id,
@@ -5723,7 +5849,7 @@ mod tests {
                     .map(move |amount| (balance.name.as_str(), amount.amount_text.as_str()))
             })
             .collect();
-        assert!(balances.contains(&("Ana", "+6.00 EUR")));
+        assert!(balances.contains(&("You (Ana)", "+6.00 EUR")));
         assert!(balances.contains(&("Bo", "-6.00 EUR")));
         assert_eq!(group.participants[0].color_index, avatar_color_index("Ana"));
         assert_eq!(avatar_color_index("Ana"), 5);
@@ -7208,11 +7334,12 @@ mod tests {
         let core = setup_two_members();
         add_expense(&core, "12");
         core.process_event(Event::InjectTestDispute);
-        core.process_event(Event::OpenSettle);
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        open_settle(&core, bo, ana, "EUR", 600);
         let generic_error = core.view().error.clone();
         assert!(generic_error.is_some());
 
-        let ana = entity_id(&core, "Ana");
         let operation = raw_persist_effects(&core, select(&core, ana)).remove(0);
         core.process_event(save_failed(&core, &operation));
         let vm = core.view();
@@ -7296,7 +7423,15 @@ mod tests {
         assert!(vm.settle.blocked);
 
         core.process_event(Event::Navigate(Screen::GroupDetail));
-        let effects = core.process_event(Event::OpenSettle);
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        let effects = core.process_event_raw(Event::OpenSettle {
+            group_id: core.view().groups[0].id,
+            from: bo,
+            to: ana,
+            currency: "EUR".to_string(),
+            open_amount_cents: 600,
+        });
         assert!(
             !effects
                 .iter()
@@ -7641,7 +7776,7 @@ mod tests {
             balance
                 .amounts
                 .iter()
-                .all(|amount| amount.amount_text == "0.00 EUR")
+                .all(|amount| amount.amount_text == "Settled")
         }));
         assert_eq!(persists[0].model.record_heads.len(), 4);
     }
@@ -7652,18 +7787,19 @@ mod tests {
         add_expense(&core, "12");
         let bo = entity_id(&core, "Bo");
         let ana = entity_id(&core, "Ana");
-        core.process_event(Event::OpenSettle);
-        core.process_event(Event::SetSettleFrom(Some(bo)));
-        core.process_event(Event::SetSettleTo(Some(ana)));
-        core.process_event(Event::SetSettleAmount("6".to_string()));
+        // Open the sheet from the reviewed transfer: Bo owes Ana 6.00 EUR.
+        open_settle(&core, bo, ana, "EUR", 600);
+        // The full open amount is prefilled; confirm records it as-is.
+        assert_eq!(core.view().settle.amount_text, "6.00");
         let persists = persist_effects(&core, Event::RecordSettlement);
         assert_eq!(persists[0].events[0].event_type, "settlement.recorded");
         assert_eq!(persists[0].model.settlements[0].currency, "EUR");
+        assert_eq!(persists[0].model.settlements[0].obligation_currency, "EUR");
         assert!(core.view().group.unwrap().balances.iter().all(|balance| {
             balance
                 .amounts
                 .iter()
-                .all(|amount| amount.amount_text == "0.00 EUR")
+                .all(|amount| amount.amount_text == "Settled")
         }));
     }
 
@@ -7671,20 +7807,26 @@ mod tests {
     fn settlement_rejects_same_payer_and_receiver() {
         let core = setup_two_members();
         let ana = entity_id(&core, "Ana");
-        core.process_event(Event::OpenSettle);
-        core.process_event(Event::SetSettleFrom(Some(ana)));
-        core.process_event(Event::SetSettleTo(Some(ana)));
-        core.process_event(Event::SetSettleAmount("1".to_string()));
-        let effects = core.process_event(Event::RecordSettlement);
+        // Parties are fixed at open: identical payer and receiver are
+        // rejected when the sheet opens, before any draft exists.
+        let effects = core.process_event_raw(Event::OpenSettle {
+            group_id: core.view().groups[0].id,
+            from: ana,
+            to: ana,
+            currency: "EUR".to_string(),
+            open_amount_cents: 100,
+        });
         assert!(
             !effects
                 .iter()
                 .any(|effect| matches!(effect, Effect::Persist(_)))
         );
         assert_eq!(
-            core.view().settle.error.as_deref(),
+            core.view().error.as_deref(),
             Some("Payer and receiver must differ")
         );
+        // No draft was filled.
+        assert_eq!(core.view().settle.payer_name, "");
     }
 
     #[test]
@@ -7726,82 +7868,6 @@ mod tests {
     }
 
     #[test]
-    fn record_settlement_plan_persists_all_transfers() {
-        let core = setup_three_members();
-        let ana = entity_id(&core, "Ana");
-        // Ana pays 30, split three ways: Ana +20, Bo -10, Cleo -10.
-        // Plan: Bo->Ana 10, Cleo->Ana 10 (2 transfers, proven).
-        core.process_event(Event::OpenExpenseForm(None));
-        let mut draft = draft_from_vm(&core.view().editor);
-        draft.amount_text = "30".to_string();
-        draft.paid_by = Some(ana);
-        core.process_event(Event::UpdateDraft(draft));
-        persist_effects(&core, Event::SubmitExpense);
-
-        core.process_event(Event::ProposeSettlementPlan);
-        let vm = core.view();
-        assert_eq!(vm.settlement_plans.len(), 1);
-        assert_eq!(vm.settlement_plans[0].transfers.len(), 2);
-        assert!(vm.settlement_plans[0].proven);
-
-        let persists = persist_effects(&core, Event::RecordSettlementPlan);
-        assert_eq!(persists.len(), 1);
-        assert_eq!(persists[0].events.len(), 2);
-        assert!(
-            persists[0]
-                .events
-                .iter()
-                .all(|e| e.event_type == "settlement.recorded")
-        );
-        assert_eq!(persists[0].model.settlements.len(), 2);
-
-        // After recording, balances should be zero.
-        let operation = &persists[0];
-        let core2 = TestCore(Core::new_with(BorrowChecker, operation.model.clone()));
-        assert!(core2.view().group.unwrap().balances.iter().all(|b| {
-            b.amounts
-                .iter()
-                .all(|amount| amount.amount_text == "0.00 EUR")
-        }));
-    }
-
-    #[test]
-    fn record_settlement_plan_with_no_plan_shows_error() {
-        let core = setup_two_members();
-        let effects = core.process_event(Event::RecordSettlementPlan);
-        assert!(!effects.iter().any(|e| matches!(e, Effect::Persist(_))));
-        assert_eq!(
-            core.view().error.as_deref(),
-            Some("No settlement plan to record.")
-        );
-    }
-
-    #[test]
-    fn dismiss_settlement_plan_clears_it() {
-        let core = setup_two_members();
-        add_expense(&core, "12");
-        core.process_event(Event::ProposeSettlementPlan);
-        assert_eq!(core.view().settlement_plans.len(), 1);
-        core.process_event(Event::DismissSettlementPlan);
-        assert!(core.view().settlement_plans.is_empty());
-    }
-
-    #[test]
-    fn record_settlement_plan_blocked_by_dispute() {
-        let core = setup_two_members();
-        add_expense(&core, "12");
-        core.process_event(Event::ProposeSettlementPlan);
-        assert_eq!(core.view().settlement_plans.len(), 1);
-        core.process_event(Event::InjectTestDispute);
-        let effects = core.process_event(Event::RecordSettlementPlan);
-        assert!(!effects.iter().any(|e| matches!(e, Effect::Persist(_))));
-        assert_eq!(
-            core.view().error.as_deref(),
-            Some("Resolve the open conflict before settling up.")
-        );
-    }
-
-    #[test]
     fn plans_cleared_after_expense_change() {
         let core = setup_two_members();
         add_expense(&core, "12");
@@ -7825,10 +7891,7 @@ mod tests {
         // Record a manual settlement — balances change.
         let bo = entity_id(&core, "Bo");
         let ana = entity_id(&core, "Ana");
-        core.process_event(Event::OpenSettle);
-        core.process_event(Event::SetSettleFrom(Some(bo)));
-        core.process_event(Event::SetSettleTo(Some(ana)));
-        core.process_event(Event::SetSettleAmount("6".to_string()));
+        open_settle(&core, bo, ana, "EUR", 600);
         persist_effects(&core, Event::RecordSettlement);
 
         // Plans should have been cleared by the settlement mutation.
@@ -7836,20 +7899,21 @@ mod tests {
     }
 
     #[test]
-    fn stale_plan_rejected_after_sync_changed_balances() {
+    fn confirm_rejects_when_the_open_amount_changed_since_open() {
         let core = setup_two_members();
         let submitted = add_expense(&core, "12");
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        let group_id = core.view().groups[0].id;
         core.process_event(Event::ProposeSettlementPlan);
         assert_eq!(core.view().settlement_plans.len(), 1);
+        // Open the sheet from the reviewed transfer: Bo owes Ana 6.00 EUR.
+        open_settle(&core, bo, ana, "EUR", 600);
 
         // A remote change arrives through sync: the pulled model carries an
         // extra expense. Unlike the local mutation handlers, the Synced
         // handler hydrates domain fields without clearing proposed plans, so
-        // the plan survives with balances that no longer match its input
-        // snapshot.
-        let ana = entity_id(&core, "Ana");
-        let bo = entity_id(&core, "Bo");
-        let group_id = core.view().groups[0].id;
+        // the plan survives with balances that no longer match.
         let mut pulled = submitted.model.clone();
         let half = domain::Ratio::equal_share(2).unwrap();
         pulled.expenses.push(Expense {
@@ -7900,51 +7964,521 @@ mod tests {
         // The sync changed balances but left the proposed plan in place.
         assert_eq!(core.view().settlement_plans.len(), 1);
 
-        // Recording now hits the stale-rejection path: the recomputed
-        // balances no longer match the plan's input snapshot.
-        let effects = core.process_event(Event::RecordSettlementPlan);
+        // Confirm now hits the staleness path: the recomputed open obligation
+        // (Bo owes Ana 3.00 after the remote expense) no longer matches the
+        // 6.00 captured at open. No persist, the refreshed-plan error, and
+        // the stored plans cleared so the shell re-proposes.
+        let effects = core.process_event_raw(Event::RecordSettlement);
         assert!(!effects.iter().any(|e| matches!(e, Effect::Persist(_))));
         assert_eq!(
-            core.view().error.as_deref(),
-            Some("Balances changed. Generate a new plan.")
+            core.view().settle.error.as_deref(),
+            Some("Balances changed since this payment was opened. Review the refreshed plan.")
         );
         assert!(core.view().settlement_plans.is_empty());
     }
 
     #[test]
-    fn plan_kept_visible_until_save_acknowledged() {
+    fn open_settle_prefills_the_full_open_amount_and_fixes_parties() {
         let core = setup_two_members();
         add_expense(&core, "12");
-        core.process_event(Event::ProposeSettlementPlan);
-        assert_eq!(core.view().settlement_plans.len(), 1);
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        let screen_before = core.view().screen;
 
-        // Record the plan — should persist but keep the plan visible.
-        let persists = raw_persist_effects(&core, Event::RecordSettlementPlan);
-        assert_eq!(persists.len(), 1);
+        open_settle(&core, bo, ana, "EUR", 600);
 
-        // Plan should still be visible (not yet acknowledged).
-        assert_eq!(core.view().settlement_plans.len(), 1);
-
-        // Acknowledge the save.
-        core.process_event(save_succeeded(&core, &persists[0]));
-
-        // Now the plan should be cleared.
-        assert!(core.view().settlement_plans.is_empty());
+        let vm = core.view();
+        // The sheet is shell-side: no core screen change.
+        assert_eq!(vm.screen, screen_before);
+        // Parties fixed at open, with avatar presentation.
+        assert_eq!(vm.settle.payer_name, "Bo");
+        assert_eq!(vm.settle.payer_initial, "B");
+        assert_eq!(vm.settle.receiver_name, "Ana");
+        assert_eq!(vm.settle.receiver_initial, "A");
+        assert_eq!(vm.settle.currency, "EUR");
+        // The full open amount is prefilled; nothing remains.
+        assert_eq!(vm.settle.open_amount_text, "6.00 EUR");
+        assert_eq!(vm.settle.amount_text, "6.00");
+        assert_eq!(vm.settle.remaining_text, "0.00 EUR");
+        assert_eq!(vm.settle.error, None);
+        // Direction relative to the selected identity (Ana, the creator).
+        assert_eq!(vm.settle.direction_text, "Bo owes you");
     }
 
     #[test]
-    fn plan_survives_save_failure_for_retry() {
+    fn dismiss_settle_discards_the_draft_and_keeps_plans() {
         let core = setup_two_members();
         add_expense(&core, "12");
         core.process_event(Event::ProposeSettlementPlan);
-        let persists = raw_persist_effects(&core, Event::RecordSettlementPlan);
+        let vm = core.view();
+        assert_eq!(vm.settlement_plans.len(), 1);
+        // Open the sheet from the reviewed plan transfer.
+        let transfer = &vm.settlement_plans[0].transfers[0];
+        open_settle(
+            &core,
+            transfer.from,
+            transfer.to,
+            "EUR",
+            transfer.amount_cents,
+        );
+        core.process_event(Event::SetSettleAmount("4".into()));
+        let vm = core.view();
+        assert_eq!(vm.settle.payer_name, "Bo");
+        assert_eq!(vm.settle.amount_text, "4");
+
+        // Close/Back before saving discards the draft…
+        let effects = core.process_event_raw(Event::DismissSettle);
+        // …session-only: no persist, no domain change…
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Persist(_)))
+        );
+        let vm = core.view();
+        assert_eq!(vm.settle.payer_name, "");
+        assert_eq!(vm.settle.receiver_name, "");
+        assert_eq!(vm.settle.amount_text, "");
+        assert_eq!(vm.settle.currency, "");
+        assert_eq!(vm.settle.error, None);
+        // …and the stored plans stay untouched for the Balances tab.
+        assert_eq!(vm.settlement_plans.len(), 1);
+
+        // The discarded draft cannot be confirmed.
+        let effects = core.process_event_raw(Event::RecordSettlement);
+        assert!(
+            !effects
+                .iter()
+                .any(|effect| matches!(effect, Effect::Persist(_)))
+        );
+    }
+
+    #[test]
+    fn set_settle_amount_accepts_both_decimal_separators_and_validates_live() {
+        let core = setup_two_members();
+        add_expense(&core, "12");
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        open_settle(&core, bo, ana, "EUR", 600);
+
+        // Comma and period decimals are both accepted and normalized.
+        core.process_event(Event::SetSettleAmount("2,50".into()));
+        let vm = core.view();
+        assert_eq!(vm.settle.amount_text, "2.50");
+        assert_eq!(vm.settle.error, None);
+        assert_eq!(vm.settle.remaining_text, "3.50 EUR");
+        core.process_event(Event::SetSettleAmount("2.50".into()));
+        let vm = core.view();
+        assert_eq!(vm.settle.amount_text, "2.50");
+        assert_eq!(vm.settle.error, None);
+        assert_eq!(vm.settle.remaining_text, "3.50 EUR");
+
+        // Zero, overpayment, sub-cent precision and malformed input reject.
+        core.process_event(Event::SetSettleAmount("0".into()));
+        assert_eq!(
+            core.view().settle.error.as_deref(),
+            Some("The amount must be a positive number in EUR.")
+        );
+        core.process_event(Event::SetSettleAmount("7".into()));
+        let vm = core.view();
+        assert_eq!(
+            vm.settle.error.as_deref(),
+            Some("The amount exceeds the open balance of 6.00 EUR.")
+        );
+        // Display-only clamp: over-open input never shows negative remaining.
+        assert_eq!(vm.settle.remaining_text, "0.00 EUR");
+        core.process_event(Event::SetSettleAmount("0.001".into()));
+        assert_eq!(
+            core.view().settle.error.as_deref(),
+            Some("The amount must be a whole number of EUR cents.")
+        );
+        core.process_event(Event::SetSettleAmount("abc".into()));
+        assert_eq!(
+            core.view().settle.error.as_deref(),
+            Some("The amount must be a positive number in EUR.")
+        );
+        // Negative input: rejected live, and the remaining line clamps to the
+        // full open amount instead of growing past it.
+        core.process_event(Event::SetSettleAmount("-2".into()));
+        let vm = core.view();
+        assert_eq!(
+            vm.settle.error.as_deref(),
+            Some("The amount must be a positive number in EUR.")
+        );
+        assert_eq!(vm.settle.remaining_text, "6.00 EUR");
+        // Blank input carries no live error; confirmation re-validates.
+        core.process_event(Event::SetSettleAmount("".into()));
+        let vm = core.view();
+        assert_eq!(vm.settle.error, None);
+        assert_eq!(vm.settle.remaining_text, "6.00 EUR");
+    }
+
+    #[test]
+    fn confirm_records_a_single_payment_in_a_non_home_obligation_currency() {
+        let core = setup_two_members();
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        let group_id = core.view().groups[0].id;
+        // Home currency derives from the first expense: EUR.
+        add_expense(&core, "12");
+        // A USD expense: Ana pays 20, split equally — Bo owes Ana 10 USD.
+        core.process_event(Event::OpenExpenseForm(None));
+        core.process_event(Event::SetDraftAmount("20".into()));
+        core.process_event(Event::SetDraftCurrency("USD".into()));
+        persist_effects(&core, Event::SubmitExpense);
+        assert_eq!(core.view().group.as_ref().unwrap().currency, "EUR");
+
+        core.process_event(Event::ProposeSettlementPlan);
+        let vm = core.view();
+        assert_eq!(vm.settlement_plans.len(), 2);
+        let usd_plan = vm
+            .settlement_plans
+            .iter()
+            .find(|plan| plan.currency == "USD")
+            .expect("a USD plan");
+        let transfer = &usd_plan.transfers[0];
+        assert_eq!(transfer.from, bo);
+        assert_eq!(transfer.to, ana);
+        assert_eq!(transfer.amount_cents, 1000);
+
+        // Open the sheet from the reviewed USD transfer and confirm as-is.
+        open_settle(
+            &core,
+            transfer.from,
+            transfer.to,
+            "USD",
+            transfer.amount_cents,
+        );
+        let persists = persist_effects(&core, Event::RecordSettlement);
         assert_eq!(persists.len(), 1);
+        assert_eq!(persists[0].events.len(), 1);
+        let settlement = &persists[0].model.settlements[0];
+        assert_eq!(settlement.currency, "USD");
+        assert_eq!(settlement.obligation_currency, "USD");
+        assert_eq!(settlement.amount, bigdecimal::BigDecimal::from(10));
+        assert_eq!(
+            settlement.obligation_amount,
+            bigdecimal::BigDecimal::from(10)
+        );
+        assert_eq!(settlement.exchange_rate, domain::Ratio::one());
 
-        // Fail the save.
-        core.process_event(save_failed(&core, &persists[0]));
+        // The USD obligation moved; the EUR leg is untouched.
+        let exact = accounting::exact_balances(
+            group_id,
+            &persists[0].model.expenses,
+            &persists[0].model.settlements,
+        );
+        let usd = accounting::payable_balances(&exact, "USD");
+        assert!(usd.iter().all(|(_, cents)| *cents == BigInt::from(0)));
+        let eur = accounting::payable_balances(&exact, "EUR");
+        assert!(
+            eur.iter()
+                .any(|(id, cents)| *id == bo && *cents == BigInt::from(-600))
+        );
+        // The balances view shows no USD lines anymore.
+        let group = core.view().group.unwrap();
+        assert!(group.balances.iter().all(|row| {
+            row.amounts
+                .iter()
+                .all(|amount| !amount.amount_text.contains("USD"))
+        }));
+    }
 
-        // Plan should still be visible for retry.
-        assert_eq!(core.view().settlement_plans.len(), 1);
+    #[test]
+    fn partial_payment_leaves_the_remainder_open_and_replans() {
+        let core = setup_two_members();
+        add_expense(&core, "12");
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        open_settle(&core, bo, ana, "EUR", 600);
+
+        // Pay only 4.00 of the 6.00 open obligation.
+        core.process_event(Event::SetSettleAmount("4".into()));
+        assert_eq!(core.view().settle.remaining_text, "2.00 EUR");
+        let persists = persist_effects(&core, Event::RecordSettlement);
+        assert_eq!(persists[0].model.settlements.len(), 1);
+        assert_eq!(
+            persists[0].model.settlements[0].obligation_amount,
+            bigdecimal::BigDecimal::from(4)
+        );
+
+        // The remainder stays open and a re-proposed plan shows it.
+        core.process_event(Event::ProposeSettlementPlan);
+        let vm = core.view();
+        assert_eq!(vm.settlement_plans.len(), 1);
+        let transfer = &vm.settlement_plans[0].transfers[0];
+        assert_eq!(transfer.from, bo);
+        assert_eq!(transfer.to, ana);
+        assert_eq!(transfer.amount_cents, 200);
+        assert_eq!(transfer.amount_text, "2.00");
+    }
+
+    /// Handoff §6 "Lisbon" acceptance scenario, end-to-end through the public
+    /// core API: EUR-home group with Ana/Bo/Cleo; four equal-split EUR
+    /// expenses between Ana and Bo (Dinner 30 Ana, Coffee 8 Bo, Museum 12 Ana,
+    /// Metro 6 Ana) and a custom-split USD Taxi 12 paid by Cleo (Ana 5,
+    /// Bo 7). Verifies per-currency balances, the proposed plans, and one
+    /// recorded payment through the OpenSettle/RecordSettlement path.
+    #[test]
+    fn lisbon_acceptance_fixture_balances_and_plan() {
+        let core = setup_three_members();
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        let cleo = entity_id(&core, "Cleo");
+        let group_id = core.view().groups[0].id;
+
+        add_expense_split(
+            &core,
+            "30",
+            "EUR",
+            ana,
+            SplitMode::Equal,
+            &[ana, bo],
+            vec![],
+        );
+        add_expense_split(&core, "8", "EUR", bo, SplitMode::Equal, &[ana, bo], vec![]);
+        add_expense_split(
+            &core,
+            "12",
+            "EUR",
+            ana,
+            SplitMode::Equal,
+            &[ana, bo],
+            vec![],
+        );
+        add_expense_split(&core, "6", "EUR", ana, SplitMode::Equal, &[ana, bo], vec![]);
+        let taxi = add_expense_split(
+            &core,
+            "12",
+            "USD",
+            cleo,
+            SplitMode::Custom,
+            &[],
+            vec![
+                CustomShareDraft {
+                    member_id: ana,
+                    input: "5".into(),
+                },
+                CustomShareDraft {
+                    member_id: bo,
+                    input: "7".into(),
+                },
+                CustomShareDraft {
+                    member_id: cleo,
+                    input: "".into(),
+                },
+            ],
+        );
+        // Home currency derives from the first expense: EUR.
+        assert_eq!(core.view().group.as_ref().unwrap().currency, "EUR");
+
+        let cents_of = |balances: &[(Uuid, BigInt)], id: Uuid| -> BigInt {
+            balances
+                .iter()
+                .find(|(member, _)| *member == id)
+                .map(|(_, cents)| cents.clone())
+                .unwrap_or_else(|| BigInt::from(0))
+        };
+        let sum_of = |balances: &[(Uuid, BigInt)]| -> BigInt {
+            balances
+                .iter()
+                .fold(BigInt::from(0), |acc, (_, cents)| acc + cents)
+        };
+
+        // (a) Exact and payable balances per currency, each summing to zero.
+        let model = &taxi.model;
+        let exact = accounting::exact_balances(group_id, &model.expenses, &model.settlements);
+        assert_eq!(
+            exact.get(&(ana, "EUR".to_string())),
+            Some(&accounting::exact_decimal(&BigDecimal::from(20)))
+        );
+        assert_eq!(
+            exact.get(&(bo, "EUR".to_string())),
+            Some(&accounting::exact_decimal(&BigDecimal::from(-20)))
+        );
+        assert_eq!(
+            exact.get(&(cleo, "USD".to_string())),
+            Some(&accounting::exact_decimal(&BigDecimal::from(12)))
+        );
+        let eur = accounting::payable_balances(&exact, "EUR");
+        assert_eq!(cents_of(&eur, ana), BigInt::from(2000));
+        assert_eq!(cents_of(&eur, bo), BigInt::from(-2000));
+        assert_eq!(cents_of(&eur, cleo), BigInt::from(0));
+        assert_eq!(sum_of(&eur), BigInt::from(0));
+        let usd = accounting::payable_balances(&exact, "USD");
+        assert_eq!(cents_of(&usd, ana), BigInt::from(-500));
+        assert_eq!(cents_of(&usd, bo), BigInt::from(-700));
+        assert_eq!(cents_of(&usd, cleo), BigInt::from(1200));
+        assert_eq!(sum_of(&usd), BigInt::from(0));
+
+        // (b) Proposed plans per currency: Bo→Ana 20.00 EUR and
+        // Ana→Cleo 5.00 USD + Bo→Cleo 7.00 USD, all proven.
+        core.process_event(Event::ProposeSettlementPlan);
+        let vm = core.view();
+        assert_eq!(vm.settlement_plans.len(), 2);
+        let eur_plan = vm
+            .settlement_plans
+            .iter()
+            .find(|plan| plan.currency == "EUR")
+            .expect("EUR plan");
+        assert!(eur_plan.proven);
+        assert_eq!(eur_plan.transfers.len(), 1);
+        assert_eq!(eur_plan.transfers[0].from, bo);
+        assert_eq!(eur_plan.transfers[0].to, ana);
+        assert_eq!(eur_plan.transfers[0].amount_cents, 2000);
+        assert_eq!(eur_plan.transfers[0].amount_text, "20.00");
+        let usd_plan = vm
+            .settlement_plans
+            .iter()
+            .find(|plan| plan.currency == "USD")
+            .expect("USD plan");
+        assert!(usd_plan.proven);
+        assert_eq!(usd_plan.transfers.len(), 2);
+        let mut transfers: Vec<(Uuid, Uuid, i64)> = usd_plan
+            .transfers
+            .iter()
+            .map(|transfer| (transfer.from, transfer.to, transfer.amount_cents))
+            .collect();
+        transfers.sort();
+        let mut expected = vec![(ana, cleo, 500), (bo, cleo, 700)];
+        expected.sort();
+        assert_eq!(transfers, expected);
+
+        // (c) Record Ana→Cleo 5.00 USD through the record-payment path.
+        open_settle(&core, ana, cleo, "USD", 500);
+        let persists = persist_effects(&core, Event::RecordSettlement);
+        assert_eq!(persists.len(), 1);
+        let settlement = &persists[0].model.settlements[0];
+        assert_eq!(settlement.from, ana);
+        assert_eq!(settlement.to, cleo);
+        assert_eq!(settlement.obligation_currency, "USD");
+        assert_eq!(settlement.obligation_amount, BigDecimal::from(5));
+
+        // USD balances after: Ana 0, Bo −7.00, Cleo +7.00 (still sum-zero).
+        let model = &persists[0].model;
+        let exact = accounting::exact_balances(group_id, &model.expenses, &model.settlements);
+        let usd = accounting::payable_balances(&exact, "USD");
+        assert_eq!(cents_of(&usd, ana), BigInt::from(0));
+        assert_eq!(cents_of(&usd, bo), BigInt::from(-700));
+        assert_eq!(cents_of(&usd, cleo), BigInt::from(700));
+        assert_eq!(sum_of(&usd), BigInt::from(0));
+
+        // A re-proposed USD plan shows only Bo→Cleo 7.00; the EUR plan is
+        // untouched.
+        core.process_event(Event::ProposeSettlementPlan);
+        let vm = core.view();
+        let usd_plan = vm
+            .settlement_plans
+            .iter()
+            .find(|plan| plan.currency == "USD")
+            .expect("USD plan");
+        assert!(usd_plan.proven);
+        assert_eq!(usd_plan.transfers.len(), 1);
+        assert_eq!(usd_plan.transfers[0].from, bo);
+        assert_eq!(usd_plan.transfers[0].to, cleo);
+        assert_eq!(usd_plan.transfers[0].amount_cents, 700);
+        assert_eq!(usd_plan.transfers[0].amount_text, "7.00");
+        let eur_plan = vm
+            .settlement_plans
+            .iter()
+            .find(|plan| plan.currency == "EUR")
+            .expect("EUR plan");
+        assert_eq!(eur_plan.transfers.len(), 1);
+        assert_eq!(eur_plan.transfers[0].from, bo);
+        assert_eq!(eur_plan.transfers[0].to, ana);
+        assert_eq!(eur_plan.transfers[0].amount_cents, 2000);
+    }
+
+    #[test]
+    fn recorded_payments_are_newest_first_group_filtered_with_historical_names() {
+        let core = core();
+        let mut history = setup_two_members_history(&core);
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        let group_id = core.view().groups[0].id;
+
+        // First payment: Bo pays Ana 6.00 EUR.
+        let created = add_expense(&core, "12");
+        history.extend(created.events.iter().cloned());
+        open_settle(&core, bo, ana, "EUR", 600);
+        let first = persist_effects(&core, Event::RecordSettlement).remove(0);
+        history.extend(first.events.iter().cloned());
+
+        // Second payment: another expense, then Bo pays Ana 2.00 EUR.
+        let created = add_expense(&core, "4");
+        history.extend(created.events.iter().cloned());
+        open_settle(&core, bo, ana, "EUR", 200);
+        let second = persist_effects(&core, Event::RecordSettlement).remove(0);
+        history.extend(second.events.iter().cloned());
+
+        // Rename Bo afterwards: the recorded rows must keep the historical
+        // name from each payment's own causal context.
+        for operation in persist_effects(
+            &core,
+            Event::RenameMember {
+                group_id,
+                member_id: bo,
+                new_display_name: "Robert".to_string(),
+            },
+        ) {
+            history.extend(operation.events.iter().cloned());
+        }
+
+        // A settlement from another group must not leak into this group's
+        // Recorded section.
+        history.push(EventEnvelope {
+            id: Uuid::new_v4(),
+            change_id: Uuid::new_v4(),
+            group_id: Uuid::new_v4(),
+            event_type: "settlement.recorded".into(),
+            payload: DomainEvent::SettlementRecorded {
+                settlement: Settlement::same_currency(
+                    Uuid::new_v4(),
+                    Uuid::new_v4(),
+                    bo,
+                    ana,
+                    bigdecimal::BigDecimal::from(99),
+                    "EUR".to_string(),
+                    Utc::now(),
+                ),
+            },
+            at: Utc::now(),
+            by: bo.to_string(),
+            previous: vec![],
+            basis: vec![],
+            corrects: None,
+        });
+
+        receive_history(&core, history);
+
+        let vm = core.view();
+        let group = vm.group.as_ref().unwrap();
+        // Newest first, group-filtered: only this group's two payments.
+        assert_eq!(group.recorded_payments.len(), 2);
+        let newest = &group.recorded_payments[0];
+        assert_eq!(newest.payer_name, "Bo");
+        assert_eq!(newest.receiver_name, "Ana");
+        assert_eq!(newest.amount_text, "2.00");
+        assert_eq!(newest.currency, "EUR");
+        assert_eq!(newest.accessible_label, "Bo paid Ana 2.00 EUR");
+        let oldest = &group.recorded_payments[1];
+        assert_eq!(oldest.amount_text, "6.00");
+        assert_eq!(oldest.accessible_label, "Bo paid Ana 6.00 EUR");
+        // Historical names: the current name is Robert, the rows keep Bo.
+        assert_eq!(
+            vm.members
+                .iter()
+                .find(|member| member.id == bo)
+                .unwrap()
+                .display_name,
+            "Robert"
+        );
+        // The same entries stay in the activity feed.
+        let settled: Vec<&ActivityVm> = group
+            .activity
+            .iter()
+            .filter(|row| row.verb == "settled")
+            .collect();
+        assert_eq!(settled.len(), 2);
     }
 
     #[test]
@@ -8097,37 +8631,18 @@ mod tests {
     fn reproposal_blocked_during_pending_save() {
         let core = setup_two_members();
         add_expense(&core, "12");
+        let bo = entity_id(&core, "Bo");
+        let ana = entity_id(&core, "Ana");
         core.process_event(Event::ProposeSettlementPlan);
-        let persists = raw_persist_effects(&core, Event::RecordSettlementPlan);
+        // A confirmed payment leaves its save unresolved.
+        open_settle(&core, bo, ana, "EUR", 600);
+        let persists = raw_persist_effects(&core, Event::RecordSettlement);
         assert_eq!(persists.len(), 1);
 
         // Try to repropose while the save is unresolved.
         let effects = core.process_event_raw(Event::ProposeSettlementPlan);
         // Should get a Notify effect, not a state change.
         assert!(effects.iter().any(|e| matches!(e, Effect::Notify(_))));
-        // Original plan should still be visible and unchanged.
-        assert_eq!(core.view().settlement_plans.len(), 1);
-    }
-
-    #[test]
-    fn plan_cleanup_on_ack_independent_of_draft_edit() {
-        let core = setup_two_members();
-        add_expense(&core, "12");
-        core.process_event(Event::ProposeSettlementPlan);
-        let persists = raw_persist_effects(&core, Event::RecordSettlementPlan);
-        assert_eq!(persists.len(), 1);
-
-        // Edit the manual settle draft while the plan save is pending.
-        // This bumps the settle revision, which should NOT prevent plan
-        // cleanup on ack.
-        core.process_event(Event::OpenSettle);
-        core.process_event(Event::SetSettleAmount("5".to_string()));
-
-        // Acknowledge the plan save.
-        core.process_event(save_succeeded(&core, &persists[0]));
-
-        // Plan must be cleared regardless of the draft edit.
-        assert!(core.view().settlement_plans.is_empty());
     }
 
     #[test]
@@ -8341,6 +8856,12 @@ mod tests {
         for field in ["currency", "datetime_text", "split_mode", "custom"] {
             draft.remove(field);
         }
+        // Sessions persisted before the record-payment sheet carry a settle
+        // draft without the obligation currency, open amount or group.
+        let settle = json["session"]["settle"].as_object_mut().unwrap();
+        for field in ["currency", "open_amount_cents", "group_id"] {
+            settle.remove(field);
+        }
         json["expenses"][0]
             .as_object_mut()
             .unwrap()
@@ -8353,6 +8874,11 @@ mod tests {
         assert!(restored.session.draft.datetime_text.is_empty());
         assert!(restored.session.draft.custom.is_empty());
         assert_eq!(restored.expenses[0].money.split_mode, SplitMode::Equal);
+        // The new settle-draft fields default; such a legacy draft cannot be
+        // confirmed (its group_id matches no current group).
+        assert!(restored.session.settle.currency.is_empty());
+        assert_eq!(restored.session.settle.open_amount_cents, 0);
+        assert_eq!(restored.session.settle.group_id, Uuid::nil());
     }
 
     #[test]
@@ -9157,10 +9683,7 @@ mod tests {
         let ana = entity_id(&core, "Ana");
         let bo = entity_id(&core, "Bo");
         add_expense(&core, "12");
-        core.process_event(Event::OpenSettle);
-        core.process_event(Event::SetSettleFrom(Some(bo)));
-        core.process_event(Event::SetSettleTo(Some(ana)));
-        core.process_event(Event::SetSettleAmount("6".into()));
+        open_settle(&core, bo, ana, "EUR", 600);
         core.process_event(Event::InjectTestDispute);
 
         let effects = core.process_event_raw(Event::RecordSettlement);
@@ -9376,10 +9899,7 @@ mod tests {
         assert_eq!(group.header.kind, HeaderKind::Neutral);
         assert_eq!(group.header.text, "Your balance is settled");
 
-        core.process_event(Event::OpenSettle);
-        core.process_event(Event::SetSettleFrom(Some(bo)));
-        core.process_event(Event::SetSettleTo(Some(ana)));
-        core.process_event(Event::SetSettleAmount("6".into()));
+        open_settle(&core, bo, ana, "EUR", 600);
         persist_effects(&core, Event::RecordSettlement);
         let group = core.view().group.unwrap();
         assert_eq!(group.header.kind, HeaderKind::AllSettled);
@@ -9560,12 +10080,17 @@ mod tests {
 
         core.process_event(Event::SetNewGroupName("Other".into()));
         core.process_event(Event::SetCreatorName("Ana".into()));
+        core.process_event(Event::StageNewPerson { name: "Bo".into() });
         core.process_event(Event::CreateGroup);
         let vm = core.view();
         assert!(vm.disputes.is_empty());
         assert!(!vm.group.as_ref().unwrap().disputed);
-        core.process_event(Event::OpenSettle);
-        assert_eq!(core.view().screen, Screen::Settle);
+        // The dispute in group A does not block opening a payment in group B.
+        let ana = entity_id(&core, "Ana");
+        let bo = entity_id(&core, "Bo");
+        open_settle(&core, bo, ana, "EUR", 600);
+        assert_eq!(core.view().error, None);
+        assert_eq!(core.view().settle.payer_name, "Bo");
 
         core.process_event(Event::SwitchGroup(group_a));
         core.process_event(Event::GroupLoaded {
@@ -9724,20 +10249,19 @@ mod tests {
         let ana = entity_id(&core, "Ana");
         let bo = entity_id(&core, "Bo");
         add_expense(&core, "12");
-        core.process_event(Event::OpenSettle);
-        core.process_event(Event::SetSettleFrom(Some(bo)));
-        core.process_event(Event::SetSettleTo(Some(ana)));
-        core.process_event(Event::SetSettleAmount("6".into()));
+        open_settle(&core, bo, ana, "EUR", 600);
         let operation = raw_persist_effects(&core, Event::RecordSettlement).remove(0);
-        assert_eq!(core.view().screen, Screen::Settle);
-        assert_eq!(core.view().settle.amount_text, "6");
+        // The sheet is shell-side: the core screen never leaves the group
+        // detail, and the draft values stay until the ack.
+        assert_eq!(core.view().screen, Screen::GroupDetail);
+        assert_eq!(core.view().settle.amount_text, "6.00");
 
         core.process_event(save_failed(&core, &operation));
         let vm = core.view();
-        assert_eq!(vm.screen, Screen::Settle);
-        assert_eq!(vm.settle.amount_text, "6");
-        assert_eq!(vm.settle.from, Some(bo));
-        assert_eq!(vm.settle.to, Some(ana));
+        assert_eq!(vm.screen, Screen::GroupDetail);
+        assert_eq!(vm.settle.amount_text, "6.00");
+        assert_eq!(vm.settle.payer_name, "Bo");
+        assert_eq!(vm.settle.receiver_name, "Ana");
         assert_eq!(vm.recovery_message.as_deref(), Some(SAVE_ERROR));
 
         let retry = raw_persist_effects(&core, Event::RetrySave);
@@ -9755,10 +10279,7 @@ mod tests {
         let ana = entity_id(&core, "Ana");
         let bo = entity_id(&core, "Bo");
         add_expense(&core, "12");
-        core.process_event(Event::OpenSettle);
-        core.process_event(Event::SetSettleFrom(Some(bo)));
-        core.process_event(Event::SetSettleTo(Some(ana)));
-        core.process_event(Event::SetSettleAmount("6".into()));
+        open_settle(&core, bo, ana, "EUR", 600);
         let operation = raw_persist_effects(&core, Event::RecordSettlement).remove(0);
         core.process_event(save_failed(&core, &operation));
         core.process_event(Event::SetSettleAmount("5".into()));
@@ -9766,7 +10287,9 @@ mod tests {
         core.process_event(save_succeeded(&core, &operation));
         let vm = core.view();
         assert_eq!(vm.error, None);
-        assert_eq!(vm.screen, Screen::Settle);
+        // The newer input survives the stale ack; the shell-side sheet keeps
+        // its state (no core screen navigation either way).
+        assert_eq!(vm.screen, Screen::GroupDetail);
         assert_eq!(vm.settle.amount_text, "5");
     }
 
@@ -9917,11 +10440,18 @@ mod tests {
         let ana = entity_id(&core, "Ana");
         let bo = entity_id(&core, "Bo");
         add_expense(&core, "12");
-        core.process_event(Event::OpenSettle);
-        core.process_event(Event::SetSettleFrom(Some(bo)));
-        core.process_event(Event::SetSettleTo(Some(ana)));
+        open_settle(&core, bo, ana, "EUR", 600);
         core.process_event(Event::SetSettleAmount("0.001".into()));
 
+        // The live input check already flags the sub-cent amount…
+        let vm = core.view();
+        assert_eq!(vm.settle.amount_text, "0.001");
+        assert_eq!(
+            vm.settle.error.as_deref(),
+            Some("The amount must be a whole number of EUR cents.")
+        );
+
+        // …and confirmation re-validates and refuses to persist.
         let effects = core.process_event_raw(Event::RecordSettlement);
         assert!(
             !effects
@@ -9929,7 +10459,6 @@ mod tests {
                 .any(|effect| matches!(effect, Effect::Persist(_)))
         );
         let vm = core.view();
-        assert_eq!(vm.screen, Screen::Settle);
         assert_eq!(vm.settle.amount_text, "0.001");
         assert_eq!(
             vm.settle.error.as_deref(),

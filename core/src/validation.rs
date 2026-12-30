@@ -54,9 +54,20 @@ pub(crate) fn is_whole_payment_unit(amount: &BigDecimal) -> bool {
     cents.denom() == &BigInt::from(1)
 }
 
-fn payment_unit_error(currency: &str) -> String {
+pub(crate) fn payment_unit_error(currency: &str) -> String {
     // Interim copy choice for the whole-cent rule in docs/spec/accounting.md.
     format!("The amount must be a whole number of {currency} cents.")
+}
+
+/// Parse user amount input as an exact decimal, accepting both comma and
+/// period decimal separators, normalized to the canonical decimal form
+/// (§12): "12,50" and "12.50" both parse to the canonical "12.5".
+/// Thousands separators are not supported. Returns None when malformed.
+pub(crate) fn parse_amount_input(text: &str) -> Option<BigDecimal> {
+    let normalized = text.trim().replace(',', ".");
+    BigDecimal::from_str(&normalized)
+        .ok()
+        .map(|amount| amount.normalized())
 }
 
 /// Validate a home currency choice against the allowed list
@@ -715,23 +726,27 @@ pub fn build_expense(
     })
 }
 
-/// Validate a settlement: payer and receiver are distinct, active members of
-/// the group, and the amount is a positive decimal in the group's currency
-/// (same-currency rate-one entry in this milestone — no FX input yet).
-pub fn validate_settlement(
+/// Validate a settlement payment in an explicit obligation currency: payer
+/// and receiver are distinct, active members of the group, the currency is
+/// supported, and the amount is a positive whole payment unit. The currency
+/// is NOT derived from the group's home currency — a payment settles the
+/// obligation in the currency it names (original currencies only, same-
+/// currency rate-one entry — no FX input in this milestone).
+pub fn validate_settlement_in_currency(
     model: &Model,
     group_id: Uuid,
     from: Uuid,
     to: Uuid,
     amount_text: &str,
+    currency: &str,
 ) -> Result<(BigDecimal, String), String> {
     validate_settlement_parties(model, group_id, from, to)?;
-    let currency = group_currency(model, group_id);
-    let amount = BigDecimal::from_str(amount_text.trim())
-        .map_err(|_| format!("The amount must be a positive number in {currency}."))?
-        // User input is normalized to the canonical decimal form (§12):
-        // "12.50" is stored and emitted as "12.5".
-        .normalized();
+    let currency = currency.trim();
+    if !SUPPORTED_CURRENCIES.contains(&currency) {
+        return Err(format!("Unsupported currency '{currency}'"));
+    }
+    let amount = parse_amount_input(amount_text)
+        .ok_or_else(|| format!("The amount must be a positive number in {currency}."))?;
     if amount <= 0 {
         return Err(format!(
             "The amount must be a positive number in {currency}."
@@ -741,12 +756,12 @@ pub fn validate_settlement(
         return Err("The amount is too large.".to_string());
     }
     if !is_whole_payment_unit(&amount) {
-        return Err(payment_unit_error(&currency));
+        return Err(payment_unit_error(currency));
     }
-    Ok((amount, currency))
+    Ok((amount, currency.to_string()))
 }
 
-fn validate_settlement_parties(
+pub(crate) fn validate_settlement_parties(
     model: &Model,
     group_id: Uuid,
     from: Uuid,
@@ -773,9 +788,9 @@ fn validate_settlement_parties(
 }
 
 /// Validate a single transfer from a computed settlement plan. Same rules as
-/// `validate_settlement` but takes pre-parsed values instead of text input.
-/// Used by batch plan recording to ensure every transfer meets the same
-/// membership, removed-member, and amount-limit rules as manual entry.
+/// `validate_settlement_in_currency` but takes pre-parsed values instead of
+/// text input. Used when proposing plans to ensure every transfer meets the
+/// same membership, removed-member, and amount-limit rules as manual entry.
 pub fn validate_plan_transfer(
     model: &Model,
     group_id: Uuid,
@@ -1074,10 +1089,28 @@ mod tests {
     #[test]
     fn settlement_input_normalizes_to_the_canonical_form() {
         let (model, ana, bo, group_id) = model_with_group();
+        // Both decimal separators are accepted and normalize to the
+        // canonical form (§12): "12,50" and "12.50" both emit "12.5".
+        for text in ["12.50", "12,50"] {
+            let (amount, currency) =
+                validate_settlement_in_currency(&model, group_id, ana, bo, text, "EUR")
+                    .expect("valid settlement");
+            assert_eq!(currency, "EUR");
+            assert_eq!(amount.to_string(), "12.5");
+        }
+        // The explicit currency is honored, not derived from the group.
         let (amount, currency) =
-            validate_settlement(&model, group_id, ana, bo, "12.50").expect("valid settlement");
-        assert_eq!(currency, "EUR");
+            validate_settlement_in_currency(&model, group_id, ana, bo, "12.50", "USD")
+                .expect("valid USD settlement in an EUR-home group");
+        assert_eq!(currency, "USD");
         assert_eq!(amount.to_string(), "12.5");
+        // Unsupported currencies and sub-cent amounts are rejected.
+        assert!(
+            validate_settlement_in_currency(&model, group_id, ana, bo, "12.50", "THB").is_err()
+        );
+        assert!(
+            validate_settlement_in_currency(&model, group_id, ana, bo, "0.001", "EUR").is_err()
+        );
         // The normalized value emits canonically on the wire.
         let settlement = crate::domain::Settlement::same_currency(
             Uuid::new_v4(),
