@@ -37,7 +37,12 @@ frontends say the same thing.
 | Editor buttons | Save · Delete expense (edit mode only) |
 | Editor fields | `Amount in {CURRENCY}` · Description (no currency or time inputs in the shipped editor) |
 | Split sentence | `Paid by {payer ▾}` and `and split {equally \| custom ›}` (two phrases; both advanced choices read "custom") |
-| Sheet titles | Choose payer · Groups · Settle up · Add member |
+| Sheet titles | Choose payer · Groups · Record payment · Add member |
+| Balances tab sections | `Member balances` · `Who owes whom` · `Recorded` |
+| Who owes whom empty | `All settled` — `Nobody in {group} owes anything.` |
+| Transfer row (a11y name) | `Record payment: {direction} {amount} {currency}` (core `PlannedTransferVm.accessible_label`) |
+| Record payment sheet | `Amount paid` · `of {amount} open` · `{amount} remaining` · `This updates the group balance. No money is sent.` · confirm button `Record payment` |
+| Recorded row (a11y name) | `{payer} paid {receiver} {amount} {currency}` (core `RecordedPaymentVm.accessible_label`) |
 | Split screen tabs | Equally · Custom |
 | Split switch (Custom tab only) | `Split leftover equally` |
 | Share helper (equal) | `Select who shares this expense.` |

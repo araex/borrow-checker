@@ -21,8 +21,9 @@ Dark theme only in v1.
 The shipped Slint UI has no bottom nav. Its pages (`page_for_screen` in
 slint/src/lib.rs) are: onboarding, backend-setup, home (group detail),
 group-new, group-settings, editor, and review (conflict review). The core
-states Groups/Me/Settle/Friends/Activity remain headless — they have no
-product UI. Settle-up is implemented as a sheet on home, not a page.
+states Groups/Me/Friends/Activity remain headless — they have no
+product UI. Recording a payment is implemented as a sheet on home, not a
+page.
 
 ```mermaid
 flowchart LR
@@ -32,13 +33,13 @@ flowchart LR
     Home --> GroupSettings["Group settings"]
     Home --> Editor["Add / edit expense"]
     Home --> Review["Conflict review"]
-    Home --> Settle["Settle up (sheet)"]
 ```
 
 The home header picks the group (user-flows Flow 5): a "Choose group" button
 opens the Groups sheet. Bottom sheets (slint/ui/app.slint `BottomSheet`
 kinds): payer, mode, ledger (the group chooser, titled "Groups"), member,
-add-member, and settle ("Settle up", with a "Record payments" button). The
+add-member, and record-payment ("Record payment", opened from a transfer row
+in the Balances tab). The
 editor has no currency or time inputs (Flow 4): the core has
 `SetDraftCurrency`/`SetDraftDatetime` events without UI, and EUR is the only
 supported currency (core/src/validation.rs `SUPPORTED_CURRENCIES`).
@@ -58,7 +59,7 @@ sign), and tabs Expenses / Balances / Activity.
 | Unsynced changes | Attention dot on the sync button (count in its accessibility label); "Pending" tag on history rows |
 | Sync in progress | The sync button's arrow spins while the sync is computing |
 | Error | Banner with the message; dismissible; screen still works |
-| Dispute open | Header shows "balances hidden" note instead of the amount; banner above the list; Balances tab shows a warning card with Review conflict. Other groups still work; settle-up is blocked for this group |
+| Dispute open | Header shows "balances hidden" note instead of the amount; banner above the list; Balances tab shows a warning card with Review conflict. Other groups still work; recording payments is blocked for this group |
 | All settled | "All settled" |
 
 - **Expenses:** flat rows separated by a single 1 px rule (no cards, no
@@ -69,8 +70,21 @@ sign), and tabs Expenses / Balances / Activity.
   conversion adds "Tracked as 95.20 EUR" below the payer line. Tap a row to
   edit it. Empty: "No expenses yet. Tap + to add one." (or just
   "No expenses yet." when the group has no participants yet).
-- **Balances:** one row per person, signed amount.
-- **Activity:** "Ana added Lunch, 12.00 EUR", newest first.
+- **Balances:** three sections in one scrolling tab (the tabs are the only
+  view switchers). "Member balances": one flat row per person (avatar, name,
+  signed per-currency amounts — side by side where they fit, stacked on
+  narrow windows — and the estimated home-currency total when daily rates
+  are cached). "Who owes whom": the proposed open transfers, one tappable
+  row each (avatar, direction copy such as "Bo owes you", amount with its
+  currency code, chevron); tapping a row opens the record-payment sheet for
+  that obligation. Per-currency plan errors render under the section and
+  never hide valid rows; when a proposal ran and found nothing, an
+  "All settled" empty state shows "Nobody in {group} owes anything."
+  "Recorded": the group's recorded payments, newest first, hidden entirely
+  when empty. Selecting the tab proposes the plan (`ProposeSettlementPlan`);
+  the shell re-proposes after events that clear it while the tab is active.
+- **Activity:** "Ana added Lunch, 12.00 EUR", newest first (recorded
+  payments remain here too).
 - One + button bottom-right opens the editor.
 
 ### Add / edit expense

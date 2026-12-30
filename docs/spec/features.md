@@ -39,13 +39,15 @@ Group member count is unrestricted; the solver caps nonzero payable balances
 at 32 per currency (see below).
 
 > **Implementation status (2026-12):** Core solver, Crux events and Slint UI
-> wiring are implemented: the shell pushes `settlement_plans` into the UI
-> (`slint/src/lib.rs`) and wires the settle sheet's callbacks to
-> `ProposeSettlementPlan`, `RecordSettlementPlan`, and `DismissSettlementPlan`
-> events with plan data in the ViewModel. The 32-balance cap is enforced by the
+> wiring are implemented: selecting the Balances tab proposes the plan
+> (`ProposeSettlementPlan`), the shell pushes `settlement_plans` into the
+> tab's "Who owes whom" section (`slint/src/lib.rs`), and tapping a transfer
+> row opens the single-payment record-payment sheet (`OpenSettle` /
+> `SetSettleAmount` / `RecordSettlement` / `DismissSettle`) bound to that one
+> obligation in its original currency. The 32-balance cap is enforced by the
 > solver (`MAX_MEMBERS` in `core/src/settlement.rs`, surfaced as
-> `PlanError::TooManyMembers`) and shown as a per-currency error in the settle
-> sheet. The table below describes target UX.
+> `PlanError::TooManyMembers`) and shown as a per-currency error under the
+> section. The table below describes target UX.
 
 | People | Action (target UX) |
 |---|---|

@@ -1,0 +1,157 @@
+{
+  "page": "home",
+  "has-group": true,
+  "group-title": "Lisbon",
+  "participant-names": "Ana · Bo · Cleo",
+  "selected-entity-name": "Ana",
+  "participants": [
+    {
+      "id": "20000000-0000-0000-0000-000000000001",
+      "name": "Ana",
+      "initial": "A",
+      "color_index": 0
+    },
+    {
+      "id": "20000000-0000-0000-0000-000000000002",
+      "name": "Bo",
+      "initial": "B",
+      "color_index": 1
+    },
+    {
+      "id": "20000000-0000-0000-0000-000000000003",
+      "name": "Cleo",
+      "initial": "C",
+      "color_index": 2
+    }
+  ],
+  "ledgers": [
+    {
+      "id": "10000000-0000-0000-0000-000000000001",
+      "name": "Lisbon",
+      "current": true
+    }
+  ],
+  "balance-amount": "You are owed 20.00 EUR",
+  "balance-direction": 1,
+  "balance-lines": [
+    {
+      "text": "You are owed 20.00 EUR",
+      "direction": 1
+    },
+    {
+      "text": "You owe 5.00 USD",
+      "direction": -1
+    }
+  ],
+  "pending": 0,
+  "debug": false,
+  "expenses": [],
+  "balances": [
+    {
+      "person": "You (Ana)",
+      "initial": "A",
+      "color_index": 0,
+      "amounts": [
+        {
+          "amount": "+20.00 EUR",
+          "direction": 1
+        },
+        {
+          "amount": "-5.00 USD",
+          "direction": -1
+        }
+      ]
+    },
+    {
+      "person": "Bo",
+      "initial": "B",
+      "color_index": 1,
+      "amounts": [
+        {
+          "amount": "-20.00 EUR",
+          "direction": -1
+        },
+        {
+          "amount": "-7.00 USD",
+          "direction": -1
+        }
+      ]
+    },
+    {
+      "person": "Cleo",
+      "initial": "C",
+      "color_index": 2,
+      "amounts": [
+        {
+          "amount": "+12.00 USD",
+          "direction": 1
+        }
+      ]
+    }
+  ],
+  "tab": 1,
+  "settlement-plan-requested": true,
+  "has-settlement-plan": true,
+  "transfers": [
+    {
+      "from_id": "20000000-0000-0000-0000-000000000002",
+      "to_id": "20000000-0000-0000-0000-000000000001",
+      "amount_cents": 2000,
+      "from_name": "Bo",
+      "to_name": "Ana",
+      "direction_text": "Bo owes you",
+      "amount_text": "20.00",
+      "direction": 1,
+      "avatar_initial": "B",
+      "avatar_color_index": 1,
+      "accessible_label": "Record payment: Bo owes you 20.00 EUR",
+      "currency": "EUR"
+    },
+    {
+      "from_id": "20000000-0000-0000-0000-000000000001",
+      "to_id": "20000000-0000-0000-0000-000000000003",
+      "amount_cents": 500,
+      "from_name": "Ana",
+      "to_name": "Cleo",
+      "direction_text": "You owe Cleo",
+      "amount_text": "5.00",
+      "direction": -1,
+      "avatar_initial": "C",
+      "avatar_color_index": 2,
+      "accessible_label": "Record payment: You owe Cleo 5.00 USD",
+      "currency": "USD"
+    },
+    {
+      "from_id": "20000000-0000-0000-0000-000000000002",
+      "to_id": "20000000-0000-0000-0000-000000000003",
+      "amount_cents": 700,
+      "from_name": "Bo",
+      "to_name": "Cleo",
+      "direction_text": "Bo owes Cleo",
+      "amount_text": "7.00",
+      "direction": 0,
+      "avatar_initial": "B",
+      "avatar_color_index": 1,
+      "accessible_label": "Record payment: Bo owes Cleo 7.00 USD",
+      "currency": "USD"
+    }
+  ],
+  "recorded": [],
+  "history": [],
+  "sheet": "record-payment",
+  "sheet-opener": "transfer-1",
+  "record-payment": {
+    "payer_name": "Ana",
+    "payer_initial": "A",
+    "payer_color_index": 0,
+    "receiver_name": "Cleo",
+    "receiver_initial": "C",
+    "receiver_color_index": 2,
+    "direction_text": "You owe Cleo",
+    "amount_input": "2.00",
+    "currency": "USD",
+    "open_amount_text": "5.00 USD",
+    "remaining_text": "3.00 USD remaining",
+    "error_text": ""
+  }
+}

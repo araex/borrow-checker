@@ -236,28 +236,42 @@ sequenceDiagram
 
 ---
 
-## Flow 7 — Settle up
+## Flow 7 — Record a payment
 
-1. Open **Settle** in a group (the settle sheet) to find the
-   [fewest payments](features.md#settlement-optimization)
-   per currency (`ProposeSettlementPlan`). Resolve any disputed expenses first.
-   **Target, not implemented:** settle all in one currency (default: the group's
-   home currency) — [settle-all payments](accounting.md#settle-all-payments).
-2. Choose all or part of a debt in that currency. Payment-time conversion remains
-   target behavior (settle-all above); expense-time conversion is implemented
-   ([converted expenses](accounting.md#converted-expenses)). Choosing part of a
-   debt manually (`SetSettleFrom`/`SetSettleTo`/`SetSettleAmount` + `RecordSettlement`)
-   exists in the core but has no shipped UI; the settle sheet is plan-based.
-3. Confirm payment. Recheck for disputes and refresh if one appeared. Otherwise
-   validate the [settlement](domain-model.md#settlement), save `settlement.recorded`
-   and update balances. Invalid payments leave the group unchanged.
+1. Open the **Balances** tab in a group: selecting it proposes the
+   [fewest payments](features.md#settlement-optimization) per currency
+   (`ProposeSettlementPlan`), rendered in the "Who owes whom" section.
+   Resolve any disputed expenses first — a conflict blocks the proposal and
+   hides all balance content. **Target, not implemented:** settle all in one
+   currency (default: the group's home currency) — [settle-all
+   payments](accounting.md#settle-all-payments).
+2. Tap one transfer row to open the **Record payment** sheet for that exact
+   obligation (`OpenSettle`): parties and the obligation currency are fixed,
+   and the amount is prefilled with the full open amount. Edit the amount to
+   pay all or part of the debt in that currency (`SetSettleAmount`, validated
+   live: positive, whole payment unit, never more than the open amount).
+   Payment-time conversion remains target behavior (settle-all above);
+   expense-time conversion is implemented
+   ([converted expenses](accounting.md#converted-expenses)).
+3. Confirm with "Record payment" (`RecordSettlement`). Core rechecks for
+   disputes, the current group, the actor, the parties, and staleness (the
+   open obligation is recomputed from live balances and must equal the
+   amount captured at open; on mismatch the plans are cleared so the shell
+   re-proposes). Otherwise it validates the
+   [settlement](domain-model.md#settlement), saves `settlement.recorded`
+   and updates balances. Invalid payments leave the group unchanged. The
+   save is ack-gated like the expense editor: on success the draft and plans
+   clear and the sheet closes; on failure the draft persists for Retry save.
+   Back/Close/scrim dismisses without saving (`DismissSettle`: the draft is
+   discarded, the proposed plans stay for the tab).
 
-In the shipped UI, "Record payments" (`RecordSettlementPlan`) persists every
-transfer in the proposed plan as Settlement records in one atomic batch. If a
-currency has more than 32 nonzero payable balances, the plan fails with a
-per-currency error shown in the settle sheet (core/src/settlement.rs
-`MAX_MEMBERS` = 32, `PlanError::TooManyMembers`); there is no "warn about
-search time" prompt.
+In the shipped UI, each confirm persists ONE payment as a same-currency
+rate-1 Settlement record in the obligation currency — there is no bulk
+"Record payments" batch anymore. If a currency has more than 32 nonzero
+payable balances, its plan fails with a per-currency error shown under the
+"Who owes whom" section (core/src/settlement.rs `MAX_MEMBERS` = 32,
+`PlanError::TooManyMembers`); other currencies' rows still render, and there
+is no "warn about search time" prompt.
 
 <details>
 <summary>Sequence diagram</summary>
@@ -268,24 +282,29 @@ sequenceDiagram
     participant UI as App UI
     participant C as Core
     participant B as Backend
-    U->>UI: open Settle
+    U->>UI: open the Balances tab
     break known expense conflict
         UI-->>U: direct to conflict review
     end
     UI->>C: ProposeSettlementPlan
-    break more than 32 nonzero balances in a currency, stale or cancelled
-        C-->>UI: per-currency error in the settle sheet; balances retained
+    break more than 32 nonzero balances in a currency
+        C-->>UI: per-currency error under Who owes whom; other rows retained
     end
     C->>C: find fewest transfers
-    C-->>UI: render proposed payments
-    U->>UI: confirm payments
-    UI->>C: RecordSettlementPlan (all transfers, one atomic batch)
-    break conflict appeared
-        C-->>UI: refresh and request conflict review
+    C-->>UI: render proposed transfers
+    U->>UI: tap a transfer row
+    UI->>C: OpenSettle (parties, currency, open amount fixed)
+    C-->>UI: render the record-payment sheet, prefilled in full
+    U->>UI: edit the amount
+    UI->>C: SetSettleAmount (live validation, remaining recomputed)
+    U->>UI: confirm "Record payment"
+    UI->>C: RecordSettlement (one payment)
+    break conflict appeared or the obligation changed
+        C-->>UI: error in the sheet; plans cleared for re-proposal
     end
     C->>B: persist change and history
     B-->>C: saved locally
-    C-->>UI: render updated balances
+    C-->>UI: ack clears draft + plans, sheet closes, balances update
 ```
 
 Target (not implemented): pay in another currency — `fetch_fx_rates`, show

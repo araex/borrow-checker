@@ -352,14 +352,56 @@ fn seeded_expenses_render_through_the_real_ui() {
         "your-share line shows the payer's share: {l2:?}"
     );
 
-    // --- Step 3: Balances tab renders both sides ---
+    // --- Step 3: Balances tab renders both sides, in sections ---
     click_button(&app, "Balances");
     assert_eq!(app.get_tab(), 1);
+    // Tall window: the a11y tree only exposes rows inside the viewport.
+    app.window()
+        .set_size(slint::LogicalSize::new(420.0, 1600.0));
     let l3 = dump(&app, "3-balances");
     assert!(
         l3.iter().any(|l| l == &format!("+{owed1}"))
             && l3.iter().any(|l| l == &format!("-{owed1}")),
         "balances tab renders both sides of the seeded split: {l3:?}"
+    );
+    assert!(
+        l3.iter().any(|l| l == "Member balances") && l3.iter().any(|l| l == "Who owes whom"),
+        "balances tab shows the Member balances and Who owes whom sections: {l3:?}"
+    );
+    // Selecting the tab proposed a plan through the wired callback: one
+    // transfer, the other member owes the viewer.
+    let transfer_label = format!("Record payment: {} owes you {owed1}", members1[1]);
+    assert!(
+        l3.iter().any(|l| l == &transfer_label),
+        "who-owes-whom lists the proposed transfer: {l3:?}"
+    );
+
+    // --- Step 3b: record the payment end-to-end through the sheet ---
+    click_button(&app, &transfer_label);
+    assert_eq!(app.get_sheet().as_str(), "record-payment");
+    // The draft is prefilled with the full open amount, parties fixed.
+    let number_only = owed1.trim_end_matches(" EUR");
+    assert_eq!(app.get_settle_amount_text(), number_only);
+    assert_eq!(app.get_settle_payer_name(), members1[1]);
+    assert_eq!(app.get_settle_receiver_name(), members1[0]);
+    let l3b = dump(&app, "3b-record-payment-sheet");
+    assert!(
+        l3b.iter()
+            .any(|l| l == "This updates the group balance. No money is sent."),
+        "the sheet shows the no-money-sent disclaimer: {l3b:?}"
+    );
+    click_button(&app, "Record payment");
+    assert_eq!(app.get_sheet().as_str(), "", "the ack closed the sheet");
+    let l3c = dump(&app, "3c-after-payment");
+    assert!(
+        l3c.iter()
+            .any(|l| l == &format!("{} paid {} {owed1}", members1[1], members1[0])),
+        "the Recorded section lists the payment: {l3c:?}"
+    );
+    assert!(
+        l3c.iter()
+            .any(|l| l == &format!("Nobody in {current_name} owes anything.")),
+        "the re-proposed plan is all-settled: {l3c:?}"
     );
 
     // --- Step 4: Activity tab renders the seeded history ---

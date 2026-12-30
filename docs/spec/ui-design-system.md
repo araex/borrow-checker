@@ -98,8 +98,8 @@ One sheet at a time. Tap the scrim, press Back, or navigate away to close.
 Content scrolls and respects safe areas including the keyboard. Closing
 returns focus to the control that opened the sheet. Sheet kinds
 (slint/ui/app.slint `BottomSheet`): "Choose payer", "Groups" (the group
-chooser, kind `ledger`), member details, "Add member", and "Settle up"
-(with "Record payments").
+chooser, kind `ledger`), member details, "Add member", and "Record payment"
+(opened from a Balances-tab transfer row).
 
 ### Split screen
 

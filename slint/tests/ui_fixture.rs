@@ -14,8 +14,8 @@ use borrowchecker_core::domain::{Screen, SplitMode};
 use borrowchecker_core::{ChoiceVm, DisputeVm, Event, HeaderKind, Model, SaveState};
 use borrowchecker_slint::testing;
 use borrowchecker_slint::{
-    AppWindow, DisputeItem, FormContext, HeaderLineItem, SettlementTransferItem, SharedCore,
-    SharedStorage, SplitRowItem,
+    AppWindow, DisputeItem, FormContext, HeaderLineItem, RecordedPaymentItem,
+    SettlementPlanErrorItem, SharedCore, SharedStorage, SplitRowItem,
 };
 use fixture_support::{fixture, model};
 use i_slint_backend_testing::{AccessibleRole, ElementHandle, ElementQuery};
@@ -158,6 +158,9 @@ fn home_fx_balances_show_one_entry_per_person_with_estimated_totals() {
     let app = fixture("home_fx.json");
     click(&button(&app, "Balances"));
     assert_eq!(app.get_tab(), 1);
+    // The Balances tab is organized in sections.
+    assert_label(&app, "Member balances");
+    assert_label(&app, "Who owes whom");
     // One entry per person, listing every non-zero currency...
     assert_label(&app, "Ana");
     assert_label(&app, "+47.60 EUR");
@@ -189,6 +192,8 @@ fn home_fixture_tabs_sync_ledger_and_debug_hook() {
     click(&button(&app, "Balances"));
     assert_eq!(app.get_tab(), 1);
     assert_label(&app, "-6.00 EUR");
+    assert_label(&app, "Member balances");
+    assert_label(&app, "Who owes whom");
     click(&button(&app, "Activity"));
     assert_eq!(app.get_tab(), 2);
     assert_label(&app, "Ana added Lunch, 12.00 EUR");
@@ -1032,9 +1037,6 @@ fn toast_is_below_navigation_and_hidden_during_sheets() {
 fn group_chooser_is_content_sized_and_clears_sync() {
     i_slint_backend_testing::init_no_event_loop();
     let app = fixture("home.json");
-    // Hide the settle-up action so the app bar keeps the three trailing
-    // buttons (sync, storage, debug) this test's geometry is written for.
-    app.set_has_group(false);
     app.set_group_title("Lisbon 2026".into());
     let chooser = |app: &AppWindow| button(app, "Choose group: Home group");
     let sync_left = button(&app, "Sync").absolute_position().x;
@@ -1069,86 +1071,399 @@ fn group_chooser_is_content_sized_and_clears_sync() {
 }
 
 #[test]
-fn settle_up_action_is_shown_for_a_group_and_fires() {
+fn balances_tab_selection_fires_tab_selected_and_settle_up_action_is_gone() {
     i_slint_backend_testing::init_no_event_loop();
     let app = fixture("home.json");
-    let settles = counter();
-    app.on_settle_clicked(bump(&settles));
-    click(&button(&app, "Settle up"));
-    assert_eq!(settles.get(), 1);
-    assert_eq!(app.get_last_event(), "settle_up");
-    // The icon opens the settlement confirm sheet.
-    assert_eq!(app.get_sheet(), "settle");
-
-    // No group loaded: the settle-up action is not offered.
-    let app = fixture("home_empty.json");
+    let tabs = Rc::new(RefCell::new(Vec::new()));
+    let tabs_clone = tabs.clone();
+    app.on_tab_selected(move |index| tabs_clone.borrow_mut().push(index));
+    click(&button(&app, "Balances"));
+    assert_eq!(app.get_tab(), 1);
+    assert_eq!(
+        &*tabs.borrow(),
+        &[1],
+        "selecting the tab fires tab-selected"
+    );
+    // The Σ "Settle up" app-bar action is removed: the Balances tab itself
+    // proposes the plan (covered by the shell tests).
     assert!(
         ElementHandle::find_by_accessible_label(&app, "Settle up")
             .next()
             .is_none(),
-        "settle-up action must be hidden without a group"
+        "the settle-up action must not exist anymore"
     );
 }
 
 #[test]
-fn settle_sheet_lists_transfers_and_confirms_or_dismisses() {
+fn balances_tab_shows_member_balances_and_who_owes_whom_sections() {
     i_slint_backend_testing::init_no_event_loop();
-    let app = fixture("home.json");
+    let app = fixture("balances_settlement.json");
+    // Tall window: the a11y tree only exposes rows inside the viewport.
+    app.window()
+        .set_size(slint::LogicalSize::new(420.0, 1600.0));
+    assert_eq!(app.get_tab(), 1);
+    // Section headings.
+    assert_label(&app, "Member balances");
+    assert_label(&app, "Who owes whom");
+    // Member balances rows (flat list, per-person currency amounts).
+    assert_label(&app, "You (Ana)");
+    assert_label(&app, "+20.00 EUR");
+    assert_label(&app, "-5.00 USD");
+    assert_label(&app, "Bo");
+    assert_label(&app, "-20.00 EUR");
+    assert_label(&app, "-7.00 USD");
+    assert_label(&app, "Cleo");
+    assert_label(&app, "+12.00 USD");
+    // Open transfer rows carry core's accessible labels.
+    assert_label(&app, "Record payment: Bo owes you 20.00 EUR");
+    assert_label(&app, "Record payment: You owe Cleo 5.00 USD");
+    assert_label(&app, "Record payment: Bo owes Cleo 7.00 USD");
+    // The Recorded section is hidden entirely while the list is empty.
+    assert!(
+        ElementHandle::find_by_accessible_label(&app, "Recorded")
+            .next()
+            .is_none(),
+        "the Recorded section must be hidden when empty"
+    );
+}
+
+#[test]
+fn transfer_row_tap_opens_record_payment_sheet_with_stable_ids() {
+    i_slint_backend_testing::init_no_event_loop();
+    let app = fixture("balances_settlement.json");
+    let opened = Rc::new(RefCell::new(Vec::new()));
+    let opened_clone = opened.clone();
+    app.on_transfer_clicked(move |from_id, to_id, amount_cents, currency| {
+        opened_clone.borrow_mut().push((
+            from_id.to_string(),
+            to_id.to_string(),
+            amount_cents.to_string(),
+            currency.to_string(),
+        ));
+    });
+    click(&button(&app, "Record payment: You owe Cleo 5.00 USD"));
+    assert_eq!(app.get_last_event(), "open_record_payment");
+    assert_eq!(app.get_sheet(), "record-payment");
+    assert_eq!(app.get_sheet_opener(), "transfer-1");
+    // The callback carries the stable ids and raw cents (as a string: core
+    // amounts are i64 and exceed Slint's i32 int), never names or positions.
+    assert_eq!(
+        &*opened.borrow(),
+        &[(
+            "20000000-0000-0000-0000-000000000001".to_string(),
+            "20000000-0000-0000-0000-000000000003".to_string(),
+            "500".to_string(),
+            "USD".to_string()
+        )]
+    );
+}
+
+#[test]
+fn fixture_transfers_accept_numeric_amount_cents() {
+    i_slint_backend_testing::init_no_event_loop();
+    // record_payment_sheet.json deliberately keeps numeric amount_cents (while
+    // balances_settlement.json uses the canonical string form): the fixture
+    // mapper must accept either and format a number without decimals.
+    let app = fixture("record_payment_sheet.json");
+    let transfers = app.get_settlement_transfers();
+    assert_eq!(transfers.row_count(), 3);
+    assert_eq!(transfers.row_data(0).unwrap().amount_cents, "2000");
+    assert_eq!(transfers.row_data(1).unwrap().amount_cents, "500");
+    assert_eq!(transfers.row_data(2).unwrap().amount_cents, "700");
+}
+
+#[test]
+fn balances_tab_shows_all_settled_state_when_no_transfers() {
+    i_slint_backend_testing::init_no_event_loop();
+    let app = fixture("balances_settlement.json");
+    app.set_settlement_transfers(ModelRc::new(VecModel::from(vec![])));
+    app.set_has_settlement_plan(false);
     app.set_settlement_plan_requested(true);
-    app.set_has_settlement_plan(true);
-    app.set_settlement_plan_proven(true);
-    app.set_settlement_transfers(ModelRc::new(VecModel::from(vec![
-        SettlementTransferItem {
-            from_name: "Bo".into(),
-            to_name: "Ana".into(),
-            amount_text: "6.00".into(),
-            currency: "EUR".into(),
-            accessible_label: "Bo pays Ana 6.00 EUR".into(),
+    assert_label(&app, "All settled");
+    assert_label(&app, "Nobody in Lisbon owes anything.");
+    // Member balances above stay visible.
+    assert_label(&app, "Member balances");
+    assert_label(&app, "You (Ana)");
+
+    // While a proposal is not yet requested (dispatch in flight), no empty
+    // state and no spinner copy shows.
+    app.set_settlement_plan_requested(false);
+    assert!(
+        ElementHandle::find_by_accessible_label(&app, "Nobody in Lisbon owes anything.")
+            .next()
+            .is_none(),
+        "no all-settled copy before a proposal was requested"
+    );
+}
+
+#[test]
+fn balances_tab_shows_plan_errors_alongside_valid_rows() {
+    i_slint_backend_testing::init_no_event_loop();
+    let app = fixture("balances_settlement.json");
+    app.window()
+        .set_size(slint::LogicalSize::new(420.0, 1600.0));
+    app.set_settlement_plan_errors(model(vec![SettlementPlanErrorItem {
+        currency: "GBP".into(),
+        message: "GBP: too many nonzero balances to solve.".into(),
+    }]));
+    // A solver error never hides the valid currencies' rows.
+    assert_label(&app, "GBP: too many nonzero balances to solve.");
+    assert_label(&app, "Record payment: Bo owes you 20.00 EUR");
+}
+
+#[test]
+fn dispute_hides_all_balances_tab_content() {
+    i_slint_backend_testing::init_no_event_loop();
+    let app = fixture("balances_settlement.json");
+    app.set_disputed(true);
+    assert_label(&app, "Balances are hidden while a conflict is open");
+    assert_label(&app, "Review conflict");
+    for hidden in [
+        "Member balances",
+        "Who owes whom",
+        "You (Ana)",
+        "Record payment: Bo owes you 20.00 EUR",
+    ] {
+        assert!(
+            ElementHandle::find_by_accessible_label(&app, hidden)
+                .next()
+                .is_none(),
+            "dispute must hide {hidden:?}"
+        );
+    }
+}
+
+#[test]
+fn recorded_section_renders_newest_first() {
+    i_slint_backend_testing::init_no_event_loop();
+    let app = fixture("balances_settlement.json");
+    app.window()
+        .set_size(slint::LogicalSize::new(420.0, 1600.0));
+    app.set_recorded_payments(model(vec![
+        RecordedPaymentItem {
+            payer_name: "Ana".into(),
+            receiver_name: "Cleo".into(),
+            amount_text: "5.00".into(),
+            currency: "USD".into(),
+            accessible_label: "Ana paid Cleo 5.00 USD".into(),
         },
-        SettlementTransferItem {
-            from_name: "Cy".into(),
-            to_name: "Ana".into(),
-            amount_text: "4.00".into(),
+        RecordedPaymentItem {
+            payer_name: "Bo".into(),
+            receiver_name: "Ana".into(),
+            amount_text: "20.00".into(),
             currency: "EUR".into(),
-            accessible_label: "Cy pays Ana 4.00 EUR".into(),
+            accessible_label: "Bo paid Ana 20.00 EUR".into(),
         },
-    ])));
-    app.set_sheet("settle".into());
+    ]));
+    assert_label(&app, "Recorded");
+    assert_label(&app, "Ana paid Cleo 5.00 USD");
+    assert_label(&app, "Bo paid Ana 20.00 EUR");
+    // Newest first: document order in the accessibility tree.
+    let labels: Vec<String> = ElementQuery::from_root(&app)
+        .find_all()
+        .into_iter()
+        .filter_map(|element| element.accessible_label().map(|label| label.to_string()))
+        .collect();
+    let newest = labels
+        .iter()
+        .position(|label| label == "Ana paid Cleo 5.00 USD")
+        .unwrap();
+    let older = labels
+        .iter()
+        .position(|label| label == "Bo paid Ana 20.00 EUR")
+        .unwrap();
+    assert!(newest < older, "newest first: {labels:?}");
+}
 
-    assert_label(&app, "Settle up");
-    assert_label(&app, "Fewest possible transfers");
-    assert_label(&app, "Bo pays Ana 6.00 EUR");
-    assert_label(&app, "Cy pays Ana 4.00 EUR");
+#[test]
+fn record_payment_sheet_shows_draft_and_fires_confirm_and_dismiss() {
+    i_slint_backend_testing::init_no_event_loop();
+    let app = fixture("record_payment_sheet.json");
+    assert_eq!(app.get_sheet(), "record-payment");
+    // Fixed parties with the direction copy.
+    assert_label(&app, "Ana");
+    assert_label(&app, "Cleo");
+    assert_label(&app, "You owe Cleo");
+    // Amount input prefilled, open-amount context, live remaining.
+    assert_eq!(app.get_settle_amount_text(), "2.00");
+    assert_label(&app, "of 5.00 USD open");
+    assert_label(&app, "3.00 USD remaining");
+    assert_label(&app, "This updates the group balance. No money is sent.");
 
-    let records = counter();
-    app.on_record_settlement_plan(bump(&records));
-    click(&button(&app, "Record payments"));
-    assert_eq!(records.get(), 1);
-    assert_eq!(app.get_last_event(), "record_settlement_plan");
-    assert_eq!(app.get_sheet(), "", "confirm closes the sheet");
+    // Confirm dispatches through the callback.
+    let confirms = counter();
+    app.on_record_payment_confirm(bump(&confirms));
+    click(&button(&app, "Record payment"));
+    assert_eq!(confirms.get(), 1);
+    assert_eq!(app.get_last_event(), "record_payment");
 
-    app.set_sheet("settle".into());
+    // An error blocks the confirm button.
+    app.set_settle_error("The amount exceeds the open balance of 5.00 USD.".into());
+    assert_eq!(
+        button(&app, "Record payment").accessible_enabled(),
+        Some(false),
+        "confirm is disabled while the draft has an error"
+    );
+    assert_label(&app, "The amount exceeds the open balance of 5.00 USD.");
+    app.set_settle_error("".into());
+
+    // Close dismisses without saving.
     let dismissals = counter();
-    app.on_dismiss_settlement_plan(bump(&dismissals));
+    app.on_dismiss_sheet(bump(&dismissals));
     click(&button(&app, "Close"));
     assert_eq!(dismissals.get(), 1);
-    assert_eq!(app.get_last_event(), "dismiss_settlement_plan");
+    assert_eq!(app.get_last_event(), "dismiss_sheet");
     assert_eq!(app.get_sheet(), "", "close dismisses the sheet");
 }
 
 #[test]
-fn settle_sheet_shows_empty_state_when_all_settled() {
+fn record_payment_sheet_back_button_dismisses() {
     i_slint_backend_testing::init_no_event_loop();
-    let app = fixture("home.json");
-    app.set_settlement_plan_requested(true);
-    app.set_has_settlement_plan(false);
-    app.set_sheet("settle".into());
-    assert_label(&app, "All settled");
+    let app = fixture("record_payment_sheet.json");
+    let dismissals = counter();
+    app.on_dismiss_sheet(bump(&dismissals));
+    click(&button(&app, "Back"));
+    assert_eq!(dismissals.get(), 1);
+    assert_eq!(app.get_sheet(), "");
+}
+
+#[test]
+fn record_payment_sheet_body_spans_full_width() {
+    i_slint_backend_testing::init_no_event_loop();
+    let app = fixture("record_payment_sheet.json");
+    app.window().set_size(slint::LogicalSize::new(420.0, 790.0));
+    // The header row is known to span the full sheet content width; the body
+    // must match it. Regression: nesting the fixed-width party avatars inside
+    // VerticalLayout columns gave those columns a finite max-width that
+    // clamped the whole body to content width (~124px instead of full width).
+    let back = button(&app, "Back");
+    let close = button(&app, "Close");
+    let content_x = back.absolute_position().x;
+    let content_width = close.absolute_position().x + close.size().width - content_x;
     assert!(
-        ElementHandle::find_by_accessible_label(&app, "Record payments")
+        content_width > 300.0,
+        "header should span the sheet: {content_width}"
+    );
+
+    let confirm = button(&app, "Record payment");
+    assert_eq!(
+        confirm.absolute_position().x,
+        content_x,
+        "confirm left edge must align with the header content"
+    );
+    assert!(
+        (confirm.size().width - content_width).abs() < 1.0,
+        "confirm button must span the full sheet body: width {}, header content width {}",
+        confirm.size().width,
+        content_width
+    );
+
+    // The disclaimer text fills the body width too (it was clamped as well).
+    let disclaimer = ElementHandle::find_by_accessible_label(
+        &app,
+        "This updates the group balance. No money is sent.",
+    )
+    .next()
+    .expect("disclaimer present");
+    assert!(
+        (disclaimer.size().width - content_width).abs() < 1.0,
+        "disclaimer must span the full sheet body: width {}",
+        disclaimer.size().width
+    );
+
+    // The amount field spans the body width as well (its editor was ~31px
+    // when the body was clamped, ~292px when full width).
+    let amount = ElementHandle::find_by_accessible_label(&app, "Amount paid")
+        .find(|el| el.accessible_role() == Some(AccessibleRole::TextInput))
+        .expect("amount input present");
+    assert!(
+        amount.size().width > content_width / 2.0,
+        "amount input must be wide, not content-packed: width {} vs content width {}",
+        amount.size().width,
+        content_width
+    );
+}
+
+#[test]
+fn balance_row_amounts_switch_orientation_at_the_width_threshold() {
+    i_slint_backend_testing::init_no_event_loop();
+    let app = fixture("balances_settlement.json");
+    app.window()
+        .set_size(slint::LogicalSize::new(420.0, 1600.0));
+    let position = |label: &str| {
+        ElementHandle::find_by_accessible_label(&app, label)
             .next()
-            .is_none(),
-        "no confirm button without a proposed plan"
+            .unwrap_or_else(|| panic!("missing {label:?}"))
+            .absolute_position()
+    };
+    // 420 logical px window → ~388px rows (≥ 360px threshold): the two
+    // currency amounts sit side by side on one line.
+    let first = position("+20.00 EUR");
+    let second = position("-5.00 USD");
+    assert!(
+        (first.y - second.y).abs() < 1.0 && (first.x - second.x).abs() > 1.0,
+        "amounts side by side at 420px: {first:?} {second:?}"
+    );
+    // 320 logical px window → ~288px rows (< threshold): amounts stack.
+    app.window()
+        .set_size(slint::LogicalSize::new(320.0, 1600.0));
+    let first = position("+20.00 EUR");
+    let second = position("-5.00 USD");
+    assert!(
+        second.y > first.y + 1.0,
+        "amounts stacked at 320px: {first:?} {second:?}"
+    );
+    // 640 logical px window → 600px rows (capped): side by side again.
+    app.window()
+        .set_size(slint::LogicalSize::new(640.0, 1600.0));
+    let first = position("+20.00 EUR");
+    let second = position("-5.00 USD");
+    assert!(
+        (first.y - second.y).abs() < 1.0 && (first.x - second.x).abs() > 1.0,
+        "amounts side by side at 640px: {first:?} {second:?}"
+    );
+}
+
+#[test]
+fn keyboard_return_and_space_activate_a_focused_transfer_row() {
+    i_slint_backend_testing::init_no_event_loop();
+    let app = fixture("balances_settlement.json");
+    app.window()
+        .set_size(slint::LogicalSize::new(420.0, 1600.0));
+    for key in ["\n", " "] {
+        app.set_sheet("".into());
+        // Focus the first transfer row through the focus-target mechanism.
+        app.set_focus_target("transfer-0".into());
+        app.set_focus_generation(app.get_focus_generation() + 1);
+        app.window()
+            .dispatch_event(slint::platform::WindowEvent::KeyPressed { text: key.into() });
+        app.window()
+            .dispatch_event(slint::platform::WindowEvent::KeyReleased { text: key.into() });
+        assert_eq!(
+            app.get_sheet(),
+            "record-payment",
+            "key {key:?} activates the focused row"
+        );
+        assert_eq!(app.get_sheet_opener(), "transfer-0");
+    }
+}
+
+#[test]
+fn back_dismisses_the_record_payment_sheet_and_restores_opener_focus() {
+    i_slint_backend_testing::init_no_event_loop();
+    let app = fixture("balances_settlement.json");
+    app.window()
+        .set_size(slint::LogicalSize::new(420.0, 1600.0));
+    click(&button(&app, "Record payment: Bo owes you 20.00 EUR"));
+    assert_eq!(app.get_sheet(), "record-payment");
+    assert_eq!(app.get_sheet_opener(), "transfer-0");
+    // Back/Escape routes through back-pressed → dismiss-sheet + close-sheet.
+    assert!(app.invoke_back_pressed());
+    assert_eq!(app.get_sheet(), "");
+    assert_eq!(
+        app.get_focus_target(),
+        "transfer-0",
+        "focus returns to the opener row"
     );
 }
 
@@ -1540,58 +1855,334 @@ fn shell_failed_sync_shows_persistent_banner_until_next_attempt() {
 }
 
 #[test]
-fn shell_settle_up_proposes_and_records_plan() {
+fn shell_balances_tab_proposes_and_records_payment_end_to_end() {
     i_slint_backend_testing::init_no_event_loop();
-    let fixture = ShellFixture::new("settle-plan");
+    let fixture = ShellFixture::new("record-payment");
     fixture.wire();
     // Ana paid 12.00 split equally between Ana and Bo: Bo owes Ana 6.00.
     fixture.open_editor();
     fixture.dispatch(Event::SubmitExpense);
     assert_eq!(fixture.app.get_page(), "home");
 
-    // The equals icon proposes the plan (settlement.rs) and opens the sheet.
-    click(&button(&fixture.app, "Settle up"));
-    assert_eq!(fixture.app.get_sheet(), "settle");
+    // Selecting the Balances tab proposes the plan (no Σ action anymore).
+    click(&button(&fixture.app, "Balances"));
+    assert_eq!(fixture.app.get_tab(), 1);
     assert!(fixture.app.get_settlement_plan_requested());
     assert!(fixture.app.get_has_settlement_plan());
-    assert!(fixture.app.get_settlement_plan_proven());
     assert_eq!(fixture.app.get_settlement_transfers().row_count(), 1);
-    assert_label(&fixture.app, "Bo pays Ana 6.00 EUR");
+    assert_label(&fixture.app, "Record payment: Bo owes you 6.00 EUR");
 
-    // Confirming records the transfer as a settlement and closes the sheet.
-    click(&button(&fixture.app, "Record payments"));
-    assert_eq!(fixture.app.get_sheet(), "");
-    let vm = fixture.core.borrow().view();
-    assert!(
-        vm.group
-            .as_ref()
-            .is_some_and(|group| group.header.kind == HeaderKind::AllSettled),
-        "balances are settled after recording the plan"
+    // Tapping the row opens the record-payment sheet, prefilled with the
+    // full open amount and the fixed parties.
+    click(&button(
+        &fixture.app,
+        "Record payment: Bo owes you 6.00 EUR",
+    ));
+    assert_eq!(fixture.app.get_sheet(), "record-payment");
+    assert_eq!(fixture.app.get_settle_payer_name(), "Bo");
+    assert_eq!(fixture.app.get_settle_receiver_name(), "Ana");
+    assert_eq!(fixture.app.get_settle_direction_text(), "Bo owes you");
+    assert_eq!(fixture.app.get_settle_amount_text(), "6.00");
+    assert_eq!(fixture.app.get_settle_currency(), "EUR");
+    assert_eq!(fixture.app.get_settle_open_amount_text(), "6.00 EUR");
+    assert_eq!(
+        fixture.app.get_settle_remaining_text(),
+        "0.00 EUR remaining"
     );
-    assert!(
-        vm.settlement_plans.is_empty(),
-        "the proposed plan is cleared once recorded"
+
+    // Confirming records the payment; the ack clears the draft and the plans
+    // and closes the sheet.
+    click(&button(&fixture.app, "Record payment"));
+    assert_eq!(fixture.app.get_sheet(), "");
+    {
+        let vm = fixture.core.borrow().view();
+        assert!(
+            vm.group
+                .as_ref()
+                .is_some_and(|group| group.header.kind == HeaderKind::AllSettled),
+            "balances are settled after recording the payment"
+        );
+        assert!(vm.settle.payer_name.is_empty(), "the ack cleared the draft");
+        assert!(
+            vm.settlement_plans.is_empty(),
+            "the recorded payment cleared the proposed plan"
+        );
+    }
+    // The tab re-proposed after the ack: everything is settled now.
+    assert!(fixture.app.get_settlement_plan_requested());
+    assert!(!fixture.app.get_has_settlement_plan());
+    let group_title = fixture.app.get_group_title().to_string();
+    assert_label(
+        &fixture.app,
+        &format!("Nobody in {group_title} owes anything."),
+    );
+    // The recorded payment renders in the Recorded section (and stays in
+    // the activity feed).
+    assert_label(&fixture.app, "Bo paid Ana 6.00 EUR");
+    // The opener row is gone (the plan was cleared and re-proposed empty):
+    // focus fell back to the "Who owes whom" heading.
+    assert_eq!(fixture.app.get_focus_target(), "who-owes-whom");
+}
+
+#[test]
+fn shell_record_payment_amount_validation_and_dismiss() {
+    i_slint_backend_testing::init_no_event_loop();
+    let fixture = ShellFixture::new("record-validation");
+    fixture.wire();
+    fixture.open_editor();
+    fixture.dispatch(Event::SubmitExpense);
+    click(&button(&fixture.app, "Balances"));
+    click(&button(
+        &fixture.app,
+        "Record payment: Bo owes you 6.00 EUR",
+    ));
+    assert_eq!(fixture.app.get_sheet(), "record-payment");
+
+    // Live validation through the real core, driven through the sheet's own
+    // callback path (the same path the amount field's edits take).
+    for (input, expect_error) in [
+        ("0", true),
+        ("7", true),
+        ("0.001", true),
+        ("abc", true),
+        ("2,50", false),
+    ] {
+        fixture.app.invoke_settle_amount_changed(input.into());
+        let error = fixture.app.get_settle_error().to_string();
+        assert_eq!(
+            !error.is_empty(),
+            expect_error,
+            "input {input:?} error state: {error:?}"
+        );
+        assert_eq!(fixture.app.get_sheet(), "record-payment");
+    }
+    // The raw input is preserved while typing (the editor's approach); core
+    // normalized the comma for its own math, and remaining recomputes live.
+    assert_eq!(fixture.app.get_settle_amount_text(), "2,50");
+    assert_eq!(
+        fixture.app.get_settle_remaining_text(),
+        "3.50 EUR remaining"
+    );
+
+    // Dismissing discards the draft but keeps the proposed plans for the tab.
+    click(&button(&fixture.app, "Close"));
+    assert_eq!(fixture.app.get_sheet(), "");
+    {
+        let vm = fixture.core.borrow().view();
+        assert!(vm.settle.payer_name.is_empty(), "dismiss cleared the draft");
+        assert!(
+            !vm.settlement_plans.is_empty(),
+            "dismiss keeps the proposed plans"
+        );
+    }
+    assert!(fixture.app.get_has_settlement_plan());
+}
+
+#[test]
+fn shell_record_payment_confirm_blocks_duplicate_submits_while_saving() {
+    i_slint_backend_testing::init_no_event_loop();
+    let fixture = ShellFixture::new("record-duplicate");
+    fixture.wire();
+    fixture.open_editor();
+    fixture.dispatch(Event::SubmitExpense);
+    click(&button(&fixture.app, "Balances"));
+    click(&button(
+        &fixture.app,
+        "Record payment: Bo owes you 6.00 EUR",
+    ));
+    // While a save is in flight the confirm button is disabled (the shell
+    // sets save-pending/write-locked from the core's save state).
+    fixture.app.set_save_pending(true);
+    fixture.app.set_write_locked(true);
+    assert_eq!(
+        button(&fixture.app, "Record payment").accessible_enabled(),
+        Some(false),
+        "duplicate submits are blocked while save-pending"
+    );
+    fixture.app.set_save_pending(false);
+    fixture.app.set_write_locked(false);
+    assert_eq!(
+        button(&fixture.app, "Record payment").accessible_enabled(),
+        Some(true)
     );
 }
 
 #[test]
-fn shell_settle_up_dismiss_clears_plan() {
+fn shell_hardware_back_dismisses_the_record_payment_draft() {
     i_slint_backend_testing::init_no_event_loop();
-    let fixture = ShellFixture::new("settle-dismiss");
+    let fixture = ShellFixture::new("record-hw-back");
     fixture.wire();
     fixture.open_editor();
     fixture.dispatch(Event::SubmitExpense);
-
-    click(&button(&fixture.app, "Settle up"));
-    assert_eq!(fixture.app.get_sheet(), "settle");
-    assert!(fixture.app.get_has_settlement_plan());
-
-    click(&button(&fixture.app, "Close"));
+    click(&button(&fixture.app, "Balances"));
+    click(&button(
+        &fixture.app,
+        "Record payment: Bo owes you 6.00 EUR",
+    ));
+    assert_eq!(fixture.app.get_sheet(), "record-payment");
+    // Platform Back routes through back_action: close + DismissSettle.
+    assert!(testing::back(
+        &fixture.app,
+        &fixture.core,
+        &fixture.storage,
+        fixture.context.as_ref()
+    ));
     assert_eq!(fixture.app.get_sheet(), "");
+    {
+        let vm = fixture.core.borrow().view();
+        assert!(
+            vm.settle.payer_name.is_empty(),
+            "hardware back cleared the draft"
+        );
+        assert!(
+            !vm.settlement_plans.is_empty(),
+            "hardware back keeps the proposed plans"
+        );
+    }
+}
+
+#[test]
+fn shell_open_settle_rejection_closes_the_empty_sheet() {
+    i_slint_backend_testing::init_no_event_loop();
+    let fixture = ShellFixture::new("record-rejection");
+    fixture.wire();
+    fixture.open_editor();
+    fixture.dispatch(Event::SubmitExpense);
+    click(&button(&fixture.app, "Balances"));
+    assert_label(&fixture.app, "Record payment: Bo owes you 6.00 EUR");
+    let group_id = fixture.current_group();
+    let from = member_id(&fixture.core, "Bo");
+    let to = member_id(&fixture.core, "Ana");
+
+    // A dispute hides the transfer rows entirely...
+    fixture.dispatch(Event::InjectTestDispute);
+    assert!(fixture.app.get_disputed());
     assert!(
-        fixture.core.borrow().view().settlement_plans.is_empty(),
-        "dismissing the sheet clears the proposed plan"
+        ElementHandle::find_by_accessible_label(
+            &fixture.app,
+            "Record payment: Bo owes you 6.00 EUR"
+        )
+        .next()
+        .is_none(),
+        "dispute hides the transfer rows"
     );
+
+    // ...and blocks the sheet: OpenSettle is rejected, the draft stays empty,
+    // and push_view closes the sheet the UI opened instead of lingering.
+    fixture.app.set_sheet("record-payment".into());
+    fixture.app.set_sheet_opener("transfer-0".into());
+    fixture.dispatch(Event::OpenSettle {
+        group_id,
+        from,
+        to,
+        currency: "EUR".to_string(),
+        open_amount_cents: 600,
+    });
+    assert_eq!(
+        fixture.app.get_sheet(),
+        "",
+        "a rejected OpenSettle must not leave an empty sheet open"
+    );
+    assert!(
+        fixture.core.borrow().view().settle.payer_name.is_empty(),
+        "a rejected OpenSettle fills no draft"
+    );
+    assert_eq!(
+        fixture.app.get_error_text(),
+        "Resolve the open conflict before settling up."
+    );
+}
+
+#[test]
+fn shell_stale_confirm_reproposes_plan_while_sheet_still_open() {
+    i_slint_backend_testing::init_no_event_loop();
+    let fixture = ShellFixture::new("record-stale-repropose");
+    fixture.wire();
+    // Ana paid 12.00 split equally between Ana and Bo: Bo owes Ana 6.00.
+    fixture.open_editor();
+    fixture.dispatch(Event::SubmitExpense);
+    click(&button(&fixture.app, "Balances"));
+    assert_eq!(fixture.app.get_settlement_transfers().row_count(), 1);
+    let group_id = fixture.current_group();
+    let from = member_id(&fixture.core, "Bo");
+    let to = member_id(&fixture.core, "Ana");
+
+    // Open the sheet with an open amount that no longer matches the live
+    // obligation (999 vs the live 600) — the same mismatch the old i32 clamp
+    // produced for large obligations. OpenSettle captures it without
+    // re-checking; only the confirm path re-checks against live balances.
+    fixture.app.set_sheet("record-payment".into());
+    fixture.app.set_sheet_opener("transfer-0".into());
+    fixture.dispatch(Event::OpenSettle {
+        group_id,
+        from,
+        to,
+        currency: "EUR".to_string(),
+        open_amount_cents: 999,
+    });
+    assert_eq!(fixture.app.get_sheet(), "record-payment");
+    assert_eq!(fixture.app.get_settle_open_amount_text(), "9.99 EUR");
+
+    // Confirming hits the stale check: the plans are cleared and the draft
+    // tells the user to review the refreshed plan. The sheet stays open.
+    fixture.dispatch(Event::RecordSettlement);
+    assert_eq!(
+        fixture.app.get_sheet(),
+        "record-payment",
+        "a stale confirm keeps the sheet open"
+    );
+    assert!(
+        fixture
+            .app
+            .get_settle_error()
+            .contains("Review the refreshed plan"),
+        "stale draft error: {:?}",
+        fixture.app.get_settle_error()
+    );
+
+    // The shell re-proposed while the sheet was still open, so the refreshed
+    // plan is already bound behind the scrim and visible the moment the sheet
+    // closes. (With the old sheet-open bail this stayed empty until dismiss.)
+    let transfers = fixture.app.get_settlement_transfers();
+    assert_eq!(
+        transfers.row_count(),
+        1,
+        "the plan must re-propose while the record-payment sheet is open"
+    );
+    let refreshed = transfers.row_data(0).expect("one refreshed transfer");
+    assert_eq!(
+        refreshed.accessible_label,
+        "Record payment: Bo owes you 6.00 EUR"
+    );
+}
+
+#[test]
+fn shell_large_obligation_cents_round_trip_without_i32_clamp() {
+    i_slint_backend_testing::init_no_event_loop();
+    let fixture = ShellFixture::new("record-large-cents");
+    fixture.wire();
+    // A 50,000,000.00 expense split equally between Ana and Bo leaves Bo
+    // owing Ana 25,000,000.00 = 2_500_000_000 cents, which exceeds Slint's
+    // i32 int (2_147_483_647). Core amounts are i64, so the value must reach
+    // the sheet unclamped — a clamped value would prefill a wrong open amount
+    // and confirm as a misleading "stale" rejection.
+    fixture.dispatch(Event::OpenExpenseForm(None));
+    fixture.dispatch(Event::SetDraftAmount("50000000".to_string()));
+    fixture.dispatch(Event::SubmitExpense);
+    click(&button(&fixture.app, "Balances"));
+    let transfers = fixture.app.get_settlement_transfers();
+    assert_eq!(transfers.row_count(), 1);
+    let transfer = transfers.row_data(0).expect("one transfer");
+    assert_eq!(
+        transfer.amount_cents, "2500000000",
+        "cents must be carried as a string, never clamped to i32"
+    );
+    // The round-trip: tapping the row opens the draft with the full i64 open
+    // amount.
+    let label = transfer.accessible_label.to_string();
+    click(&button(&fixture.app, &label));
+    assert_eq!(fixture.app.get_sheet(), "record-payment");
+    assert_eq!(fixture.app.get_settle_open_amount_text(), "25000000.00 EUR");
 }
 
 #[test]

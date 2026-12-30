@@ -36,7 +36,7 @@ Status: **done** / **partial** / **out of MVP scope**. All milestones M1-M5 land
 | Feature | MVP status | Notes |
 |---|---|---|
 | Multi-currency | partial | `currency` field kept, EUR only selectable (`SUPPORTED_CURRENCIES`), per-currency balances; no FX conversion |
-| Settlement optimization | done | `core/src/settlement.rs` (`SettlementPlan`, `propose_plan`, `MAX_MEMBERS = 32`); `ProposeSettlementPlan`/`RecordSettlementPlan`/`DismissSettlementPlan` events; "Record payments" in the settle sheet |
+| Settlement optimization | done | `core/src/settlement.rs` (`SettlementPlan`, `propose_plan`, `MAX_MEMBERS = 32`); `ProposeSettlementPlan` proposes per-currency plans shown in the Balances tab's Who owes whom section; single payments are recorded one transfer at a time via `OpenSettle`/`SetSettleAmount`/`RecordSettlement` in the record-payment sheet (obligation currency, no conversion) |
 | Split types | done | equal + custom splits; core stores `splits` list with fixed/ratio kinds (`SplitMode::Equal`/`Custom`) |
 | Validation rules | done | duplicate member names allowed (UUID-distinguished), group names unique, participant membership, positive amounts, complete splits |
 | QR onboarding | out of MVP scope | no QR config export/import flow (no events, no UI) |
