@@ -128,8 +128,8 @@ fn home_fx_balances_show_one_entry_per_person_with_estimated_totals() {
     assert_label(&app, "-47.60 EUR");
     assert_label(&app, "-20.00 USD");
     // ...plus the estimated home-currency total line per person...
-    assert_label(&app, "~ 66.00 EUR");
-    assert_label(&app, "~ -66.00 EUR");
+    assert_label(&app, "66.00 EUR");
+    assert_label(&app, "-66.00 EUR");
     // ...and the rate-date caption once.
     assert_label(&app, "Estimated totals use daily rates as of 2026-12-28");
     // Exactly two balance entries (one per person), not per currency.

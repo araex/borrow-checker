@@ -40,7 +40,7 @@ Shipped row shapes:
 |---|---|---|
 | `pending` | number | unsynced changes; shows the attention dot on the sync button (exact count in its accessible label) |
 | `syncing` | bool | true while a sync attempt is computing; the sync button's arrow spins |
-| `expenses[]` | `ExpenseRowVm` | `id`, `date_text`, `description`, `meta` ("{payer} paid, split {mode}"), `total_text`, `your_share: Option<YourShareVm { kind: lent\|owe, text, approximate }>`; no separate payer field (the shell sets `payer: ""` deliberately — slint/src/lib.rs `expense_item`), no `participants[]`, no `form` |
+| `expenses[]` | `ExpenseRowVm` | `id`, `date_text`, `description`, `meta` ("{payer} paid, split {mode}"), `total_text`, `your_share: Option<YourShareVm { kind: lent\|owe, text }>`; no separate payer field (the shell sets `payer: ""` deliberately — slint/src/lib.rs `expense_item`), no `participants[]`, no `form` |
 | `balances[]` | `BalanceRowVm` | `member_id`, `name`, `color_index`, `amount_text` (`+6.00 EUR`), `direction: Positive\|Negative\|Neutral`; hidden while this group is disputed |
 | `history[]` | `ActivityVm` | newest first: `version` (opaque row key), `actor`, `verb`, `summary`, `text` (fully formatted row), `pending` |
 | `disputes[]` | `DisputeVm` | `expense_id`, `picked`, `choices[]` (`ChoiceVm`): `version_id`, `author_name`, `color_index`, `time_text`, `summary`, `amount_text` (null = deletion; summary is `Deleted`) |
@@ -61,8 +61,7 @@ PoC-era example (historical shape): `fixtures/screen.json` on
   result is unclear, check the change ID first — never re-run the command.
 - A resolve whose reviewed IDs no longer match the current versions is
   rejected; the dispute stays open.
-- Display rounding: nearest payment unit, ties to even, `approximate` flag when
-  rounding changed the value.
+- Display rounding: nearest payment unit, ties to even.
 
 ## PoC-only — leave out of the product
 

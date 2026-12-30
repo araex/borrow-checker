@@ -13,7 +13,7 @@ Full design: [working/fx-multi-currency-design.md](working/fx-multi-currency-des
   with the original data preserved.
 - **Balances** stay exact per currency. The balance view shows one entry per person
   listing all their non-zero currency balances, plus a per-person estimated total
-  in the group's **home currency**, prefixed `~` — an estimate, because it uses
+  in the group's **home currency** — an estimate, because it uses
   only the daily rate, not historic rates. Offline or on fetch failure, only the
   exact per-currency lines show (with an explicit status caption).
 - **Home currency** is an explicit group setting saved in the backend (default EUR),

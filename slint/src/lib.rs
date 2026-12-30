@@ -314,19 +314,9 @@ fn ledger_item(group: &GroupSummaryVm) -> LedgerItem {
 }
 
 fn expense_item(expense: &borrowchecker_core::ExpenseRowVm) -> ExpenseItem {
-    let (share_text, share_lent, approximate) = expense.your_share.as_ref().map_or_else(
-        || (ss(""), false, false),
-        |share| {
-            (
-                ss(if share.approximate {
-                    format!("~{}", share.text)
-                } else {
-                    share.text.clone()
-                }),
-                share.kind == YourShareKind::Lent,
-                share.approximate,
-            )
-        },
+    let (share_text, share_lent) = expense.your_share.as_ref().map_or_else(
+        || (ss(""), false),
+        |share| (ss(share.text.clone()), share.kind == YourShareKind::Lent),
     );
     ExpenseItem {
         version: ss(expense.id.to_string()),
@@ -339,7 +329,6 @@ fn expense_item(expense: &borrowchecker_core::ExpenseRowVm) -> ExpenseItem {
         meta: ss(expense.meta.clone()),
         share_text,
         share_lent,
-        approximate,
         accessible_label: ss(format!(
             "{}, {}, {}",
             expense.description, expense.meta, expense.total_text
