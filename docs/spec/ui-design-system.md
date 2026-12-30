@@ -8,16 +8,16 @@ background are close in brightness.
 
 | Token | Value | Use |
 |---|---|---|
-| `surface` | `#031202` | background |
-| `card` | `#15261A` | cards, rows, text fields |
-| `sheet` | `#203729` | bottom sheets |
+| `surface` | `#111511` | background |
+| `card` | `#222721` | cards, rows, text fields |
+| `sheet` | `#30362F` | bottom sheets |
 | `scrim` | black at 60% | behind bottom sheets |
 | `ink` | `#F3F4D6` | main text |
 | `muted` | `#B4C4B6` | meta text, placeholders |
-| `outline` | `#395543` | borders, dividers, split-bar track |
+| `outline` | `#495348` | borders, dividers, split-bar track |
 | `positive` | `#A5D87A` | owed to you, lent, successful status |
-| `action` | `#75B54B` | filled buttons and selections |
-| `on-action` | `#031202` | text on `action` |
+| `action` | `#F3F4D6` | filled buttons and selections |
+| `on-action` | `#111511` | text on `action` |
 | `negative` | `#FFA18D` | you owe, delete |
 | `error` / `error-bg` / `error-ink` | `#FF8A80` / `#3A1D1D` / `#FFB4AB` | error banner |
 | `warning-bg` / `warning-ink` | `#3A1D1D` / `#FFB4AB` | dispute banner and cards |
@@ -38,7 +38,7 @@ use that color. The avatar shows the name's first letter.
 
 ## Text
 
-Slint bundles Inter Regular and Bold for controls, body and amounts, and Manrope Bold for display titles.
+Slint bundles Inter Regular and Bold for controls, body and amounts, and Manrope Bold for display titles and the leading balance.
 
 | Role | Size | Weight |
 |---|---|---|

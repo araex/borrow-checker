@@ -573,6 +573,7 @@ component BalanceHeader inherits Rectangle {
             for line[index] in root.lines: Text {
                 visible: root.expanded || index < 2;
                 text: line.text;
+                font-family: index == 0 ? "Manrope" : "Inter";
                 font-size: index == 0 ? 30px : 18px;
                 font-weight: index == 0 ? 700 : 400;
                 color: line.direction > 0 ? Colors.positive : line.direction < 0 ? Colors.negative : Colors.ink;
@@ -619,12 +620,12 @@ component SegmentedControl inherits Rectangle {
             clicked => { root.tab-selected(index); }
             Rectangle {
                 border-radius: 20px;
-                background: root.selected == index ? Colors.sheet : Colors.card;
+                background: root.selected == index ? Colors.action : Colors.card;
                 border-color: root.selected == index ? Colors.focus : Colors.card;
                 border-width: 1px;
                 Text {
                     text: name;
-                    color: root.selected == index ? Colors.action : Colors.muted;
+                    color: root.selected == index ? Colors.on-action : Colors.muted;
                     font-size: 14px;
                     font-weight: root.selected == index ? 700 : 400;
                     horizontal-alignment: center;
