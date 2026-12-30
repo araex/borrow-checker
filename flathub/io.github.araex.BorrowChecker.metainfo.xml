@@ -59,6 +59,12 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.99.2" date="2026-12-30">
+      <description>
+        <p>Flat expense rows with a date column, payer line and per-row personal result; a reviewed split editor (two tabs, leftover switch, per-choice memory) plus a full split screen for all split modes; approximate amounts no longer show tilde markers; the add-member dialog opens directly from the identity gate.</p>
+        <p>Release automation: pushing a version tag now builds the flatpak bundle and a signed release APK into a draft GitHub pre-release. Pre-1.0 warning: the on-disk storage format and backend configuration may still change before 1.0 — back up your ledger before upgrading.</p>
+      </description>
+    </release>
     <release version="0.99.1" date="2026-12-29">
       <description>
         <p>Adds Splitwise CSV import into the current group, plus packaging and store-metadata updates.</p>
