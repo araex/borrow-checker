@@ -10720,10 +10720,10 @@ mod tests {
         core.process_event(Event::OpenExpenseForm(None));
         core.process_event(Event::SetDraftAmount("100".into()));
         // Three included Equal: 100/3 is approximate, formatted half-even
-        // with a "~" prefix.
+        // without a "~" prefix.
         let vm = core.view();
-        assert_eq!(vm.editor.each_text, "~33.33 EUR each");
-        assert_eq!(vm.editor.footer_title, "~33.33 EUR each");
+        assert_eq!(vm.editor.each_text, "33.33 EUR each");
+        assert_eq!(vm.editor.footer_title, "33.33 EUR each");
         assert!(vm.editor.footer_ok);
         assert!(vm.editor.can_save);
         // Exclude Bo before the first Custom visit: only Ana and Cleo share.
