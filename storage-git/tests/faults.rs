@@ -9,7 +9,6 @@ use borrowchecker_storage::{HistoryScope, Storage, StorageError};
 use borrowchecker_storage_git::journal;
 use borrowchecker_storage_git::repo::{self, RefUpdate};
 use common::*;
-use puregit::odb::ObjectDatabase as _;
 use uuid::Uuid;
 
 #[test]
@@ -29,10 +28,11 @@ fn crash_after_integrate_journal_before_ref_move_is_recovered() {
     // before the log ref moved. A has fetched the remote objects (as the
     // fetch stage would have) but not integrated them.
     {
-        let mut repo_a = repo::open_or_init(&dir.join("a")).unwrap();
-        let remote_repo = repo::open_or_init(&remote).unwrap();
-        let mut transport = puregit::server::LocalTransport::new(&remote_repo);
-        puregit::client::fetch(&mut repo_a, &mut transport).unwrap();
+        // The fetch stage, through the in-process loopback transport: every
+        // object reachable from the remote's refs is copied into A's object
+        // database.
+        let repo_a = repo::open_or_init(&dir.join("a")).unwrap();
+        borrowchecker_storage_git::local::download(&repo_a, &remote).unwrap();
     }
     let bound_url = journal::bound_url(&dir.join("a")).unwrap().unwrap();
     let repo_a = repo::open_or_init(&dir.join("a")).unwrap();
@@ -63,7 +63,7 @@ fn crash_after_integrate_journal_before_ref_move_is_recovered() {
                 .map(|(_, _, id)| *id)
                 .unwrap();
             entries.retain(|(p, _, _)| p != &path);
-            entries.push((path, puregit::object::FileMode::Regular, blob));
+            entries.push((path, repo::FileMode::Regular, blob));
         }
         let tree = repo::build_tree(&repo_a, entries).unwrap();
         let signature = repo::integration_signature(repo::now_seconds());
@@ -72,7 +72,7 @@ fn crash_after_integrate_journal_before_ref_move_is_recovered() {
             tree,
             vec![old_tip, fetched_tip],
             &signature,
-            format!("sync {}\n", fetched_tip.to_hex()).as_bytes(),
+            format!("sync {}\n", repo::oid_to_hex(&fetched_tip)).as_bytes(),
         )
         .unwrap()
     };
@@ -140,12 +140,11 @@ fn crash_after_integrate_ref_moves_before_version_save_is_recovered() {
     b.commit(&cb).unwrap();
     b.sync().unwrap();
 
-    // A fetches the remote objects (as the fetch stage would have).
+    // A fetches the remote objects (as the fetch stage would have), through
+    // the in-process loopback transport.
     {
-        let mut repo_a = repo::open_or_init(&dir.join("a")).unwrap();
-        let remote_repo = repo::open_or_init(&remote).unwrap();
-        let mut transport = puregit::server::LocalTransport::new(&remote_repo);
-        puregit::client::fetch(&mut repo_a, &mut transport).unwrap();
+        let repo_a = repo::open_or_init(&dir.join("a")).unwrap();
+        borrowchecker_storage_git::local::download(&repo_a, &remote).unwrap();
     }
     let repo_a = repo::open_or_init(&dir.join("a")).unwrap();
     let old_tip = repo::read_ref(&repo_a, repo::LOG_REF).unwrap().unwrap();
@@ -175,7 +174,7 @@ fn crash_after_integrate_ref_moves_before_version_save_is_recovered() {
                 .map(|(_, _, id)| *id)
                 .unwrap();
             entries.retain(|(p, _, _)| p != &path);
-            entries.push((path, puregit::object::FileMode::Regular, blob));
+            entries.push((path, repo::FileMode::Regular, blob));
         }
         let tree = repo::build_tree(&repo_a, entries).unwrap();
         let signature = repo::integration_signature(repo::now_seconds());
@@ -184,7 +183,7 @@ fn crash_after_integrate_ref_moves_before_version_save_is_recovered() {
             tree,
             vec![old_tip, fetched_tip],
             &signature,
-            format!("sync {}\n", fetched_tip.to_hex()).as_bytes(),
+            format!("sync {}\n", repo::oid_to_hex(&fetched_tip)).as_bytes(),
         )
         .unwrap()
     };
@@ -306,7 +305,7 @@ fn conditional_ref_rejects_concurrent_move() {
     let other = repo::write_blob(&repo, b"other\n").unwrap();
     let tree = repo::build_tree(
         &repo,
-        vec![(b"other".to_vec(), puregit::object::FileMode::Regular, other)],
+        vec![(b"other".to_vec(), repo::FileMode::Regular, other)],
     )
     .unwrap();
     let signature = repo::metadata_signature(1_700_000_000);
@@ -417,11 +416,7 @@ fn illegal_tree_entries_are_rejected_on_read() {
     let tip = repo::read_ref(&repo, repo::LOG_REF).unwrap().unwrap();
     let mut entries = repo::leaf_entries(&repo, &tip).unwrap();
     let target = repo::write_blob(&repo, b"/etc/passwd").unwrap();
-    entries.push((
-        b"evil-link".to_vec(),
-        puregit::object::FileMode::Symlink,
-        target,
-    ));
+    entries.push((b"evil-link".to_vec(), repo::FileMode::Symlink, target));
     let tree = repo::build_tree(&repo, entries).unwrap();
     let signature = repo::metadata_signature(repo::now_seconds());
     let evil = repo::write_commit(&repo, tree, vec![tip], &signature, b"evil\n").unwrap();
@@ -461,7 +456,7 @@ fn event_path_mismatch_is_rejected_on_read() {
         .unwrap();
     entries.retain(|(p, _, _)| p != &correct_path);
     let wrong_path = format!("events/wrong.type/{}.json", envelope.id()).into_bytes();
-    entries.push((wrong_path, puregit::object::FileMode::Regular, blob));
+    entries.push((wrong_path, repo::FileMode::Regular, blob));
     let tree = repo::build_tree(&repo, entries).unwrap();
     let signature = repo::metadata_signature(repo::now_seconds());
     let evil = repo::write_commit(&repo, tree, vec![tip], &signature, b"evil\n").unwrap();
@@ -502,7 +497,7 @@ fn event_blob_bytes_round_trip_exactly_and_corruption_is_rejected() {
     // Byte-exact round-trip through Git: the stored blob is exactly the
     // envelope's canonical bytes (final LF included), the adapter reads the
     // same bytes back, and re-parsing them yields an equal envelope.
-    let stored = repo.objects().read(&blob_id).unwrap().1;
+    let stored = repo.odb().unwrap().read(blob_id).unwrap().data().to_vec();
     assert_eq!(stored.as_slice(), envelope.canonical_bytes());
     assert!(stored.ends_with(b"\n"), "final LF included");
     let reparsed = borrowchecker_storage::Envelope::from_canonical_bytes(&stored).unwrap();
@@ -530,7 +525,7 @@ fn event_blob_bytes_round_trip_exactly_and_corruption_is_rejected() {
         let blob = repo::write_blob(&repo, &corrupted).unwrap();
         let mut corrupted_entries = entries.clone();
         corrupted_entries.retain(|(p, _, _)| p != &path);
-        corrupted_entries.push((path.clone(), puregit::object::FileMode::Regular, blob));
+        corrupted_entries.push((path.clone(), repo::FileMode::Regular, blob));
         let tree = repo::build_tree(&repo, corrupted_entries).unwrap();
         let signature = repo::metadata_signature(repo::now_seconds());
         let evil = repo::write_commit(
@@ -565,9 +560,9 @@ fn event_blob_bytes_round_trip_exactly_and_corruption_is_rejected() {
 /// (objects only), without moving any ref.
 fn stage_change_commit(
     repo_dir: &std::path::Path,
-    base_tip: puregit::ObjectId,
+    base_tip: repo::ObjectId,
     change: &borrowchecker_storage::Change,
-) -> puregit::ObjectId {
+) -> repo::ObjectId {
     let repo = repo::open_or_init(repo_dir).unwrap();
     let envelopes: Vec<borrowchecker_storage::Envelope> = change
         .events
@@ -579,7 +574,7 @@ fn stage_change_commit(
         let blob = repo::write_blob(&repo, envelope.canonical_bytes()).unwrap();
         let path = repo::event_path(envelope);
         entries.retain(|(p, _, _)| p != &path);
-        entries.push((path, puregit::object::FileMode::Regular, blob));
+        entries.push((path, repo::FileMode::Regular, blob));
     }
     let tree = repo::build_tree(&repo, entries).unwrap();
     let first = &envelopes[0];
@@ -615,8 +610,8 @@ fn save_journal_recovers_crash_before_ref_move() {
     journal::write_save_journal(
         &repo_dir,
         &journal::SaveJournal {
-            old_tip: Some(t1.to_hex()),
-            new_tip: Some(t2.to_hex()),
+            old_tip: Some(repo::oid_to_hex(&t1)),
+            new_tip: Some(repo::oid_to_hex(&t2)),
             old_version: 1,
             new_version: 2,
             receipt: Some(borrowchecker_storage_git::state::Receipt {
@@ -666,8 +661,8 @@ fn save_journal_recovers_crash_after_ref_move_before_sidecar() {
     journal::write_save_journal(
         &repo_dir,
         &journal::SaveJournal {
-            old_tip: Some(t1.to_hex()),
-            new_tip: Some(t2.to_hex()),
+            old_tip: Some(repo::oid_to_hex(&t1)),
+            new_tip: Some(repo::oid_to_hex(&t2)),
             old_version: 1,
             new_version: 2,
             receipt: Some(borrowchecker_storage_git::state::Receipt {
@@ -715,8 +710,8 @@ fn save_journal_fails_closed_on_state_mismatch() {
     journal::write_save_journal(
         &repo_dir,
         &journal::SaveJournal {
-            old_tip: Some(t1.to_hex()),
-            new_tip: Some(t1.to_hex()),
+            old_tip: Some(repo::oid_to_hex(&t1)),
+            new_tip: Some(repo::oid_to_hex(&t1)),
             old_version: 99,
             new_version: 100,
             receipt: None,

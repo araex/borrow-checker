@@ -12,7 +12,6 @@ use std::process::Command;
 use borrowchecker_storage::testing;
 use borrowchecker_storage::{HistoryScope, Storage};
 use common::*;
-use puregit::odb::ObjectDatabase as _;
 use uuid::Uuid;
 
 fn have_git() -> bool {
@@ -177,6 +176,7 @@ fn git_blobs_are_byte_identical_to_json_file_persistence() {
             .unwrap()
             .unwrap();
     let entries = borrowchecker_storage_git::repo::leaf_entries(&repo, &tip).unwrap();
+    let odb = repo.odb().unwrap();
     let mut git_bytes: std::collections::BTreeMap<Uuid, Vec<u8>> = Default::default();
     for envelope in &git_history {
         let path = borrowchecker_storage_git::repo::event_path(envelope);
@@ -185,7 +185,7 @@ fn git_blobs_are_byte_identical_to_json_file_persistence() {
             .find(|(p, _, _)| p == &path)
             .map(|(_, _, id)| *id)
             .unwrap();
-        git_bytes.insert(envelope.id(), repo.objects().read(&blob_id).unwrap().1);
+        git_bytes.insert(envelope.id(), odb.read(blob_id).unwrap().data().to_vec());
     }
 
     // The JSON-file side: the same changes through the shared commit path,

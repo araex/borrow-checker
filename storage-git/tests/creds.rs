@@ -1,7 +1,6 @@
 //! Credential and transport rules: URL validation, SSH host-key invitation
-//! verification, known_hosts pinning, temporary key files, and the
-//! credential-home initializer. No live network connections: transport
-//! fixtures are loopback-local only.
+//! verification, known_hosts pinning, and the credential-home initializer.
+//! No live network connections: transport fixtures are loopback-local only.
 
 mod common;
 
@@ -9,7 +8,7 @@ use std::path::Path;
 
 use borrowchecker_storage::Storage;
 use borrowchecker_storage::StorageError;
-use borrowchecker_storage_git::creds::{self, HostKeyInvitation, RemoteCredentials, SshKey};
+use borrowchecker_storage_git::creds::{self, HostKeyInvitation, RemoteCredentials};
 use borrowchecker_storage_git::transport::Remote;
 use common::*;
 use sha2::{Digest, Sha256};
@@ -241,52 +240,16 @@ fn pin_write_and_conflict_detection() {
 }
 
 #[test]
-fn temporary_key_files_are_exclusive_0600_and_cleaned() {
-    let dir = temp_dir("creds-keyfile");
-    let home = dir.join("home");
-    std::fs::create_dir_all(&home).unwrap();
-    let key = SshKey {
-        private_key: b"private key bytes\n".to_vec(),
-        passphrase: None,
-    };
-    let path = {
-        let file = creds::KeyFile::write(&home, &key).unwrap();
-        let path = file.path().to_path_buf();
-        assert_eq!(std::fs::read(&path).unwrap(), b"private key bytes\n");
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        path
-    };
-    assert!(!path.exists(), "dropping the KeyFile removes only its file");
-
-    // Startup cleanup removes leftovers from a crash but nothing else.
-    let leftover = home.join(format!("{}12345-1-1", creds::KEY_FILE_PREFIX));
-    std::fs::write(&leftover, b"stale key").unwrap();
-    let foreign = home.join("foreign-file");
-    std::fs::write(&foreign, b"do not touch").unwrap();
-    creds::cleanup_startup_keys(&home).unwrap();
-    assert!(!leftover.exists());
-    assert_eq!(std::fs::read_to_string(&foreign).unwrap(), "do not touch");
-    cleanup(&dir);
-}
-
-#[test]
-fn credential_home_initializer_sets_home_once_and_sweeps_keys() {
+fn credential_home_initializer_sets_home_once() {
     let dir = temp_dir("creds-home");
     let home = dir.join("home");
-    let leftover = home.join(format!("{}999-1-1", creds::KEY_FILE_PREFIX));
     std::fs::create_dir_all(&home).unwrap();
-    std::fs::write(&leftover, b"stale").unwrap();
 
     let home_before = std::env::var_os("HOME");
     creds::initialize_credential_home(&home).unwrap();
     assert!(creds::home_is_initialized(&home));
     assert!(home.join(creds::HOME_MARKER).is_file());
     assert!(home.join(".ssh").is_dir());
-    assert!(!leftover.exists(), "startup sweep removed the stale key");
     assert!(std::env::var_os("SSH_AUTH_SOCK").is_none());
     // Regression: the process HOME must NOT be repointed at the credential
     // home — that would move the app's own XDG config/data/cache paths.

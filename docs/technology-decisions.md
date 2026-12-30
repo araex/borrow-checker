@@ -206,11 +206,12 @@ Each proposal is a full combination across D0–D5. All four share the same non-
 infrastructure: **Crux core** (the main architect's inspiration; R5 prefers the
 event/effect model, and `docs/spec` OD-1 names Crux — so Crux is the **default** in
 every proposal, hand-rolled remains only a D4 fallback), **git backend**
-(originally proposed as git-over-SSH via `git2`, per spec R8; as implemented it uses
-puregit — vendored at `vendor/puregit` with a protocol-v2 banner fix, see the root
-`Cargo.toml` `[patch.crates-io]` comment; `storage-git/Cargo.toml` pins puregit 0.0.2
-with features `server`/`ssh`/`http`; transports SSH/HTTPS/file in
-`storage-git/src/transport.rs`), **packaging** = sideload APK for v1 →
+(implemented with `git2` 0.22 / libgit2 2.0 per spec R8, using vendored
+libgit2/libssh2/OpenSSL with features `https`/`ssh`/`vendored-libgit2`/
+`vendored-openssl`; transports SSH/HTTPS/file in `storage-git/src/transport.rs`
+and `storage-git/src/local.rs`, with in-memory SSH keys and app-owned host-key
+pinning; existing local Git backends are recreated rather than migrated),
+**packaging** = sideload APK for v1 →
 F-Droid + Flatpak later (R7), **CI** = GitHub Actions with `cargo test`, build of the
 UI, Android APK build, flatpak-builder, F-Droid metadata lint (D5). The originally
 proposed Android emulator smoke test on KVM arm64/x86_64 images was **removed** — CI

@@ -1,5 +1,5 @@
-//! Two git adapters syncing through a shared bare remote on disk (loopback
-//! LocalTransport — the same client/server protocol stack as SSH/HTTPS).
+//! Two git adapters syncing through a shared bare remote on disk (the
+//! in-process loopback transport for file remotes).
 
 mod common;
 
@@ -147,7 +147,7 @@ fn initialize_preserves_existing_root_files() {
             &repo,
             vec![(
                 b"README.md".to_vec(),
-                puregit::object::FileMode::Regular,
+                borrowchecker_storage_git::repo::FileMode::Regular,
                 blob,
             )],
         )
@@ -840,17 +840,13 @@ fn write_raw_log(repo_dir: &std::path::Path, entries: &[borrowchecker_storage::H
     let manifest_blob = repo::write_blob(&repo, &repo::manifest_bytes(&manifest).unwrap()).unwrap();
     let mut tree_entries = vec![(
         repo::MANIFEST_FILE.as_bytes().to_vec(),
-        puregit::object::FileMode::Regular,
+        repo::FileMode::Regular,
         manifest_blob,
     )];
     for entry in entries {
         let envelope = Envelope::from_entry(entry).expect("raw-valid envelope");
         let blob = repo::write_blob(&repo, envelope.canonical_bytes()).unwrap();
-        tree_entries.push((
-            repo::event_path(&envelope),
-            puregit::object::FileMode::Regular,
-            blob,
-        ));
+        tree_entries.push((repo::event_path(&envelope), repo::FileMode::Regular, blob));
     }
     let tree = repo::build_tree(&repo, tree_entries).unwrap();
     let signature = repo::metadata_signature(repo::now_seconds());

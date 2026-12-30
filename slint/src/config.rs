@@ -21,10 +21,9 @@
 //! pre-store behavior) and the shell shows a warning banner. Existing
 //! plaintext app-state files are migrated into the OS store once at startup
 //! ([`migrate_app_state`]). Mitigations in force either way: the app-state
-//! file is 0600; private key material exists on disk only inside exclusively
-//! created 0600 temporary files for the duration of a connection (storage-git
-//! `creds::KeyFile`, removed afterwards and swept at next-start recovery) and
-//! is never echoed to logs, URLs, config or journals.
+//! file is 0600; private key material is passed to git2 in memory and is
+//! never written to temporary key files or echoed to logs, URLs, config or
+//! journals.
 
 use std::path::PathBuf;
 
@@ -440,8 +439,8 @@ fn git_credentials_key_in(bytes: &[u8]) -> Option<String> {
     None
 }
 
-/// The app-owned credential home (known_hosts, temporary key files), next to
-/// the app-state file. `GitConfig::home_dir` must match this directory.
+/// The app-owned credential home (known_hosts), next to the app-state file.
+/// `GitConfig::home_dir` must match this directory.
 pub fn credential_home_dir() -> PathBuf {
     app_state_path()
         .parent()
@@ -453,7 +452,7 @@ pub fn credential_home_dir() -> PathBuf {
 /// or connection exists. Idempotent (checked via the ownership marker). The
 /// process `HOME` is deliberately NOT mutated — that would silently relocate
 /// the app's own XDG paths (config/data/cache) under the credential home; the
-/// SSH transport is handed the known_hosts path explicitly instead.
+/// SSH certificate callback compares the presented key with this pin directly.
 pub fn initialize_credential_home() -> Result<(), StorageError> {
     let home = credential_home_dir();
     if creds::home_is_initialized(&home) {

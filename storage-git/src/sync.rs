@@ -1,28 +1,19 @@
 //! Sync orchestration: recovery, the fetch → core gate → integrate → push
 //! attempt loop with bounded restarts, the same-connection expected-old push
-//! (the library's `client::push` rediscovers and takes the old value from its
-//! own advertisement, so the update is built here on the connection whose
-//! advertisement was compared with the expected tip), push reconciliation,
-//! and the explicit dataset initializer.
+//! (the advertisement and update share one authenticated git2 connection),
+//! push reconciliation, and the explicit dataset initializer.
 
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use borrowchecker_storage::adapter_ops;
 use borrowchecker_storage::validate;
 use borrowchecker_storage::{DatasetManifest, Reducer, StorageError, SyncReport};
-use puregit::client;
-use puregit::error::Error as GitError;
-use puregit::object::ObjectType;
-use puregit::odb::ObjectDatabase as _;
-use puregit::pack::PackWriter;
-use puregit::protocol::pktline;
-use puregit::protocol::{PushRequest, RefAdvertisement, RefUpdateCommand, ReportStatus};
-use puregit::transport::{Service, Transport};
-use puregit::{ObjectId, Repository};
 
 use crate::creds::RemoteCredentials;
 use crate::journal::{self, InitializeJournal, IntegrateJournal, PushJournal, SaveJournal};
-use crate::repo::{self, RefUpdate};
+use crate::local::{self, LocalPushOutcome};
+use crate::repo::{self, ObjectId, RefUpdate, Repository};
 use crate::state::{self, LocalState};
 use crate::transport::{self, Remote};
 use crate::{LogView, load_log, pending_ids, stage_change_commits};
@@ -78,19 +69,19 @@ pub struct Observation {
     pub has_other_branches: bool,
 }
 
-/// Classifies an advertisement. Zero IDs and the empty-repository
+/// Classifies an advertised ref snapshot. Zero IDs and the empty-repository
 /// `capabilities^{}` dummy are not branches. A successfully parsed
 /// advertisement is authoritative evidence; a parse failure never reaches
 /// here (it is mapped to `InvalidData` by the caller).
-fn classify_advertisement(advert: &RefAdvertisement) -> Observation {
+fn classify_refs<'a>(refs: impl IntoIterator<Item = (&'a str, ObjectId)>) -> Observation {
     let mut main = None;
     let mut has_other_branches = false;
-    for r in &advert.refs {
-        if r.id.is_zero() || r.name == "capabilities^{}" {
+    for (name, id) in refs {
+        if id.is_zero() || name == "capabilities^{}" {
             continue;
         }
-        if r.name == repo::MAIN_REF {
-            main = Some(r.id);
+        if name == repo::MAIN_REF {
+            main = Some(id);
         } else {
             has_other_branches = true;
         }
@@ -114,59 +105,124 @@ fn classify_advertisement(advert: &RefAdvertisement) -> Observation {
 /// remote and configuration failures) are never retried.
 pub fn observe(ctx: &SyncCtx) -> Result<Observation, StorageError> {
     let remote = ctx.remote.ok_or_else(|| invalid("no remote is bound"))?;
-    let algo = ctx.repo.algo();
-    transport::with_transport(remote, ctx.creds, ctx.home, algo, |t| {
-        // Retry the advertisement probe on the SAME connection: some servers
-        // (observed: GitHub) answer the first smart-HTTP request on a fresh
-        // connection with a transient failure and the immediate retry with
-        // success, while a new connection is challenged again. Discovery is
-        // read-only, so retrying is always safe. Auth and host-key refusals
-        // are deterministic and classified by `map_discovery` at once, so
-        // they are never retried; only Network and ambiguous-discovery
-        // InvalidData are.
-        const ATTEMPTS: usize = 5;
-        let mut last: Option<StorageError> = None;
-        for attempt in 0..ATTEMPTS {
-            match t.discover(Service::UploadPack) {
-                Ok(advert) => return Ok(classify_advertisement(&advert)),
-                Err(e) => {
-                    let mapped = transport::map_discovery(e);
-                    let retryable = match &mapped {
-                        StorageError::Network(_) => true,
-                        StorageError::InvalidData(msg) => {
-                            msg.starts_with("ambiguous remote discovery")
-                        }
-                        _ => false,
-                    };
-                    if !retryable || attempt + 1 == ATTEMPTS {
-                        return Err(mapped);
-                    }
-                    last = Some(mapped);
-                    std::thread::sleep(std::time::Duration::from_millis(
-                        100 * (attempt as u64 + 1),
-                    ));
+    match remote {
+        Remote::Local(path) => {
+            let refs = local::observe(path)?;
+            Ok(classify_refs(
+                refs.iter().map(|(name, id)| (name.as_str(), *id)),
+            ))
+        }
+        Remote::Ssh(_) | Remote::Https(_) => observe_network(ctx, remote),
+    }
+}
+
+fn observe_network(ctx: &SyncCtx, remote: &Remote) -> Result<Observation, StorageError> {
+    let url = transport::network_url(remote)?;
+    const ATTEMPTS: usize = 5;
+    let mut last: Option<StorageError> = None;
+    for attempt in 0..ATTEMPTS {
+        // Delta from the previous transport: a failed libgit2 connection may
+        // retain failed transport state, so every retry uses a fresh
+        // anonymous remote and authenticated connection rather than reusing
+        // the failed connection. Discovery remains read-only. Auth and
+        // host-key refusals are deterministic and are never retried.
+        let attempt_result: Result<Observation, StorageError> = (|| {
+            let callbacks = transport::callbacks(remote, ctx.creds, ctx.home)?;
+            let mut git_remote = ctx
+                .repo
+                .remote_anonymous(&url)
+                .map_err(transport::map_discovery)?;
+            let connection = git_remote
+                .connect_auth(git2::Direction::Fetch, Some(callbacks), None)
+                .map_err(transport::map_discovery)?;
+            let heads = connection.list().map_err(transport::map_discovery)?;
+            Ok(classify_refs(
+                heads.iter().map(|head| (head.name(), head.oid())),
+            ))
+        })();
+        match attempt_result {
+            Ok(observation) => return Ok(observation),
+            Err(mapped) => {
+                let retryable = match &mapped {
+                    StorageError::Network(_) => true,
+                    StorageError::InvalidData(msg) => msg.starts_with("ambiguous remote discovery"),
+                    _ => false,
+                };
+                if !retryable || attempt + 1 == ATTEMPTS {
+                    return Err(mapped);
                 }
+                last = Some(mapped);
+                std::thread::sleep(std::time::Duration::from_millis(100 * (attempt as u64 + 1)));
             }
         }
-        Err(last.expect("at least one attempt ran"))
-    })
+    }
+    Err(last.expect("at least one attempt ran"))
 }
 
 /// Downloads the objects of the remote's advertised tips into the local
 /// repository and returns the branch observation the download actually saw.
 fn download(ctx: &mut SyncCtx) -> Result<Observation, StorageError> {
     let remote = ctx.remote.ok_or_else(|| invalid("no remote is bound"))?;
-    let algo = ctx.repo.algo();
-    let repo = &mut *ctx.repo;
-    transport::with_transport(remote, ctx.creds, ctx.home, algo, |t| {
-        let outcome = client::fetch(repo, t).map_err(repo::transport_error)?;
-        let advert = RefAdvertisement {
-            refs: outcome.refs,
-            capabilities: puregit::protocol::Capabilities::new(),
-            object_format: algo,
-        };
-        Ok(classify_advertisement(&advert))
-    })
+    match remote {
+        Remote::Local(path) => {
+            let refs = local::download(&*ctx.repo, path)?;
+            Ok(classify_refs(
+                refs.iter().map(|(name, id)| (name.as_str(), *id)),
+            ))
+        }
+        Remote::Ssh(_) | Remote::Https(_) => download_network(ctx, remote),
+    }
+}
+
+fn download_network(ctx: &mut SyncCtx, remote: &Remote) -> Result<Observation, StorageError> {
+    let url = transport::network_url(remote)?;
+    let callbacks = transport::callbacks(remote, ctx.creds, ctx.home)?;
+    // This anonymous remote is detached from persisted remote configuration
+    // but remains attached to the repository. libgit2 explicitly rejects a
+    // truly detached `Remote::create_detached` for `Remote::download`.
+    let mut git_remote = ctx
+        .repo
+        .remote_anonymous(&url)
+        .map_err(transport::transport_error)?;
+    let mut connection = git_remote
+        .connect_auth(git2::Direction::Fetch, Some(callbacks), None)
+        .map_err(transport::map_discovery)?;
+
+    // The installed libgit2 2.0 refspec parser rejects the source-only
+    // wildcard `refs/*`, so use one exact source-only refspec per advertised,
+    // nonzero ref, with no `:destination`. Peeled `^{}` pseudo-refs are
+    // excluded because their base refs download the same objects. The ignored
+    // live HTTPS test below covers HEAD, annotated tags and the absence of
+    // destination ref updates; no `fetch` or `update_tips` call is made here.
+    let refspecs: Vec<String> = connection
+        .list()
+        .map_err(transport::map_discovery)?
+        .iter()
+        .filter(|head| {
+            !head.oid().is_zero()
+                && head.name() != "capabilities^{}"
+                && !head.name().ends_with("^{}")
+        })
+        .map(|head| head.name().to_string())
+        .collect();
+    let mut options = git2::FetchOptions::new();
+    options.remote_callbacks(transport::callbacks(remote, ctx.creds, ctx.home)?);
+    options.update_fetchhead(false);
+    // An empty array means "use the default HEAD" to libgit2, not "download
+    // nothing". With no fetchable advertised refs there is no pack to fetch.
+    if !refspecs.is_empty() {
+        connection
+            .remote()
+            .download(&refspecs, Some(&mut options))
+            .map_err(transport::transport_error)?;
+    }
+    let heads = connection
+        .remote()
+        .list()
+        .map_err(transport::map_discovery)?;
+    Ok(classify_refs(
+        heads.iter().map(|head| (head.name(), head.oid())),
+    ))
 }
 
 // ---------- accepted tip helpers ----------
@@ -216,6 +272,10 @@ pub fn recovery(ctx: &mut SyncCtx, mode: RecoveryMode) -> Result<(), StorageErro
     // 1b. Durable local save transaction: complete it from its journal,
     // accepting only matching old/new states.
     recover_save_transaction(ctx)?;
+    // 1c. A crashed network push may have left its temporary source ref.
+    // Cleanup is best-effort; journals and remote observation, never this
+    // ref, remain authoritative for delivery reconciliation.
+    cleanup_temporary_push_ref(ctx, None);
     // 2. Blocked remote: remove its push and initialize journals.
     if journal::blocked(ctx.repo_dir)?.is_some() {
         journal::remove_push_journal(ctx.repo_dir)?;
@@ -292,11 +352,11 @@ fn recover_save_transaction(ctx: &SyncCtx) -> Result<(), StorageError> {
     let Some(entry) = journal::read_save_journal(ctx.repo_dir)? else {
         return Ok(());
     };
-    let algo = ctx.repo.algo();
+    let algo = repo::object_format(ctx.repo);
     let parse = |hex: &Option<String>, what: &str| -> Result<Option<ObjectId>, StorageError> {
         match hex {
             None => Ok(None),
-            Some(hex) => ObjectId::from_hex(algo, hex).map(Some).map_err(|_| {
+            Some(hex) => repo::parse_oid(algo, hex).map(Some).map_err(|_| {
                 StorageError::Corrupt(format!("save journal has an invalid {what} tip {hex:?}"))
             }),
         }
@@ -386,8 +446,8 @@ pub fn save_transaction(
 ) -> Result<u64, StorageError> {
     let local = state::load(ctx.repo_dir)?;
     let entry = SaveJournal {
-        old_tip: old_tip.map(|id| id.to_hex()),
-        new_tip: new_tip.map(|id| id.to_hex()),
+        old_tip: old_tip.map(|id| repo::oid_to_hex(&id)),
+        new_tip: new_tip.map(|id| repo::oid_to_hex(&id)),
         old_version: local.version,
         new_version: local.version + 1,
         receipt,
@@ -434,11 +494,11 @@ fn complete_integration(
     let integrated = if log_tip == Some(entry.new_tip) {
         true
     } else if log_tip == entry.old_tip {
-        let new_is_commit = ctx
-            .repo
-            .objects()
-            .read_typed(&entry.new_tip, ObjectType::Commit)
-            .is_ok();
+        let new_is_commit = ctx.repo.odb().ok().is_some_and(|odb| {
+            odb.read(entry.new_tip)
+                .ok()
+                .is_some_and(|object| object.kind() == git2::ObjectType::Commit)
+        });
         if new_is_commit {
             match repo::conditional_ref(
                 ctx.repo_dir,
@@ -592,177 +652,6 @@ pub fn reconcile_initialize(
 
 // ---------- the push update (same connection, expected old) ----------
 
-/// Why a sent update failed, split at the send boundary.
-enum SendUpdateError {
-    BeforeSend(GitError),
-    AfterSend(GitError),
-}
-
-/// Parses exactly the report-status-v1 evidence needed for one requested
-/// update, rejecting missing, duplicate, contradictory or unknown evidence.
-fn parse_report_status_v1(
-    packets: &[pktline::Packet],
-    destination: &str,
-) -> Result<ReportStatus, GitError> {
-    use puregit::protocol::RefStatus;
-
-    if !matches!(packets.last(), Some(pktline::Packet::Flush)) {
-        return Err(GitError::Protocol(
-            "report-status: missing final flush".into(),
-        ));
-    }
-    let mut unpack: Option<Result<(), String>> = None;
-    let mut ref_result: Option<Result<(), String>> = None;
-    for packet in &packets[..packets.len() - 1] {
-        let pktline::Packet::Data(data) = packet else {
-            return Err(GitError::Protocol(
-                "report-status: unexpected control packet".into(),
-            ));
-        };
-        let line = data.strip_suffix(b"\n").unwrap_or(data);
-        let text = std::str::from_utf8(line)
-            .map_err(|_| GitError::Protocol("report-status: non-utf8".into()))?;
-        if text.bytes().any(|b| b == b'\n' || b == b'\r') {
-            return Err(GitError::Protocol(
-                "report-status: multiple lines in one packet".into(),
-            ));
-        }
-        if let Some(rest) = text.strip_prefix("unpack ") {
-            if unpack.is_some() {
-                return Err(GitError::Protocol(
-                    "report-status: duplicate unpack status".into(),
-                ));
-            }
-            if ref_result.is_some() {
-                return Err(GitError::Protocol(
-                    "report-status: unpack status after ref status".into(),
-                ));
-            }
-            if rest.is_empty() {
-                return Err(GitError::Protocol(
-                    "report-status: empty unpack status".into(),
-                ));
-            }
-            unpack = Some(if rest == "ok" {
-                Ok(())
-            } else {
-                Err(rest.to_string())
-            });
-        } else if let Some(name) = text.strip_prefix("ok ") {
-            if name != destination {
-                return Err(GitError::Protocol(format!(
-                    "report-status: unexpected ref status for {name:?}"
-                )));
-            }
-            if ref_result.is_some() {
-                return Err(GitError::Protocol(
-                    "report-status: duplicate or contradictory ref status".into(),
-                ));
-            }
-            ref_result = Some(Ok(()));
-        } else if let Some(rest) = text.strip_prefix("ng ") {
-            let (name, reason) = rest
-                .split_once(' ')
-                .ok_or_else(|| GitError::Protocol("report-status: malformed ng status".into()))?;
-            if name != destination {
-                return Err(GitError::Protocol(format!(
-                    "report-status: unexpected ref status for {name:?}"
-                )));
-            }
-            if reason.is_empty() {
-                return Err(GitError::Protocol("report-status: empty ng reason".into()));
-            }
-            if ref_result.is_some() {
-                return Err(GitError::Protocol(
-                    "report-status: duplicate or contradictory ref status".into(),
-                ));
-            }
-            ref_result = Some(Err(reason.to_string()));
-        } else {
-            return Err(GitError::Protocol(format!(
-                "report-status: unknown status line {text:?}"
-            )));
-        }
-    }
-    let unpack =
-        unpack.ok_or_else(|| GitError::Protocol("report-status: missing unpack status".into()))?;
-    let ref_result = ref_result.ok_or_else(|| {
-        GitError::Protocol(format!("report-status: missing status for {destination:?}"))
-    })?;
-    if unpack.is_err() && ref_result.is_ok() {
-        return Err(GitError::Protocol(
-            "report-status: failed unpack contradicts ok ref status".into(),
-        ));
-    }
-    Ok(ReportStatus {
-        unpack,
-        refs: vec![RefStatus::new(destination.into(), ref_result)],
-    })
-}
-
-/// Sends one update on the connection whose advertisement was already read
-/// and compared with the expected tip. The old value is the advertised tip
-/// from that same advertisement.
-fn send_update(
-    repo: &Repository,
-    transport: &mut dyn Transport,
-    advert: &RefAdvertisement,
-    new: ObjectId,
-    destination: &str,
-) -> Result<ReportStatus, SendUpdateError> {
-    let old = advert
-        .refs
-        .iter()
-        .find(|r| r.name == destination)
-        .map(|r| r.id)
-        .unwrap_or_else(|| ObjectId::zero(repo.algo()));
-    if !advert.capabilities.has("report-status") {
-        return Err(SendUpdateError::BeforeSend(GitError::Protocol(
-            "server did not advertise report-status".into(),
-        )));
-    }
-    let bytes = (|| -> Result<Vec<u8>, GitError> {
-        let remote_haves: Vec<ObjectId> = advert
-            .refs
-            .iter()
-            .filter(|r| !r.id.is_zero())
-            .map(|r| r.id)
-            .collect();
-        let to_send = puregit::walk::objects_to_send(repo.objects(), &[new], &remote_haves)?;
-        let mut writer = PackWriter::new(repo.algo());
-        for id in &to_send {
-            let (ty, payload) = repo.objects().read(id)?;
-            writer.add(ty, &payload);
-        }
-        let pack = writer.finish()?;
-        let mut request = PushRequest {
-            commands: vec![RefUpdateCommand {
-                old,
-                new,
-                name: destination.into(),
-            }],
-            ..Default::default()
-        };
-        request.capabilities = advert
-            .capabilities
-            .negotiate_flags(&["report-status", "ofs-delta"]);
-        request
-            .capabilities
-            .add_value("object-format", repo.algo().name());
-        let mut bytes = request.encode()?;
-        bytes.extend_from_slice(&pack.pack);
-        Ok(bytes)
-    })()
-    .map_err(SendUpdateError::BeforeSend)?;
-
-    let response = transport
-        .exchange(Service::ReceivePack, &bytes)
-        .map_err(SendUpdateError::AfterSend)?;
-    let packets = pktline::decode_all_bounded(&response, pktline::MAX_PACKETS)
-        .map_err(SendUpdateError::AfterSend)?;
-    parse_report_status_v1(&packets, destination).map_err(SendUpdateError::AfterSend)
-}
-
 /// The classified result of one conditional push attempt.
 enum PushOutcome {
     /// Confirmed; the accepted tip was moved and the journal removed.
@@ -823,6 +712,326 @@ fn remove_attempt_journal(
     }
 }
 
+const TEMPORARY_PUSH_REF: &str = "refs/borrow-checker/push";
+
+/// Removes the temporary network-push source ref without allowing cleanup
+/// failures to change the push outcome. When `only_if` is `Some`, a ref that
+/// no longer has that exact value is preserved. `None` is the best-effort
+/// crash-recovery sweep.
+fn cleanup_temporary_push_ref(ctx: &SyncCtx, only_if: Option<ObjectId>) {
+    let current = match repo::read_ref(ctx.repo, TEMPORARY_PUSH_REF) {
+        Ok(current) => current,
+        Err(_) => return,
+    };
+    if only_if.is_some() && current != only_if {
+        return;
+    }
+    let Some(current) = current else {
+        return;
+    };
+    let _ = repo::conditional_ref(ctx.repo_dir, TEMPORARY_PUSH_REF, None, Some(current));
+}
+
+/// Clears any stale ref left by a crash, then conditionally creates the
+/// temporary source ref needed because an initializer's proposed OID is not
+/// yet named by `LOG_REF`.
+fn prepare_temporary_push_ref(ctx: &SyncCtx, pushed: ObjectId) -> Result<(), StorageError> {
+    if let Some(current) = repo::read_ref(ctx.repo, TEMPORARY_PUSH_REF)? {
+        // Best-effort crash cleanup. If it fails, the conditional creation
+        // below fails closed rather than overwriting an unexpected ref.
+        let _ = repo::conditional_ref(ctx.repo_dir, TEMPORARY_PUSH_REF, None, Some(current));
+    }
+    match repo::conditional_ref(ctx.repo_dir, TEMPORARY_PUSH_REF, Some(pushed), None)? {
+        RefUpdate::Done => Ok(()),
+        RefUpdate::NotAtExpected => Err(io_message("temporary push ref moved concurrently")),
+    }
+}
+
+#[derive(Debug)]
+enum PushCallbackFailure {
+    Moved,
+    Rejected(String),
+    Invalid(String),
+}
+
+#[derive(Default)]
+struct PushCallbackState {
+    bytes_began: bool,
+    negotiated: bool,
+    failure: Option<PushCallbackFailure>,
+    ref_status: Option<Result<(), String>>,
+}
+
+fn record_push_callback_failure(state: &mut PushCallbackState, failure: PushCallbackFailure) {
+    let replace = matches!(
+        (&state.failure, &failure),
+        (None, _)
+            | (
+                Some(PushCallbackFailure::Invalid(_)),
+                PushCallbackFailure::Moved | PushCallbackFailure::Rejected(_),
+            )
+    );
+    if replace {
+        state.failure = Some(failure);
+    }
+}
+
+fn push_callback_error(
+    state: &mut PushCallbackState,
+    failure: PushCallbackFailure,
+    message: impl Into<String>,
+) -> git2::Error {
+    let message = message.into();
+    record_push_callback_failure(state, failure);
+    git2::Error::from_str(&message)
+}
+
+fn map_local_push_outcome(outcome: LocalPushOutcome) -> PushOutcome {
+    match outcome {
+        LocalPushOutcome::Confirmed => PushOutcome::Confirmed,
+        LocalPushOutcome::Moved => PushOutcome::Moved,
+        LocalPushOutcome::Unsupported(reason) => PushOutcome::Unsupported(reason),
+        LocalPushOutcome::Rejected(reason) => PushOutcome::Rejected(reason),
+        LocalPushOutcome::PreSend(error) => PushOutcome::PreSend(error),
+        LocalPushOutcome::Uncertain => PushOutcome::Uncertain,
+    }
+}
+
+/// Runs the network advertisement and push on ONE authenticated connection.
+/// The temporary ref is removed on every normal return; cleanup is
+/// deliberately best-effort so it cannot turn a confirmed remote push into a
+/// false failure.
+fn push_network(
+    ctx: &SyncCtx,
+    remote: &Remote,
+    pushed: ObjectId,
+    expected: Option<ObjectId>,
+) -> Result<PushOutcome, StorageError> {
+    let outcome = push_network_connected(ctx, remote, pushed, expected);
+    cleanup_temporary_push_ref(ctx, Some(pushed));
+    outcome
+}
+
+fn push_network_connected(
+    ctx: &SyncCtx,
+    remote: &Remote,
+    pushed: ObjectId,
+    expected: Option<ObjectId>,
+) -> Result<PushOutcome, StorageError> {
+    let algo = repo::object_format(ctx.repo);
+    let url = transport::network_url(remote)?;
+    let connection_callbacks = transport::callbacks(remote, ctx.creds, ctx.home)?;
+    let mut git_remote = ctx
+        .repo
+        .remote_anonymous(&url)
+        .map_err(transport::map_discovery)?;
+    let mut connection = git_remote
+        .connect_auth(git2::Direction::Push, Some(connection_callbacks), None)
+        .map_err(transport::map_discovery)?;
+
+    // Own the advertisement before taking `connection.remote()` mutably for
+    // the push. There is deliberately no reconnect between list and push.
+    let advertised: Vec<(String, ObjectId)> = connection
+        .list()
+        .map_err(transport::map_discovery)?
+        .iter()
+        .map(|head| (head.name().to_string(), head.oid()))
+        .collect();
+    let observation = classify_refs(advertised.iter().map(|(name, id)| (name.as_str(), *id)));
+    if observation.main.is_none() && observation.has_other_branches {
+        return Ok(PushOutcome::Unsupported(
+            "remote has no main branch but advertises other branches".to_string(),
+        ));
+    }
+    if observation.main != expected {
+        return Ok(PushOutcome::Moved);
+    }
+    if let Some(expected) = expected
+        && !repo::is_ancestor_of(ctx.repo, &expected, &pushed)?
+    {
+        return Ok(PushOutcome::Rejected(
+            "the pushed tip does not descend from the expected remote tip".to_string(),
+        ));
+    }
+
+    // All push gates have passed; only now name the proposed OID for libgit2.
+    prepare_temporary_push_ref(ctx, pushed)?;
+    let state = Arc::new(Mutex::new(PushCallbackState::default()));
+    let expected_oid = expected.unwrap_or_else(|| repo::zero_oid(algo));
+    let mut callbacks = transport::callbacks(remote, ctx.creds, ctx.home)?;
+
+    let negotiation_state = Arc::clone(&state);
+    callbacks.push_negotiation(move |updates| {
+        let mut state = negotiation_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.negotiated {
+            return Err(push_callback_error(
+                &mut state,
+                PushCallbackFailure::Invalid("push negotiation ran more than once".to_string()),
+                "push negotiation ran more than once",
+            ));
+        }
+        if updates.len() != 1 {
+            return Err(push_callback_error(
+                &mut state,
+                PushCallbackFailure::Invalid(format!(
+                    "push negotiation produced {} updates instead of one",
+                    updates.len()
+                )),
+                format!(
+                    "push negotiation produced {} updates instead of one",
+                    updates.len()
+                ),
+            ));
+        }
+        for update in updates {
+            if update.dst_refname_bytes() != repo::MAIN_REF.as_bytes() {
+                return Err(push_callback_error(
+                    &mut state,
+                    PushCallbackFailure::Invalid(format!(
+                        "push update targeted {:?} instead of {:?}",
+                        String::from_utf8_lossy(update.dst_refname_bytes()),
+                        repo::MAIN_REF
+                    )),
+                    "push update targeted an unexpected destination ref",
+                ));
+            }
+            if update.src_refname_bytes() != TEMPORARY_PUSH_REF.as_bytes() {
+                return Err(push_callback_error(
+                    &mut state,
+                    PushCallbackFailure::Invalid(format!(
+                        "push update used source {:?} instead of {:?}",
+                        String::from_utf8_lossy(update.src_refname_bytes()),
+                        TEMPORARY_PUSH_REF
+                    )),
+                    "push update used an unexpected source ref",
+                ));
+            }
+            // libgit2 defines src as the current (advertised) remote target
+            // and dst as the new local target. An old-OID mismatch is remote
+            // movement; every other mismatch is a local/protocol error.
+            if update.src() != expected_oid {
+                return Err(push_callback_error(
+                    &mut state,
+                    PushCallbackFailure::Moved,
+                    format!(
+                        "push old OID {} does not match expected {}",
+                        repo::oid_to_hex(&update.src()),
+                        repo::oid_to_hex(&expected_oid)
+                    ),
+                ));
+            }
+            if update.dst() != pushed {
+                return Err(push_callback_error(
+                    &mut state,
+                    PushCallbackFailure::Invalid(format!(
+                        "push new OID {} does not match pushed {}",
+                        repo::oid_to_hex(&update.dst()),
+                        repo::oid_to_hex(&pushed)
+                    )),
+                    "push update contained an unexpected new OID",
+                ));
+            }
+        }
+        state.negotiated = true;
+        Ok(())
+    });
+
+    let status_state = Arc::clone(&state);
+    callbacks.push_update_reference(move |refname, status| {
+        let mut state = status_state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if refname != repo::MAIN_REF {
+            return Err(push_callback_error(
+                &mut state,
+                PushCallbackFailure::Invalid(format!(
+                    "push status arrived for unexpected ref {refname:?}"
+                )),
+                "push status arrived for an unexpected ref",
+            ));
+        }
+        if state.ref_status.is_some() {
+            return Err(push_callback_error(
+                &mut state,
+                PushCallbackFailure::Invalid("duplicate per-ref push status".to_string()),
+                "duplicate per-ref push status",
+            ));
+        }
+        match status {
+            Some(reason) => {
+                let reason = reason.to_string();
+                state.ref_status = Some(Err(reason.clone()));
+                record_push_callback_failure(&mut state, PushCallbackFailure::Rejected(reason));
+            }
+            None => state.ref_status = Some(Ok(())),
+        }
+        Ok(())
+    });
+
+    let progress_state = Arc::clone(&state);
+    callbacks.push_transfer_progress(move |_current, _total, bytes| {
+        if bytes > 0 {
+            progress_state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .bytes_began = true;
+        }
+    });
+
+    let mut options = git2::PushOptions::new();
+    options.remote_callbacks(callbacks);
+    let refspec = format!("{TEMPORARY_PUSH_REF}:{}", repo::MAIN_REF);
+    let push_result = connection.remote().push(&[refspec], Some(&mut options));
+    let (bytes_began, negotiated, failure, ref_status) = {
+        let mut state = state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (
+            state.bytes_began,
+            state.negotiated,
+            state.failure.take(),
+            state.ref_status.take(),
+        )
+    };
+
+    // Captured movement and rejection are authoritative classifications even
+    // when libgit2 also returns the callback's cancelling error.
+    if let Some(failure) = failure {
+        return Ok(match failure {
+            PushCallbackFailure::Moved => PushOutcome::Moved,
+            PushCallbackFailure::Rejected(reason) => PushOutcome::Rejected(reason),
+            PushCallbackFailure::Invalid(message) => {
+                if bytes_began || ref_status.is_some() {
+                    PushOutcome::Uncertain
+                } else {
+                    PushOutcome::PreSend(invalid(message))
+                }
+            }
+        });
+    }
+
+    match push_result {
+        Ok(()) => Ok(match ref_status {
+            // Confirmation requires both the verified negotiation and an
+            // explicit successful per-ref status. Ok without that evidence is
+            // uncertain, never presumed delivered.
+            Some(Ok(())) if negotiated => PushOutcome::Confirmed,
+            Some(Ok(())) | None => PushOutcome::Uncertain,
+            Some(Err(reason)) => PushOutcome::Rejected(reason),
+        }),
+        Err(error) => Ok(match ref_status {
+            Some(Err(reason)) => PushOutcome::Rejected(reason),
+            // A per-ref response also proves that the send boundary was
+            // crossed even if no progress callback reported pack bytes.
+            Some(Ok(())) => PushOutcome::Uncertain,
+            None if bytes_began => PushOutcome::Uncertain,
+            None => PushOutcome::PreSend(transport::transport_error(error)),
+        }),
+    }
+}
+
 /// One conditional push of `pushed` to `refs/heads/main` against `expected`
 /// (expected absence when `None`), with the fresh journal written first.
 /// `init_dataset` selects the initializer's distinct journal (expected
@@ -845,67 +1054,17 @@ fn push_cas(
             return PushOutcome::PreSend(invalid("no remote is bound"));
         }
     };
-    let algo = ctx.repo.algo();
-    let repo = &*ctx.repo;
-    let outcome = transport::with_transport(remote, ctx.creds, ctx.home, algo, |t| {
-        // Authoritative push advertisement on this connection.
-        let advert = t
-            .discover(Service::ReceivePack)
-            .map_err(transport::map_discovery)?;
-        let observation = classify_advertisement(&advert);
-        // Branch eligibility: no main but other branches is Unsupported,
-        // before anything is sent.
-        if observation.main.is_none() && observation.has_other_branches {
-            return Ok(PushOutcome::Unsupported(
-                "remote has no main branch but advertises other branches".to_string(),
-            ));
+    let outcome: Result<PushOutcome, StorageError> = match remote {
+        Remote::Local(path) => {
+            local::push(&*ctx.repo, path, pushed, expected).map(map_local_push_outcome)
         }
-        // The advertised tip must be exactly the expected one.
-        if observation.main != expected {
-            return Ok(PushOutcome::Moved);
-        }
-        // The pushed tip must descend from the expected tip.
-        if let Some(expected) = expected
-            && !repo::is_ancestor_of(repo, &expected, &pushed)?
-        {
-            return Ok(PushOutcome::Rejected(
-                "the pushed tip does not descend from the expected remote tip".to_string(),
-            ));
-        }
-        match send_update(repo, t, &advert, pushed, repo::MAIN_REF) {
-            Ok(status) => {
-                let ref_result = match status.refs.as_slice() {
-                    [r] if r.name == repo::MAIN_REF => r.result.clone(),
-                    _ => {
-                        return Ok(PushOutcome::Uncertain);
-                    }
-                };
-                Ok(match (status.unpack, ref_result) {
-                    (Ok(()), Ok(())) => PushOutcome::Confirmed,
-                    (Err(message), Ok(())) => {
-                        let _ = message;
-                        PushOutcome::Uncertain
-                    }
-                    (_, Err(message)) => PushOutcome::Rejected(message),
-                })
-            }
-            Err(SendUpdateError::BeforeSend(e)) => {
-                Ok(PushOutcome::PreSend(repo::transport_error(e)))
-            }
-            Err(SendUpdateError::AfterSend(e)) => {
-                // The update bytes were sent; the outcome is unknown. The
-                // reason is preserved for diagnostics; reconciliation settles
-                // delivery by observation.
-                let _reason = e.to_string();
-                Ok(PushOutcome::Uncertain)
-            }
-        }
-    });
+        Remote::Ssh(_) | Remote::Https(_) => push_network(ctx, remote, pushed, expected),
+    };
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(e) => {
-            // Setup or discovery failure: definite pre-send (no update bytes
-            // were sent), so the fresh journal is removed.
+            // Setup/discovery failures, and local errors outside the local
+            // API's classified outcomes, are definite pre-send failures.
             let _ = remove_attempt_journal(ctx, init_dataset);
             return PushOutcome::PreSend(e);
         }
@@ -1158,7 +1317,7 @@ fn attempt_inner(
         let manifest_blob = repo::write_blob(ctx.repo, &repo::manifest_bytes(&manifest)?)?;
         entries.push((
             repo::MANIFEST_FILE.as_bytes().to_vec(),
-            puregit::object::FileMode::Regular,
+            repo::FileMode::Regular,
             manifest_blob,
         ));
         // Local-only event files, reusing their local blob IDs.
@@ -1177,13 +1336,13 @@ fn attempt_inner(
                 .map(|(_, _, id)| *id)
                 .ok_or_else(|| io_message("local event blob missing from the log tip tree"))?;
             entries.retain(|(p, _, _)| p != &path);
-            entries.push((path, puregit::object::FileMode::Regular, blob));
+            entries.push((path, repo::FileMode::Regular, blob));
         }
         let tree = repo::build_tree(ctx.repo, entries)?;
         let local_tip = view
             .tip
             .ok_or_else(|| io_message("integration commit requires a local log tip"))?;
-        let message = format!("sync {}\n", fetched_tip.to_hex());
+        let message = format!("sync {}\n", repo::oid_to_hex(&fetched_tip));
         let signature = repo::integration_signature(repo::now_seconds());
         repo::write_commit(
             ctx.repo,
@@ -1570,4 +1729,81 @@ fn ensure_local_manifest(
         view.local.session.clone(),
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod live_network_tests {
+    use super::*;
+
+    fn temp_repo_dir() -> std::path::PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "borrowchecker-git2-live-{}-{unique}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    #[ignore = "requires anonymous HTTPS access to github.com"]
+    fn https_downloads_exact_refs_without_destination_updates() {
+        let dir = temp_repo_dir();
+        let mut repository = repo::open_or_init(&dir).unwrap();
+        let remote = Remote::Https("https://github.com/git-fixtures/tags.git".to_string());
+        let credentials = RemoteCredentials::default();
+        let reducer = borrowchecker_storage::testing::dummy_reducer();
+        let mut ctx = SyncCtx {
+            repo: &mut repository,
+            repo_dir: &dir,
+            remote: Some(&remote),
+            creds: &credentials,
+            home: None,
+            reducer: &reducer,
+        };
+
+        let observed = observe_network(&ctx, &remote).unwrap();
+        assert!(observed.main.is_none());
+        assert!(observed.has_other_branches);
+        let downloaded = download_network(&mut ctx, &remote).unwrap();
+        assert_eq!(downloaded.main, observed.main);
+        assert_eq!(downloaded.has_other_branches, observed.has_other_branches);
+
+        let format = repo::object_format(ctx.repo);
+        let head = repo::parse_oid(format, "f7b877701fbf855b44c0a9e86f3fdce2c298b07f").unwrap();
+        assert!(ctx.repo.find_commit(head).is_ok());
+
+        let annotated =
+            repo::parse_oid(format, "b742a2a9fa0afcfa9a6fad080980fbc26b007c69").unwrap();
+        let tag = ctx.repo.find_tag(annotated).unwrap();
+        assert_eq!(tag.target_id(), head);
+
+        let blob_tag = repo::parse_oid(format, "fe6cb94756faa81e5ed9240f9191b833db5f40ae").unwrap();
+        let blob_target = ctx.repo.find_tag(blob_tag).unwrap().target_id();
+        assert_eq!(
+            blob_target,
+            repo::parse_oid(format, "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391").unwrap()
+        );
+        assert!(ctx.repo.find_blob(blob_target).is_ok());
+
+        let tree_tag = repo::parse_oid(format, "152175bf7e5580299fa1f0ba41ef6474cc043b70").unwrap();
+        let tree_target = ctx.repo.find_tag(tree_tag).unwrap().target_id();
+        assert!(ctx.repo.find_tree(tree_target).is_ok());
+
+        assert!(
+            repo::read_ref(ctx.repo, "refs/heads/master")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            repo::read_ref(ctx.repo, "refs/tags/annotated-tag")
+                .unwrap()
+                .is_none()
+        );
+        assert!(!dir.join("FETCH_HEAD").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -1,6 +1,6 @@
 //! Local writer example: generates a fresh two-Group dataset through the
 //! production `Storage` API (canonical `events/<type>/<id>.json` layout plus
-//! the root `borrowchecker.json` manifest in a bare puregit repository), then
+//! the root `borrowchecker.json` manifest in a bare git2/libgit2 repository), then
 //! independently rereads it through a fresh adapter and through the git CLI
 //! plumbing, verifying exact canonical bytes and IDs.
 //!

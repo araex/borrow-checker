@@ -1,12 +1,12 @@
-//! Git storage adapter: a bare `puregit` repository holding the canonical
+//! Git storage adapter: a bare `git2`/libgit2 repository holding the canonical
 //! `events/<type>/<id>.json` layout plus the root `borrowchecker.json` dataset
 //! manifest, with the local log tip at `refs/borrow-checker/log` and the
 //! accepted remote tip at `refs/borrow-checker/remote`.
 //!
 //! - One commit per change, holding all of its event files with the shared
 //!   author and time; batches are staged as objects first and moved with one
-//!   conditional ref update (Git's lock-file protocol, done adapter-side
-//!   because puregit 0.0.2 has no compare-and-set ref primitive).
+//!   conditional ref update (Git's lock-file protocol, done adapter-side to
+//!   preserve the adapter's tamper-evidence and durability rules).
 //! - `sync()` runs fetch → core gate (the injected [`Reducer`] over the whole
 //!   candidate union, before any ref mutation) → integrate → push, with
 //!   journals and recovery, same-connection expected-old push, and bounded
@@ -23,6 +23,7 @@
 
 pub mod creds;
 pub mod journal;
+pub mod local;
 pub mod repo;
 pub mod state;
 pub mod store_lock;
@@ -39,7 +40,7 @@ use borrowchecker_storage::{
     Change, DatasetManifest, Document, HistoryScope, LookupOutcome, Reducer,
     STORAGE_FORMAT_VERSION, Storage, StorageError, SyncReport, VersionedState,
 };
-use puregit::{ObjectId, Repository};
+use git2::{Oid as ObjectId, Repository};
 use uuid::Uuid;
 
 use creds::RemoteCredentials;
@@ -57,9 +58,8 @@ pub struct GitConfig {
     /// Device-local credentials (stored only in the local app-state file).
     #[serde(default)]
     pub credentials: RemoteCredentials,
-    /// The app-owned credential home for SSH material (known_hosts, temporary
-    /// key files). Must match the home established by
-    /// [`creds::initialize_credential_home`] at startup.
+    /// The app-owned credential home for SSH host-key pins. Must match the
+    /// home established by [`creds::initialize_credential_home`] at startup.
     #[serde(default)]
     pub home_dir: Option<PathBuf>,
 }
@@ -323,7 +323,7 @@ pub(crate) fn pending_ids(view: &LogView, bound: bool) -> Vec<Uuid> {
 pub(crate) fn stage_change_commits(
     repo: &Repository,
     base_tip: Option<ObjectId>,
-    base_entries: Vec<(Vec<u8>, puregit::object::FileMode, ObjectId)>,
+    base_entries: Vec<(Vec<u8>, repo::FileMode, ObjectId)>,
     manifest: Option<&DatasetManifest>,
     changes: &[StagedChange],
 ) -> Result<ObjectId, StorageError> {
@@ -335,7 +335,7 @@ pub(crate) fn stage_change_commits(
         entries.retain(|(path, _, _)| path != repo::MANIFEST_FILE.as_bytes());
         entries.push((
             repo::MANIFEST_FILE.as_bytes().to_vec(),
-            puregit::object::FileMode::Regular,
+            repo::FileMode::Regular,
             blob,
         ));
         let tree = repo::build_tree(repo, entries.clone())?;
@@ -356,7 +356,7 @@ pub(crate) fn stage_change_commits(
             let blob = repo::write_blob(repo, envelope.canonical_bytes())?;
             let path = repo::event_path(envelope);
             entries.retain(|(p, _, _)| p != &path);
-            entries.push((path, puregit::object::FileMode::Regular, blob));
+            entries.push((path, repo::FileMode::Regular, blob));
         }
         let tree = repo::build_tree(repo, entries.clone())?;
         let types: Vec<&str> = change.envelopes.iter().map(|e| e.event_type()).collect();

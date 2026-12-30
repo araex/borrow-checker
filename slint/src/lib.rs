@@ -4544,8 +4544,7 @@ pub fn run() {
         "borrowchecker starting"
     );
     // Once at startup, before any worker or connection: the app-owned
-    // credential home (known_hosts, temporary key files) that GitConfig
-    // home_dir points at.
+    // credential home (known_hosts) that GitConfig home_dir points at.
     if let Err(error) = config::initialize_credential_home() {
         tracing::error!("failed to initialize the credential home: {error}");
     }
