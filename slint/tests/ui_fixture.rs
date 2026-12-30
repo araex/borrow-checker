@@ -10,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use borrowchecker_core::domain::Screen;
+use borrowchecker_core::domain::{Screen, SplitMode};
 use borrowchecker_core::{ChoiceVm, DisputeVm, Event, HeaderKind, Model, SaveState};
 use borrowchecker_slint::testing;
 use borrowchecker_slint::{
@@ -54,6 +54,27 @@ fn counter() -> Rc<Cell<usize>> {
 fn bump(counter: &Rc<Cell<usize>>) -> impl FnMut() + 'static {
     let counter = counter.clone();
     move || counter.set(counter.get() + 1)
+}
+
+/// Simulate the shell/core roundtrip for split-mode picks in fixture tests:
+/// the picked mode becomes the draft mode and the view re-renders with it
+/// (mode property, equal-split flag and the chip label all follow), exactly
+/// like `set_editor_view` + `on_change_mode` do against a real core.
+fn wire_mode_roundtrip(app: &AppWindow) {
+    let weak = app.as_weak();
+    app.on_change_mode(move |mode| {
+        if let Some(app) = weak.upgrade() {
+            let name = if mode.as_str() == "equal" {
+                "equally"
+            } else {
+                mode.as_str()
+            };
+            let name = name.to_string();
+            app.set_split_mode(mode);
+            app.set_equal_split(name == "equally");
+            app.set_split_mode_button_label(format!("and split {name}").into());
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -220,10 +241,32 @@ fn editor_fixture_labels_save_payer_and_inline_splits() {
     assert_label(&app, "Split equally");
     assert_label(&app, "6.00 EUR each");
     assert_label(&app, "Select at least one participant.");
+    // The member pills stay on the form in every mode; in Equal mode they
+    // toggle membership inline. This fixture checks both participants.
+    assert_label(&app, "Ana");
+    assert_label(&app, "Bo");
     assert_eq!(button(&app, "Save").accessible_enabled(), Some(false));
     assert!(app.get_preview_valid());
     assert!(app.get_assigned_ok());
     assert!(app.get_equal_preview_visible());
+
+    // Equal-mode pills toggle inline and fire the live callback.
+    let toggles = Rc::new(RefCell::new(Vec::new()));
+    let toggles_clone = toggles.clone();
+    app.on_participant_toggled(move |id, checked| {
+        toggles_clone.borrow_mut().push((id.to_string(), checked));
+    });
+    let bo_pill = button(&app, "Bo");
+    assert_eq!(bo_pill.accessible_checked(), Some(true));
+    click(&bo_pill);
+    assert_eq!(bo_pill.accessible_checked(), Some(false));
+    assert_eq!(
+        &*toggles.borrow(),
+        &vec![("20000000-0000-0000-0000-000000000002".to_string(), false)]
+    );
+    assert_eq!(app.get_last_event(), "toggle_split_participant");
+    click(&bo_pill);
+    assert_eq!(bo_pill.accessible_checked(), Some(true));
 
     click(&button(&app, "Paid by Ana"));
     assert_eq!(app.get_sheet(), "payer");
@@ -237,18 +280,22 @@ fn editor_fixture_labels_save_payer_and_inline_splits() {
     assert_eq!(app.get_form_payer(), "Bo");
     assert_eq!(app.get_sheet(), "");
 
+    // The split chip opens the full split screen (not a sheet), which
+    // carries the mode selector.
+    wire_mode_roundtrip(&app);
     click(&button(&app, "and split equally"));
-    assert_eq!(app.get_sheet(), "mode");
-    let modes = Rc::new(RefCell::new("equal".to_string()));
-    let modes_clone = modes.clone();
-    app.on_change_mode(move |mode| *modes_clone.borrow_mut() = mode.to_string());
-    click(&button(&app, "Mode Custom"));
-    assert_eq!(&*modes.borrow(), "custom");
-    assert!(!app.get_equal_split());
     assert_eq!(app.get_sheet(), "");
+    assert!(app.get_split_screen_open());
+    assert_eq!(app.get_last_event(), "open_split_screen");
+    assert_label(&app, "Split");
+    assert_label(&app, "Equally");
+    assert_label(&app, "Custom");
+    assert_label(&app, "Remainder");
+    click(&button(&app, "Custom"));
+    assert_eq!(app.get_split_mode(), "custom");
+    assert!(!app.get_equal_split());
+    assert!(app.get_split_screen_open());
     assert_label(&app, "Custom split");
-    app.window()
-        .set_size(slint::LogicalSize::new(430.0, 1400.0));
     assert_label(&app, "Ana share");
     assert_label(&app, "Bo share");
     assert_label(
@@ -257,14 +304,37 @@ fn editor_fixture_labels_save_payer_and_inline_splits() {
     );
     assert_label(&app, "0.00 EUR remaining");
 
+    // Done closes the screen and returns focus to the chip that opened it.
+    let dones = counter();
+    app.on_split_screen_done(bump(&dones));
+    click(&button(&app, "Done"));
+    assert_eq!(dones.get(), 1);
+    assert!(!app.get_split_screen_open());
+    assert_eq!(app.get_last_event(), "split_screen_done");
+    assert_eq!(app.get_focus_target(), "mode");
+    assert_label(&app, "Custom split");
+
+    // Back from the screen fires the cancel callback (core restores the
+    // snapshot; fixture-level there is no core, so only the callback runs).
     click(&button(&app, "and split custom"));
-    assert_eq!(app.get_sheet(), "mode");
-    click(&button(&app, "Mode Equally"));
-    assert_eq!(&*modes.borrow(), "equal");
+    assert!(app.get_split_screen_open());
+    let cancels = counter();
+    app.on_split_screen_cancelled(bump(&cancels));
+    click(&button(&app, "Back"));
+    assert_eq!(cancels.get(), 1);
+    assert!(!app.get_split_screen_open());
+    assert_eq!(app.get_last_event(), "split_screen_cancelled");
+    assert_eq!(app.get_focus_target(), "mode");
+
+    // Back to Equal through the selector; the form pills are interactive
+    // again and the preview line returns.
+    click(&button(&app, "and split custom"));
+    click(&button(&app, "Equally"));
+    assert_eq!(app.get_split_mode(), "equal");
     assert!(app.get_equal_split());
-    assert_eq!(app.get_sheet(), "");
+    click(&button(&app, "Done"));
+    assert!(!app.get_split_screen_open());
     assert_label(&app, "Split equally");
-    assert_label(&app, "Select at least one participant.");
     assert_label(&app, "6.00 EUR each");
     assert!(app.get_equal_preview_visible());
     assert_eq!(app.get_form_currency(), "EUR");
@@ -540,11 +610,20 @@ fn editor_equal_preview_hidden_until_a_real_preview_exists() {
             .next()
             .is_none()
     );
+    // No participant is picked in this fixture: the pills show it and the
+    // empty-selection warning stays on the form.
+    let ana_pill = button(&app, "Ana");
+    let bo_pill = button(&app, "Bo");
+    assert_eq!(ana_pill.accessible_checked(), Some(false));
+    assert_eq!(bo_pill.accessible_checked(), Some(false));
 
+    // The chip opens the split screen; picking Custom there switches the
+    // mode live (wire_mode_roundtrip simulates the shell/core roundtrip).
+    wire_mode_roundtrip(&app);
     click(&button(&app, "and split equally"));
-    assert_eq!(app.get_sheet(), "mode");
-    click(&button(&app, "Mode Custom"));
+    assert!(app.get_split_screen_open());
     assert_eq!(app.get_sheet(), "");
+    click(&button(&app, "Custom"));
     assert_label(&app, "Custom split");
     assert_label(&app, "— remaining");
     assert!(
@@ -552,11 +631,109 @@ fn editor_equal_preview_hidden_until_a_real_preview_exists() {
             .next()
             .is_none()
     );
+    click(&button(&app, "Done"));
+    assert!(!app.get_split_screen_open());
+    // Back on the form, Custom mode shows the pills plus the live status
+    // line instead of the inline share editors.
+    assert_label(&app, "Custom split");
+    assert_label(&app, "— remaining");
+    assert!(
+        ElementHandle::find_by_accessible_label(&app, "Ana share")
+            .next()
+            .is_none(),
+        "share editors moved to the split screen"
+    );
 
     let valid = fixture("editor.json");
     assert_eq!(valid.get_sheet(), "");
+    assert!(!valid.get_split_screen_open());
     assert!(valid.get_equal_preview_visible());
     assert_label(&valid, "6.00 EUR each");
+}
+
+#[test]
+fn editor_split_screen_checklist_toggles_live_and_focus_returns() {
+    i_slint_backend_testing::init_no_event_loop();
+    let app = fixture("editor.json");
+    wire_mode_roundtrip(&app);
+
+    // The chip opens the split screen with the mode selector and the Equal
+    // checklist.
+    click(&button(&app, "and split equally"));
+    assert!(app.get_split_screen_open());
+    assert_eq!(app.get_sheet(), "");
+    assert_eq!(app.get_last_event(), "open_split_screen");
+    assert_label(&app, "Split");
+    assert_label(&app, "Equally");
+    assert_label(&app, "Custom");
+    assert_label(&app, "Remainder");
+
+    // Checklist rows toggle live and fire the participant callback.
+    let toggles = Rc::new(RefCell::new(Vec::new()));
+    let toggles_clone = toggles.clone();
+    app.on_participant_toggled(move |id, checked| {
+        toggles_clone.borrow_mut().push((id.to_string(), checked));
+    });
+    let bo_row = button(&app, "Bo");
+    assert_eq!(bo_row.accessible_checked(), Some(true));
+    click(&bo_row);
+    assert_eq!(bo_row.accessible_checked(), Some(false));
+    assert_eq!(app.get_last_event(), "toggle_split_participant");
+    assert_eq!(
+        &*toggles.borrow(),
+        &vec![("20000000-0000-0000-0000-000000000002".to_string(), false)]
+    );
+
+    // Done closes the screen, fires the done callback and returns focus to
+    // the chip that opened it.
+    let dones = counter();
+    app.on_split_screen_done(bump(&dones));
+    click(&button(&app, "Done"));
+    assert_eq!(dones.get(), 1);
+    assert!(!app.get_split_screen_open());
+    assert_eq!(app.get_last_event(), "split_screen_done");
+    assert_eq!(app.get_focus_target(), "mode");
+
+    // Switch to Custom through the screen selector; the form follows.
+    click(&button(&app, "and split equally"));
+    click(&button(&app, "Custom"));
+    assert_eq!(app.get_split_mode(), "custom");
+    click(&button(&app, "Done"));
+    assert!(!app.get_split_screen_open());
+
+    // In Custom mode the form pills open the screen instead of toggling,
+    // and focus returns to the pill that opened it.
+    let ana_pill = button(&app, "Ana");
+    click(&ana_pill);
+    assert!(app.get_split_screen_open());
+    assert_eq!(app.get_last_event(), "open_split_screen");
+    assert_eq!(
+        app.get_split_screen_opener(),
+        "split-pill-20000000-0000-0000-0000-000000000001"
+    );
+    assert_eq!(
+        toggles.borrow().len(),
+        1,
+        "the pill opened the screen instead of toggling"
+    );
+    click(&button(&app, "Done"));
+    assert!(!app.get_split_screen_open());
+    assert_eq!(
+        app.get_focus_target(),
+        "split-pill-20000000-0000-0000-0000-000000000001"
+    );
+
+    // Hardware Back from the screen fires the cancel callback and returns
+    // focus to the opener.
+    click(&button(&app, "and split custom"));
+    assert!(app.get_split_screen_open());
+    let cancels = counter();
+    app.on_split_screen_cancelled(bump(&cancels));
+    assert!(app.invoke_back_pressed());
+    assert_eq!(cancels.get(), 1);
+    assert!(!app.get_split_screen_open());
+    assert_eq!(app.get_last_event(), "split_screen_cancelled");
+    assert_eq!(app.get_focus_target(), "mode");
 }
 
 #[test]
@@ -1373,9 +1550,12 @@ fn shell_mode_switch_preserves_selection_text_and_save_semantics() {
     let ana_text = ana.to_string();
     let bo_text = bo.to_string();
 
-    fixture
-        .app
-        .invoke_participant_toggled(bo_text.clone().into(), false);
+    // Membership changes now reach core only through the split sheet's Done
+    // (row 03 staging); this test drives core mode-switch semantics directly.
+    fixture.dispatch(Event::ToggleDraftParticipant {
+        id: bo,
+        checked: false,
+    });
     fixture.app.invoke_change_mode("custom".into());
     assert_eq!(share_input(&fixture.app, &ana_text), "1/1");
     assert_eq!(share_input(&fixture.app, &bo_text), "");
@@ -1392,9 +1572,10 @@ fn shell_mode_switch_preserves_selection_text_and_save_semantics() {
     assert_eq!(share_input(&fixture.app, &ana_text), "6");
     assert_eq!(share_input(&fixture.app, &bo_text), "6");
 
-    fixture
-        .app
-        .invoke_participant_toggled(bo_text.clone().into(), false);
+    fixture.dispatch(Event::ToggleDraftParticipant {
+        id: bo,
+        checked: false,
+    });
     fixture.app.invoke_change_mode("custom".into());
     assert_eq!(share_input(&fixture.app, &ana_text), "1/1");
     assert_eq!(share_input(&fixture.app, &bo_text), "");
@@ -1422,10 +1603,99 @@ fn shell_mode_switch_preserves_selection_text_and_save_semantics() {
     assert!(fixture.app.get_save_enabled());
 
     fixture.app.invoke_change_mode("equal".into());
+    fixture.dispatch(Event::ToggleDraftParticipant {
+        id: ana,
+        checked: false,
+    });
+    assert!(!fixture.app.get_save_enabled());
+}
+
+#[test]
+fn shell_split_screen_live_edits_done_keeps_back_restores() {
+    i_slint_backend_testing::init_no_event_loop();
+    let fixture = ShellFixture::new("split-screen");
+    fixture.open_editor();
+    fixture.wire();
+    let ana = member_id(&fixture.core, "Ana");
+    let bo = member_id(&fixture.core, "Bo");
+    let bo_text = bo.to_string();
+
+    fn core_checked(core: &SharedCore, id: Uuid) -> bool {
+        core.borrow()
+            .view()
+            .editor
+            .equal_participants
+            .iter()
+            .find(|participant| participant.id == id)
+            .map(|participant| participant.checked)
+            .unwrap()
+    }
+    fn core_mode(core: &SharedCore) -> SplitMode {
+        core.borrow().view().editor.split_mode
+    }
+    fn core_share(core: &SharedCore, id: Uuid) -> String {
+        core.borrow()
+            .view()
+            .editor
+            .custom_shares
+            .iter()
+            .find(|share| share.member_id == id)
+            .map(|share| share.input.clone())
+            .unwrap()
+    }
+
+    // The default draft splits between everyone, in Equal mode.
+    assert!(core_checked(&fixture.core, ana));
+    assert!(core_checked(&fixture.core, bo));
+    assert_eq!(core_mode(&fixture.core), SplitMode::Equal);
+
+    // Opening the screen through the chip snapshots the draft in core.
+    click(&button(&fixture.app, "and split equally"));
+    assert!(fixture.app.get_split_screen_open());
+
+    // Edits apply LIVE: a checklist toggle moves core immediately.
     fixture
         .app
-        .invoke_participant_toggled(ana_text.clone().into(), false);
-    assert!(!fixture.app.get_save_enabled());
+        .invoke_participant_toggled(bo_text.clone().into(), false);
+    assert!(core_checked(&fixture.core, ana));
+    assert!(!core_checked(&fixture.core, bo));
+    assert!(fixture.app.get_save_enabled());
+
+    // Mode switches and share inputs are live too.
+    fixture.app.invoke_change_mode("custom".into());
+    assert_eq!(core_mode(&fixture.core), SplitMode::Custom);
+    fixture
+        .app
+        .invoke_custom_share_changed(bo_text.clone().into(), "6".into());
+    assert_eq!(core_share(&fixture.core, bo), "6");
+
+    // Done keeps the live draft (clicked, so the full Slint wiring runs:
+    // close + focus return + the core close event).
+    click(&button(&fixture.app, "Done"));
+    assert!(!fixture.app.get_split_screen_open());
+    assert!(!core_checked(&fixture.core, bo));
+    assert_eq!(core_mode(&fixture.core), SplitMode::Custom);
+    assert_eq!(core_share(&fixture.core, bo), "6");
+
+    // A new visit snapshots again; Back restores the entry state exactly.
+    click(&button(&fixture.app, "and split custom"));
+    assert!(fixture.app.get_split_screen_open());
+    let entry_mode = core_mode(&fixture.core);
+    let entry_bo_checked = core_checked(&fixture.core, bo);
+    let entry_bo_share = core_share(&fixture.core, bo);
+    fixture.app.invoke_change_mode("remainder".into());
+    fixture
+        .app
+        .invoke_participant_toggled(bo_text.clone().into(), true);
+    fixture
+        .app
+        .invoke_custom_share_changed(bo_text.clone().into(), "3".into());
+    assert_eq!(core_mode(&fixture.core), SplitMode::Remainder);
+    click(&button(&fixture.app, "Back"));
+    assert!(!fixture.app.get_split_screen_open());
+    assert_eq!(core_mode(&fixture.core), entry_mode);
+    assert_eq!(core_checked(&fixture.core, bo), entry_bo_checked);
+    assert_eq!(core_share(&fixture.core, bo), entry_bo_share);
 }
 
 #[test]

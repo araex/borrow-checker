@@ -555,7 +555,9 @@ fn set_editor_view(ui: &AppWindow, vm: &ViewModel) {
             item
         })
         .collect()));
-    ui.set_empty_split(editor.split_mode == SplitMode::Equal && !editor.can_save);
+    // The empty-selection warning shows in every mode whenever the draft
+    // cannot be saved (no participation, or an unrepaired stale member).
+    ui.set_empty_split(!editor.can_save);
     ui.set_save_enabled(editor.can_save);
     ui.set_save_hint(ss(editor.save_hint.clone()));
     ui.set_custom_share_hint(ss(editor.custom_hint.clone()));
@@ -571,6 +573,33 @@ fn set_editor_view(ui: &AppWindow, vm: &ViewModel) {
         .unwrap_or_default()));
     ui.set_split_summary(ss(editor.each_text.clone()));
     ui.set_equal_preview_visible(editor.equal_preview_visible);
+    // Member pills are mode-aware (core EditorVm.split_pills): Equal mirrors
+    // the picked members; Custom/Remainder follow the share inputs. In
+    // Equal mode a pill toggles membership inline; in Custom/Remainder it
+    // opens the split screen, so its label says so.
+    let opens_screen = editor.split_mode != SplitMode::Equal;
+    ui.set_split_pills(mrc(editor
+        .split_pills
+        .iter()
+        .map(|pill| {
+            let mut item =
+                participant_item(pill.id, &pill.display_name, pill.checked, pill.color_index);
+            item.valid = pill.valid;
+            item.impact = ss(pill.impact.clone().unwrap_or_default());
+            if opens_screen {
+                item.accessible_label = ss(format!(
+                    "{}, {}. Open the split screen",
+                    pill.display_name,
+                    if pill.checked {
+                        "in the split"
+                    } else {
+                        "not in the split"
+                    }
+                ));
+            }
+            item
+        })
+        .collect()));
     ui.set_remainder_text(ss(editor.remainder_text.clone()));
     ui.set_remainder_ok(editor.preview_valid);
     ui.set_preview_valid(editor.preview_valid);
@@ -834,6 +863,7 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
     let page = page_for_screen(vm.screen);
     if ui.get_page().as_str() != page {
         ui.set_sheet(ss(""));
+        ui.set_split_screen_open(false);
         ui.set_balance_lines_expanded(false);
     }
     ui.set_page(ss(page));
@@ -3769,9 +3799,21 @@ fn wire_callbacks(
     }
     {
         let ui_handle = ui.as_weak();
-        ui.on_open_mode(move || {
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_open_split_screen(move || {
             if let Some(ui) = ui_handle.upgrade() {
-                ui.set_sheet(ss("mode"));
+                // Core snapshots the draft so Back from the split screen can
+                // restore it exactly (the shell cannot read the raw draft,
+                // and custom-row existence affects save semantics).
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::SnapshotSplitDraft,
+                    last_form_context.as_ref(),
+                );
             }
         });
     }
@@ -3893,6 +3935,8 @@ fn wire_callbacks(
         let last_form_context = last_form_context.clone();
         ui.on_participant_toggled(move |id, checked| {
             if let Some(ui) = ui_handle.upgrade() {
+                // Live dispatch: form pills (Equal mode) and the split
+                // screen's checklist both apply to the draft immediately.
                 set_participant_local(&ui, &id, checked);
                 let entity_id = parse_id(&id);
                 if let Some(entity_id) = entity_id {
@@ -3907,6 +3951,43 @@ fn wire_callbacks(
                         last_form_context.as_ref(),
                     );
                 }
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_split_screen_done(move || {
+            if let Some(ui) = ui_handle.upgrade() {
+                // Done keeps the live draft and drops the snapshot.
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::CloseSplitScreen { restore: false },
+                    last_form_context.as_ref(),
+                );
+            }
+        });
+    }
+    {
+        let ui_handle = ui.as_weak();
+        let core = core.clone();
+        let storage = storage.clone();
+        let last_form_context = last_form_context.clone();
+        ui.on_split_screen_cancelled(move || {
+            if let Some(ui) = ui_handle.upgrade() {
+                // Back discards the visit: core restores the snapshot taken
+                // when the screen opened.
+                dispatch(
+                    &ui,
+                    &core,
+                    &storage,
+                    Event::CloseSplitScreen { restore: true },
+                    last_form_context.as_ref(),
+                );
             }
         });
     }

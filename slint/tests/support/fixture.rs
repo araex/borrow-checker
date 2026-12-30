@@ -734,6 +734,27 @@ pub(super) fn fixture(name: &str) -> AppWindow {
                 .collect(),
         ));
     }
+    if value.get("split-pills").is_some() {
+        app.set_split_pills(model(
+            items(&value, "split-pills")
+                .iter()
+                .map(participant)
+                .collect(),
+        ));
+    } else if value.get("equal-participants").is_some() {
+        // Default: pills mirror the equal-participant list (Equal mode).
+        // Custom/Remainder fixtures that need participation derived from
+        // share inputs carry an explicit "split-pills" array.
+        let participants = app.get_equal_participants();
+        let mut pills = Vec::new();
+        for index in 0..participants.row_count() {
+            if let Some(pill) = participants.row_data(index) {
+                pills.push(pill);
+            }
+        }
+        app.set_split_pills(model(pills));
+    }
+    bool_property!("split-screen-open", set_split_screen_open);
     if value.get("custom-shares").is_some() {
         app.set_custom_shares(model(
             items(&value, "custom-shares")
