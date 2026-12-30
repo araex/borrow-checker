@@ -8,7 +8,8 @@ use std::path::Path;
 use borrowchecker_slint::{
     ActivityItem, AppWindow, BalanceAmountItem, BalanceItem, ChoiceItem, CustomShareItem,
     DisputeItem, EntityItem, ExpenseItem, HeaderLineItem, ImportMapRow, LedgerItem,
-    NewGroupParticipantItem, ParticipantItem, SettingsMemberItem, SplitRowItem, StagedPersonItem,
+    NewGroupParticipantItem, ParticipantItem, SettingsMemberItem, SettlementPlanErrorItem,
+    SettlementTransferItem, SplitRowItem, StagedPersonItem,
 };
 use serde_json::Value;
 use slint::{ComponentHandle as _, Model as _, ModelRc, SharedString, VecModel};
@@ -291,6 +292,33 @@ fn balance(value: &Value) -> BalanceItem {
         estimated_total: text(value, "estimated_total"),
         avatar_color: color(value),
         initial: text(value, "initial"),
+    }
+}
+
+fn settlement_transfer(value: &Value) -> SettlementTransferItem {
+    SettlementTransferItem {
+        from_name: text(value, "from_name"),
+        to_name: text(value, "to_name"),
+        amount_text: text(value, "amount_text"),
+        currency: text(value, "currency"),
+        accessible_label: text_or(
+            value,
+            "accessible_label",
+            format!(
+                "{} pays {} {} {}",
+                text(value, "from_name"),
+                text(value, "to_name"),
+                text(value, "amount_text"),
+                text(value, "currency")
+            ),
+        ),
+    }
+}
+
+fn settlement_plan_error(value: &Value) -> SettlementPlanErrorItem {
+    SettlementPlanErrorItem {
+        currency: text(value, "currency"),
+        message: text(value, "message"),
     }
 }
 
@@ -750,6 +778,25 @@ pub(super) fn fixture(name: &str) -> AppWindow {
     if value.get("history").is_some() {
         app.set_history(model(
             items(&value, "history").iter().map(activity).collect(),
+        ));
+    }
+    bool_property!("settlement-plan-requested", set_settlement_plan_requested);
+    bool_property!("has-settlement-plan", set_has_settlement_plan);
+    bool_property!("settlement-plan-proven", set_settlement_plan_proven);
+    if value.get("settlement-transfers").is_some() {
+        app.set_settlement_transfers(model(
+            items(&value, "settlement-transfers")
+                .iter()
+                .map(settlement_transfer)
+                .collect(),
+        ));
+    }
+    if value.get("settlement-plan-errors").is_some() {
+        app.set_settlement_plan_errors(model(
+            items(&value, "settlement-plan-errors")
+                .iter()
+                .map(settlement_plan_error)
+                .collect(),
         ));
     }
     if value.get("disputes").is_some() {
