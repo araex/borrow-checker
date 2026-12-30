@@ -2,6 +2,11 @@ plugins {
     id 'com.android.application'
 }
 
+// Release signing comes from the environment so CI can sign without any
+// secrets committed to the repo (one-time setup in docs/RELEASING.md).
+// Builds without ANDROID_KEYSTORE_PATH stay unsigned, exactly as before.
+def keystorePath = System.getenv("ANDROID_KEYSTORE_PATH")
+
 android {
     namespace 'dev.borrowchecker.poc'
     compileSdk 35
@@ -13,6 +18,17 @@ android {
         targetSdk 35
         versionCode 1
         versionName "0.1.0"
+    }
+
+    if (keystorePath != null) {
+        signingConfigs {
+            release {
+                storeFile file(keystorePath)
+                storePassword System.getenv("ANDROID_STORE_PASSWORD")
+                keyAlias System.getenv("ANDROID_KEY_ALIAS")
+                keyPassword System.getenv("ANDROID_KEY_PASSWORD")
+            }
+        }
     }
 
     // The Rust cdylib built by cargo-ndk is placed here per ABI:
@@ -29,6 +45,9 @@ android {
         }
         release {
             minifyEnabled false
+            if (keystorePath != null) {
+                signingConfig signingConfigs.release
+            }
         }
     }
 }
