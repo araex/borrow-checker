@@ -976,42 +976,56 @@ fn home_header_height_is_fixed_when_dispute_appears() {
 }
 
 #[test]
-fn home_header_currency_lines_cap_at_two_and_toggle_expands() {
+fn home_header_shows_three_currencies_without_a_toggle() {
     i_slint_backend_testing::init_no_event_loop();
-    let app = fixture("home.json");
-    app.set_balance_lines(model(vec![
-        HeaderLineItem {
-            text: "You are owed 47.60 EUR".into(),
-            direction: 1,
-        },
-        HeaderLineItem {
-            text: "You are owed 20.00 USD".into(),
-            direction: 1,
-        },
-        HeaderLineItem {
-            text: "You owe 5.00 JPY".into(),
-            direction: -1,
-        },
-    ]));
-    // Collapsed: the first two lines render, the third waits behind the toggle.
+    let app = fixture("home_fx.json");
     assert_label(&app, "You are owed 47.60 EUR");
     assert_label(&app, "You are owed 20.00 USD");
-    assert!(
-        ElementHandle::find_by_accessible_label(&app, "You owe 5.00 JPY")
-            .next()
-            .is_none(),
-        "third currency line must stay hidden while collapsed"
-    );
-    // The down-arrow toggle expands to all lines, the up-arrow collapses back.
-    click(&button(&app, "Show all balance lines"));
     assert_label(&app, "You owe 5.00 JPY");
-    click(&button(&app, "Collapse balance lines"));
     assert!(
-        ElementHandle::find_by_accessible_label(&app, "You owe 5.00 JPY")
+        ElementHandle::find_by_accessible_label(&app, "Balance header")
             .next()
-            .is_none(),
-        "third currency line must hide again after collapsing"
+            .unwrap()
+            .query_descendants()
+            .match_accessible_role(AccessibleRole::Button)
+            .find_first()
+            .is_none()
     );
+}
+
+#[test]
+fn home_header_counts_hidden_currencies_and_toggles_them_together() {
+    i_slint_backend_testing::init_no_event_loop();
+    let app = fixture("home_fx.json");
+    let mut lines: Vec<_> = app.get_balance_lines().iter().collect();
+    lines.push(HeaderLineItem {
+        text: "You owe 10.00 CHF".into(),
+        direction: -1,
+    });
+    app.set_balance_lines(model(lines));
+    let assert_collapsed = || {
+        assert_label(&app, "You are owed 47.60 EUR");
+        assert_label(&app, "You are owed 20.00 USD");
+        for label in ["You owe 5.00 JPY", "You owe 10.00 CHF"] {
+            assert!(
+                ElementHandle::find_by_accessible_label(&app, label)
+                    .next()
+                    .is_none()
+            );
+        }
+    };
+    let header = ElementHandle::find_by_accessible_label(&app, "Balance header")
+        .next()
+        .unwrap();
+    assert_collapsed();
+    let collapsed_height = header.size().height;
+    click(&button(&app, "Show 2 more currencies"));
+    assert!(header.size().height > collapsed_height);
+    assert_label(&app, "You owe 5.00 JPY");
+    assert_label(&app, "You owe 10.00 CHF");
+    click(&button(&app, "Show fewer currencies"));
+    assert_collapsed();
+    assert_eq!(header.size().height, collapsed_height);
 }
 
 #[test]

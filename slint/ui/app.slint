@@ -547,11 +547,14 @@ component BalanceHeader inherits Rectangle {
     // One entry per non-zero currency balance of the viewer (fx design D11).
     in property <[HeaderLineItem]> lines: [];
     in-out property <bool> expanded: false;
+    // A disclosure row takes more room than a single secondary balance.
+    private property <bool> can-collapse: root.lines.length > 3;
+    private property <int> visible-count: root.can-collapse && !root.expanded ? 2 : root.lines.length;
     callback review();
     // The classic single-line and dispute states keep the reserved height so
     // tabs never move; multi-currency lines and the expanded state grow the
     // header to fit their content.
-    height: root.lines.length > 1 || root.expanded ? content.preferred-height : Metrics.header-height;
+    height: root.lines.length > 1 ? content.preferred-height : Metrics.header-height;
     clip: true;
     accessible-role: groupbox;
     accessible-label: "Balance header";
@@ -592,12 +595,11 @@ component BalanceHeader inherits Rectangle {
         }
         if !root.hidden && root.lines.length > 0: VerticalLayout {
             spacing: Metrics.s1;
-            // Collapsed shows at most two lines; the toggle reveals the rest.
-            for line[index] in root.lines: ChangingAmount {
-                visible: root.expanded || index < 2;
+            for index in root.visible-count: ChangingAmount {
+                property <HeaderLineItem> line: root.lines[index];
                 text: line.text;
                 font-family: index == 0 ? "Manrope" : "Inter";
-                font-size: index == 0 ? 30px : 18px;
+                font-size: index > 0 ? 18px : root.lines.length > 1 ? 24px : 30px;
                 font-weight: index == 0 ? 700 : 400;
                 color: line.direction > 0 ? Colors.positive : line.direction < 0 ? Colors.negative : Colors.ink;
                 min-height: index == 0 ? 40px : 24px;
@@ -605,18 +607,17 @@ component BalanceHeader inherits Rectangle {
                 wrap: word-wrap;
                 accessible-label: line.text;
             }
-            if root.lines.length > 2: Target {
-                min-height: 32px;
+            if root.can-collapse: Target {
+                property <string> label: root.expanded ? "Show fewer currencies" : "Show \{root.lines.length - root.visible-count} more currencies";
+                min-height: 40px;
                 focus-id: "balance-lines-toggle";
-                accessible-label: root.expanded ? "Collapse balance lines" : "Show all balance lines";
+                accessible-label: self.label;
                 clicked => { root.expanded = !root.expanded; }
                 Text {
-                    width: parent.width;
-                    height: 32px;
-                    text: root.expanded ? "▲" : "▼";
+                    text: parent.label;
                     font-size: 16px;
-                    color: Colors.muted;
-                    horizontal-alignment: center;
+                    font-weight: 600;
+                    color: parent.hovered ? Colors.action : Colors.muted;
                     vertical-alignment: center;
                 }
             }
