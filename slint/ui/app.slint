@@ -1538,7 +1538,7 @@ component BottomSheet inherits Rectangle {
     accessible-role: groupbox;
     accessible-label: root.kind == "payer" ? "Choose payer" : root.kind == "record-payment" ? "Record payment" : root.kind == "member" ? root.member.label : root.kind == "add-member" ? "Add member" : (root.kind == "import" || root.kind == "import-map" || root.kind == "import-pick") ? root.import-title : root.groups-title;
     accessible-description: root.kind == "member" && root.member.is_self ? root.member.label : "";
-    TouchArea { clicked => { root.dismiss(); } }
+    TouchArea { enabled: root.active; clicked => { root.dismiss(); } }
     sheet-focus := FocusScope {
         width: 100%; height: 100%;
         enabled: root.active;
@@ -1552,7 +1552,7 @@ component BottomSheet inherits Rectangle {
             border-width: 1px;
             border-radius: Metrics.radius-card;
             clip: true;
-            TouchArea { clicked => { } }
+            TouchArea { enabled: root.active; clicked => { } }
             VerticalLayout {
                 padding: Metrics.s4;
                 spacing: Metrics.s3;
