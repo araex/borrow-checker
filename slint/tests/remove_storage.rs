@@ -314,3 +314,29 @@ fn remove_storage_without_open_handle_deletes_git_clone() {
     drive.open_git_backend(&remote);
     assert!(repo_dir.exists(), "fresh clone re-downloaded");
 }
+
+#[test]
+fn storage_back_discards_edits_then_returns_to_the_opener() {
+    init_no_event_loop();
+    let _env = EnvGuard::new("storage-back");
+    let drive = RemoveApp::new();
+    drive.dispatch(Event::EnterBackendSetup);
+    assert!(!drive.app.invoke_back_pressed());
+    drive.open_json_backend();
+    for screen in [Screen::Onboarding, Screen::GroupDetail] {
+        drive.dispatch(Event::Navigate(screen));
+        let opener = drive.app.get_page();
+        drive.app.invoke_storage_clicked();
+        assert_eq!(drive.app.get_setup_return_page(), opener);
+        drive.app.set_editing_storage(true);
+        drive.app.invoke_setup_backend_changed("git".into());
+        drive.app.invoke_setup_secret_changed("discard me".into());
+        assert!(drive.app.invoke_back_pressed());
+        assert_eq!(drive.app.get_page(), "backend-setup");
+        assert_eq!(drive.app.get_setup_backend(), "json");
+        assert!(drive.app.get_setup_secret().is_empty());
+        assert!(!drive.app.get_editing_storage());
+        assert!(drive.app.invoke_back_pressed());
+        assert_eq!(drive.app.get_page(), opener);
+    }
+}

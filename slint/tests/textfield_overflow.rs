@@ -28,7 +28,7 @@
 //! git fields with over-long values, and asserts that (a) the page content is
 //! not pushed sideways out of the window, (b) every labeled element and every
 //! editor viewport stays inside the content column (measured off the
-//! full-width Continue button), (c) all three editors are visible, and (d)
+//! full-width Continue button), (c) all relevant editors are visible, and (d)
 //! moving the cursor to the end of an overflowing editor scrolls it left so
 //! the previously cut-off text becomes reachable.
 
@@ -42,6 +42,20 @@ use slint::ComponentHandle as _;
 
 #[test]
 fn long_setup_text_stays_inside_the_content_column() {
+    check_setup_fields("https://github.com/Wuestenschiff/bc-40c3-test.git", 2);
+}
+
+#[test]
+fn long_ssh_setup_text_stays_inside_the_content_column() {
+    check_setup_fields("git@github.com:Wuestenschiff/bc-40c3-test.git", 3);
+}
+
+#[test]
+fn local_repository_needs_only_the_path() {
+    check_setup_fields("/Users/example/my-long-local-repository-path.git", 1);
+}
+
+fn check_setup_fields(url: &str, field_count: usize) {
     init_no_event_loop();
     let app = AppWindow::new().unwrap();
     // show() must come before the property sets: `if` branches materialize on
@@ -57,7 +71,7 @@ fn long_setup_text_stays_inside_the_content_column() {
     app.set_page("backend-setup".into());
     app.set_setup_backend("git".into());
     // The URL from the bug report, then a token far longer than the field.
-    app.set_setup_remote_url("https://github.com/Wuestenschiff/bc-40c3-test.git".into());
+    app.set_setup_remote_url(url.into());
     app.set_setup_secret(
         "ghp_0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcd".into(),
     );
@@ -113,8 +127,8 @@ fn long_setup_text_stays_inside_the_content_column() {
         );
     }
 
-    // (c) The three editor viewports stay inside the content column, and all
-    // three editors are visible (if the form scrolled out of view, the
+    // (c) The editor viewports stay inside the content column, and all
+    // relevant editors are visible (if the form scrolled out of view, the
     // clipped elements are not found at all).
     let viewports: Vec<ElementHandle> =
         ElementHandle::find_by_element_id(&app, "TextField::editor-viewport").collect();
@@ -123,12 +137,8 @@ fn long_setup_text_stays_inside_the_content_column() {
         .into_iter()
         .filter(|e| e.accessible_role() == Some(AccessibleRole::TextInput))
         .collect();
-    assert_eq!(viewports.len(), 3, "expected 3 editor viewports");
-    assert_eq!(
-        editors.len(),
-        3,
-        "expected the 3 git-backend editors to be visible"
-    );
+    assert_eq!(viewports.len(), field_count);
+    assert_eq!(editors.len(), field_count);
     for vp in &viewports {
         let right = vp.absolute_position().x + vp.size().width;
         assert!(
