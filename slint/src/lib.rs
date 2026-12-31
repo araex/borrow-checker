@@ -4676,6 +4676,19 @@ fn android_main(app: slint::android::AndroidApp) {
     // Logger before Slint init so the earliest startup is captured; run()'s
     // own init is idempotent.
     logging::init();
+    // Parse the device's current system CAs from memory and add them directly
+    // to libgit2 before Slint or any worker starts. This avoids Android's
+    // incompatible CA directory hashes and OpenSSL `no-stdio` file loading;
+    // chain and hostname verification remain enabled.
+    match borrowchecker_storage_git::transport::initialize_android_tls() {
+        Ok(count) => tracing::info!(
+            certificates = count,
+            "configured Git HTTPS device system CA trust store"
+        ),
+        Err(error) => {
+            tracing::error!("failed to configure Git HTTPS device system CA trust store: {error}")
+        }
+    }
     // Capture the VM/activity pointers for the scan camera's JNI permission
     // calls before the backend init consumes the app handle.
     scan::init_android(&app);

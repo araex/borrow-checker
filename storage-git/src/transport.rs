@@ -34,6 +34,28 @@ use crate::creds::{self, RemoteCredentials};
 /// `HostKeyChanged`, taking precedence over all other classification.
 pub const HOST_KEY_MISMATCH_MARKER: &str = "borrowchecker-host-key-mismatch";
 
+/// Install the device's current system CA certificates directly into libgit2.
+///
+/// Rust reads the public system certificates and OpenSSL parses them from
+/// memory, avoiding Android's incompatible directory hashes and `no-stdio`
+/// file-loading failures. No roots or CA bundle are shipped, and chain and
+/// hostname verification remain enabled. Returns the number of certificates
+/// added to libgit2's trust store.
+///
+/// Call once during single-threaded process initialization, before Slint,
+/// workers, or any other libgit2 operation starts. The app does this from
+/// `android_main`; the `OnceLock` also prevents repeated global mutation.
+#[cfg(target_os = "android")]
+pub fn initialize_android_tls() -> Result<u32, StorageError> {
+    use std::sync::OnceLock;
+
+    static INIT: OnceLock<Result<u32, String>> = OnceLock::new();
+
+    INIT.get_or_init(|| crate::android_tls::install_system().map_err(|error| error.to_string()))
+        .clone()
+        .map_err(StorageError::InvalidData)
+}
+
 /// Direct SSH connection coordinates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SshEndpoint {

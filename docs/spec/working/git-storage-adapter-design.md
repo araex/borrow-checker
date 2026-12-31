@@ -1,7 +1,7 @@
 # Git storage adapter + pluggable backends — design
 
 **Status: implemented on `vibe/git2-storage`; desktop and Android build gates
-green (verified 2026-12-30: `cargo test --workspace` → 565 passed, 0 failed,
+green (verified 2026-12-31: `cargo test --workspace` → 568 passed, 0 failed,
 1 ignored; Clippy `-D warnings`, desktop build, and arm64-v8a/x86_64 debug APK
 all passed).**
 Branch: `vibe/git2-storage`. Supersedes the single-backend MVP wiring. Breaking
@@ -25,7 +25,10 @@ changes were allowed: no backward-compat layer, format v4
    dependency is accepted explicitly; Android/NDK builds are a required gate.
    Existing local Git backends are recreated rather than migrated. The
    canonical `git` CLI is used only as an independent test oracle, never as an
-   app runtime dependency.
+   app runtime dependency. On Android, startup reads the device's current
+   system CAs and adds each certificate directly to libgit2's OpenSSL store
+   from memory; no roots are bundled, and chain/hostname verification remains
+   enabled.
 2. **Repo layout**: append-only `changes/<change_id>.json` (change metadata +
    event list only), one git commit per change, **bare repo** at
    `<app-data>/repos/<sha256(remote_url)[:16]>/`. Branch defaults to `main`,
@@ -158,10 +161,11 @@ changes were allowed: no backward-compat layer, format v4
 - [x] storage crate event-sourced refactor (`Document`/`Change` without state, device-local `session`, `Reducer` returning `Fold`, `pending`, `manifest`, new `StorageError` variants, `adapter_ops`, `testkit`, format v4) + `Memory`. `HistoryEntry` gained `change_id` so the log can be regrouped into per-change files on import.
 - [x] storage-json crate (JsonFile moved out, contract suite via testkit)
 - [x] slint adapted: `reducer()` folds via core apply path, `&dyn Storage`/`Arc<dyn Storage>` plumbing, fail-fast prepare
-- [x] storage-git crate on git2/libgit2 (`repo`/`sync`/`transport`/`local`/`creds`/`journal`/`state`/`store_lock`): bare repo of `changes/<change_id>.json`, union-merge pull, FF-checked push gated resolve-before-push on `Fold.open_conflicts`, pending from remote-tracking ref, session sidecar; contract + two-device sync + git-CLI interop tests all green
+- [x] storage-git crate on git2/libgit2 (`repo`/`sync`/`transport`/`local`/`android_tls`/`creds`/`journal`/`state`/`store_lock`): bare repo of `changes/<change_id>.json`, union-merge pull, FF-checked push gated resolve-before-push on `Fold.open_conflicts`, pending from remote-tracking ref, session sidecar; contract + two-device sync + git-CLI interop tests all green
+- [x] Android HTTPS installs the device's current system CAs directly into libgit2 from memory, avoiding legacy directory hashes and `no-stdio` file loading; no roots are bundled. Emulator logcat confirmed 145 installed certificates and the user confirmed the HTTPS connection works
 - [x] core: sync flow `Event::Sync` → `Effect::Sync(SyncOperation)` → shell `Storage::sync()` → `Event::Synced` report (integrated/pushed/pending/version/model/conflicts/error; no persisted `data.synced`), storage-less boot + `BackendSetup` screen with `OpenBackend` effect round trip
 - [x] slint: `config.rs` (`BackendConfig` tagged enum `{"backend","backend_config"}`, app-state file 0600, `BORROWCHECKER_CONFIG` override, `open_storage()` factory, repo dir `repos/<hash(url)>/`), `SharedStorage` slot swapped on `OpenBackend` (destination validate-loaded before swap; no implicit dataset transfer), setup page in `app.slint`, sync effects wired in dispatch
-- [x] workspace green (verified 2026-12-30: 565 tests passed, 0 failed, 1 ignored; clippy `-D warnings` clean; desktop and arm64-v8a/x86_64 Android APK builds passed)
+- [x] workspace green (verified 2026-12-31: 568 tests passed, 0 failed, 1 ignored; clippy `-D warnings` clean; desktop and arm64-v8a/x86_64 Android APK builds passed)
 
 ## Crate map
 
@@ -169,7 +173,7 @@ changes were allowed: no backward-compat layer, format v4
 storage/         borrowchecker-storage: trait, types, adapter_ops, Memory, testkit
 storage-json/    borrowchecker-storage-json: JsonFile (single-file event log)
 storage-git/     borrowchecker-storage-git: git2/libgit2 bare-repo adapter
-                 src/{lib,repo,sync,transport,local,creds,journal,state,store_lock}.rs
+                 src/{lib,repo,sync,transport,local,android_tls,creds,journal,state,store_lock}.rs
                  + tests/{contract,core_reducer,creds,discovery_auth,faults,interop,sync}.rs + tests/common/
 core/            single apply path (apply_domain_event), Model::replay, sync flow (Event::Sync/Synced), BackendSetup
 slint/           src/config.rs (BackendConfig + app-state + factory), persist.rs (reducer,

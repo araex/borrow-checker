@@ -21,6 +21,9 @@
 //!   persisted binding runs the journaled binding procedure; reopening with
 //!   the same URL keeps the accepted tip and pending state.
 
+#[cfg(any(target_os = "android", test))]
+mod android_tls;
+
 pub mod creds;
 pub mod journal;
 pub mod local;

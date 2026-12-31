@@ -5137,6 +5137,32 @@
     {
         "type": "archive",
         "archive-type": "tar-gzip",
+        "url": "https://static.crates.io/crates/openssl/openssl-0.10.83.crate",
+        "sha256": "5afbb421262f92493420c49d81f59a59357241666f42859ed77403785685df51",
+        "dest": "cargo/vendor/openssl-0.10.83"
+    },
+    {
+        "type": "inline",
+        "contents": "{\"package\": \"5afbb421262f92493420c49d81f59a59357241666f42859ed77403785685df51\", \"files\": {}}",
+        "dest": "cargo/vendor/openssl-0.10.83",
+        "dest-filename": ".cargo-checksum.json"
+    },
+    {
+        "type": "archive",
+        "archive-type": "tar-gzip",
+        "url": "https://static.crates.io/crates/openssl-macros/openssl-macros-0.1.2.crate",
+        "sha256": "69b95b14a57dba1226deefbd9a1199f14bd1e8fbe47f87166ce2af627c8f7842",
+        "dest": "cargo/vendor/openssl-macros-0.1.2"
+    },
+    {
+        "type": "inline",
+        "contents": "{\"package\": \"69b95b14a57dba1226deefbd9a1199f14bd1e8fbe47f87166ce2af627c8f7842\", \"files\": {}}",
+        "dest": "cargo/vendor/openssl-macros-0.1.2",
+        "dest-filename": ".cargo-checksum.json"
+    },
+    {
+        "type": "archive",
+        "archive-type": "tar-gzip",
         "url": "https://static.crates.io/crates/openssl-probe/openssl-probe-0.1.6.crate",
         "sha256": "d05e27ee213611ffe7d6348b942e8f942b37114c00cc03cec254295a4a17852e",
         "dest": "cargo/vendor/openssl-probe-0.1.6"
