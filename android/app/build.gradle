@@ -16,8 +16,8 @@ android {
         // R3: min API 33 (Android 13)
         minSdk 33
         targetSdk 35
-        versionCode 2
-        versionName "0.99.2"
+        versionCode 3
+        versionName "0.99.3"
     }
 
     if (keystorePath != null) {

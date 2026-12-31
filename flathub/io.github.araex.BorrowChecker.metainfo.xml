@@ -59,6 +59,12 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.99.3" date="2026-12-31">
+      <description>
+        <p>Balances tab reorganized into sections with a record-payment sheet (one payment bound to a reviewed transfer, in its obligation currency); expense rows grouped by month and year with day numbers; new BorrowChecker brand identity with leaf-green primary buttons; navigation, split controls and committed changes now animate, with reduced-motion support.</p>
+        <p>Storage backend: the git adapter now uses git2 (libgit2) instead of puregit, with Android system CAs installed directly into libgit2. Pre-1.0 warning: the on-disk storage format and backend configuration may still change before 1.0 — back up your ledger before upgrading.</p>
+      </description>
+    </release>
     <release version="0.99.2" date="2026-12-30">
       <description>
         <p>Flat expense rows with a date column, payer line and per-row personal result; a reviewed split editor (two tabs, leftover switch, per-choice memory) plus a full split screen for all split modes; approximate amounts no longer show tilde markers; the add-member dialog opens directly from the identity gate.</p>
