@@ -909,6 +909,9 @@ component TransferRow inherits Target {
 // clickable: the row exposes core's accessible_label, the amount stays
 // unbroken with its code, and the check mark marks it completed.
 component RecordedRow inherits Rectangle {
+    in property <bool> highlight;
+    background: root.highlight ? #169e863d : transparent;
+    animate background { duration: root.highlight ? 0ms : Theme.emphasis; }
     in property <RecordedPaymentItem> item;
     in property <bool> is-last: false;
     accessible-role: groupbox;
@@ -2262,9 +2265,9 @@ component SplitScreen inherits Rectangle {
 
                 Rectangle {
                     height: root.switch-visible ? Metrics.touch : 0px;
-                    opacity: root.switch-visible ? 1 : 0;
+                    opacity: root.switch-visible ? 1 : 0.01;
                     clip: true;
-                    animate height, opacity { duration: Theme.standard; easing: Theme.movement; }
+                    animate opacity { duration: Theme.standard; easing: Theme.movement; }
                     if root.switch-visible || parent.height > 0px: HorizontalLayout {
                         spacing: Metrics.s2;
                         min-height: Metrics.touch;
@@ -3872,7 +3875,7 @@ export component AppWindow inherits Window {
                                         detail: "Nobody in " + root.group-title + " owes anything.";
                                     }
                                     for transfer[index] in root.displayed-transfers: TransferRow {
-                                        accessible-label: root.sheet == "" ? transfer.accessible_label : "";
+                                        accessible-label: root.sheet == "" && !self.leaving ? transfer.accessible_label : "";
                                         item: transfer;
                                         property <string> row-key: transfer.from_id + ":" + transfer.to_id + ":" + transfer.currency;
                                         leaving: root.exiting-transfer == self.row-key;
@@ -3909,8 +3912,7 @@ export component AppWindow inherits Window {
                                     }
                                     for payment[index] in root.recorded-payments: RecordedRow {
                                         item: payment;
-                                        background: root.payment-flash && index == 0 ? #169e863d : transparent;
-                                        animate background { duration: root.payment-flash ? 0ms : Theme.emphasis; }
+                                        highlight: root.payment-flash && index == 0;
                                         is-last: index == root.recorded-payments.length - 1;
                                     }
                                 }
@@ -4725,7 +4727,7 @@ export component AppWindow inherits Window {
 
         if root.split-screen-open || root.retain-split: SplitScreen {
             x: (1 - root.split-progress) * 20px;
-            opacity: root.split-progress;
+            opacity: max(0.01, root.split-progress);
             width: root.width;
             height: root.height;
             mode: root.split-mode;

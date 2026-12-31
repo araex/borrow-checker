@@ -1715,7 +1715,7 @@ fn dispatch(
     let draft = payment.then(|| last_form_context.borrow().settle_open_key.clone());
     let currency = ui.get_settle_currency();
     dispatch_backend(ui, core, &backend, storage, event, last_form_context);
-    if ui.get_reduced_motion() || ui.get_write_locked() {
+    if ui.get_reduced_motion() || ui.get_write_locked() || !ui.window().is_visible() {
         return;
     }
     if let Some(previous) = old_expenses {
