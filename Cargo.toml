@@ -27,11 +27,3 @@ uuid = { version = "1", features = ["v4", "serde"] }
 slint-build = "1.19"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-
-# Vendored puregit 0.0.2 with a one-function fix: the v2 capability
-# advertisement parser now skips a leading v1 `# service=` banner + flush
-# (GitHub's Babel prepends it even for Git-Protocol: version=2; canonical git
-# skips it too). Without this, HTTPS fetches from such servers silently
-# return zero refs. See vendor/puregit/src/protocol/v2.rs.
-[patch.crates-io]
-puregit = { path = "vendor/puregit" }

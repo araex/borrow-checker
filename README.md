@@ -9,7 +9,7 @@ settlement plans, manual settlements, member management, activity history,
 conflict review. Every change is recorded as an event envelope. Two storage
 backends behind the `Storage` trait, picked at the backend-setup screen:
 JSON file (`storage-json`) and git (`storage-git`, SSH/HTTPS/file via
-vendored puregit). Progress tracked in
+git2/libgit2). Progress tracked in
 [docs/spec/working/mvp-progress.md](docs/spec/working/mvp-progress.md).
 
 ## Run on desktop (Linux / macOS)

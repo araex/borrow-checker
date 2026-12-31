@@ -3,7 +3,7 @@ name = "borrowchecker-storage-git"
 version = "0.99.2"
 edition.workspace = true
 publish.workspace = true
-description = "Git storage adapter for BorrowChecker: append-only per-change files in a bare puregit repo, SSH/HTTPS/file transports, union-merge pulls"
+description = "Git storage adapter for BorrowChecker: append-only per-change files in a bare git2/libgit2 repo, SSH/HTTPS/file transports, union-merge pulls"
 
 [dependencies]
 borrowchecker-storage = { path = "../storage" }
@@ -11,10 +11,18 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 uuid.workspace = true
-puregit = { version = "0.0.2", features = ["server", "ssh", "http"] }
+git2 = { version = "0.22", features = ["https", "ssh", "vendored-libgit2", "vendored-openssl"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+# Exact libgit2-sys match is required: certificates are added to the same
+# process-global OpenSSL store used by git2. No CA roots are bundled.
+libgit2-sys = "=0.19.0"
+openssl = "0.10"
+foreign-types-shared = "0.1"
 
 [dev-dependencies]
 borrowchecker-core = { path = "../core" }
 borrowchecker-storage = { path = "../storage", features = ["testkit"] }
 bigdecimal.workspace = true
 chrono.workspace = true
+openssl = "0.10"

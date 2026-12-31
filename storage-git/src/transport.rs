@@ -1,15 +1,22 @@
 //! Remote transport selection and URL rules.
 //!
 //! - `ssh://[user@]host[:port]/path` and scp-style `[user@]host:path` use
-//!   puregit's own SSH transport with direct connection coordinates (never
-//!   `SshTransport::from_url`, which would read `~/.ssh/config`).
-//! - `https://` uses the HTTP transport with a separate token; userinfo,
+//!   git2's SSH transport (libssh2) with direct connection coordinates and
+//!   in-memory credentials (`Cred::ssh_key_from_memory`); the host key is
+//!   verified against the app-owned `known_hosts` pin in the certificate
+//!   check callback — ambient `~/.ssh/known_hosts` may be read by libgit2 but
+//!   is never trusted for authorization; ssh config and agents are not used.
+//! - `https://` uses git2's HTTP transport with a separate token supplied
+//!   through the credentials callback (`Cred::userpass_plaintext`); userinfo,
 //!   query and fragment are refused as `InvalidData` (credential
-//!   containment), and certificate validation is the library's own — a
+//!   containment), and certificate validation is libgit2's own built-in X509
+//!   check (the certificate callback returns `CertificatePassthrough`) — a
 //!   certificate failure surfaces as `Network` with the cause preserved.
 //! - Plain `http://` and every other scheme are `Unsupported`.
-//! - `file://` and plain paths use the loopback local transport (tests and
-//!   local repositories).
+//! - `file://` and plain paths are `Local`: they MUST NOT use git2's local
+//!   transport (it can exec `git-upload-pack`/`git-receive-pack`); the parent
+//!   implements an in-process loopback elsewhere. [`network_url`] and
+//!   [`callbacks`] reject `Local`.
 //!
 //! Ambiguous discovery (a transport or parse failure while reading the
 //! advertisement) is `InvalidData` at the call site, never proof of absence.
@@ -17,14 +24,37 @@
 use std::path::{Path, PathBuf};
 
 use borrowchecker_storage::StorageError;
-use puregit::server::LocalTransport;
-use puregit::transport::Transport;
-use puregit::transport::http::HttpTransport;
-use puregit::transport::ssh::SshTransport;
-use puregit::{HashAlgo, Repository};
+use git2::{CertificateCheckStatus, Cred, CredentialType, RemoteCallbacks};
 
 use crate::creds::{self, RemoteCredentials};
-use crate::repo::transport_error;
+
+/// Stable private marker embedded in the git2 error message when the SSH
+/// host-key certificate check rejects a presented key. [`map_discovery`] and
+/// [`transport_error`] match this marker to reliably produce
+/// `HostKeyChanged`, taking precedence over all other classification.
+pub const HOST_KEY_MISMATCH_MARKER: &str = "borrowchecker-host-key-mismatch";
+
+/// Install the device's current system CA certificates directly into libgit2.
+///
+/// Rust reads the public system certificates and OpenSSL parses them from
+/// memory, avoiding Android's incompatible directory hashes and `no-stdio`
+/// file-loading failures. No roots or CA bundle are shipped, and chain and
+/// hostname verification remain enabled. Returns the number of certificates
+/// added to libgit2's trust store.
+///
+/// Call once during single-threaded process initialization, before Slint,
+/// workers, or any other libgit2 operation starts. The app does this from
+/// `android_main`; the `OnceLock` also prevents repeated global mutation.
+#[cfg(target_os = "android")]
+pub fn initialize_android_tls() -> Result<u32, StorageError> {
+    use std::sync::OnceLock;
+
+    static INIT: OnceLock<Result<u32, String>> = OnceLock::new();
+
+    INIT.get_or_init(|| crate::android_tls::install_system().map_err(|error| error.to_string()))
+        .clone()
+        .map_err(StorageError::InvalidData)
+}
 
 /// Direct SSH connection coordinates.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -201,77 +231,97 @@ fn parse_scp_style(url: &str) -> Option<SshEndpoint> {
     })
 }
 
-/// Maps a discovery-phase puregit error: protocol and parse failures are
-/// ambiguous discovery (`InvalidData`, never proof of absence), unless their
-/// text carries a deterministic refusal — an auth or host-key rejection keeps
-/// its classification (the same text indicators [`transport_error`] uses), so
-/// a deterministic sign-in failure is not retried or reported as ambiguity.
-/// All other variants keep their [`transport_error`] classification.
-pub fn map_discovery(e: puregit::error::Error) -> StorageError {
-    use puregit::error::Error as E;
-    match &e {
-        E::Protocol(_) | E::Parse(_) => {
-            let text = e.to_string();
-            let lower = text.to_lowercase();
-            if text.contains("ssh: HostKeyRejected") || lower.contains("host key") {
-                StorageError::HostKeyChanged
-            } else if lower.contains("auth")
-                || lower.contains("permission denied")
-                || lower.contains("401")
-                || lower.contains("403")
-            {
-                StorageError::Auth
-            } else {
-                StorageError::InvalidData(format!("ambiguous remote discovery: {e}"))
-            }
-        }
-        _ => transport_error(e),
+// ---------- git2 callback construction ----------
+
+/// The URL to hand to `repo.remote_anonymous(url)` for a network remote.
+///
+/// `Local` is rejected: git2's local transport can exec
+/// `git-upload-pack`/`git-receive-pack`, which violates the connection
+/// isolation rules. The parent must implement an in-process loopback for
+/// `Local` remotes instead.
+pub fn network_url(remote: &Remote) -> Result<String, StorageError> {
+    match remote {
+        Remote::Local(_) => Err(invalid(
+            "local file:// remotes must use the in-process loopback transport, not git2",
+        )),
+        Remote::Ssh(_) | Remote::Https(_) => Ok(remote.sanitized()),
     }
 }
 
-/// Runs `f` with a connected transport for the remote, under the connection
-/// isolation rules: direct coordinates, the app-owned home for SSH material,
-/// and no ambient SSH config, agent or credential helper. The closure maps
-/// puregit errors itself ([`map_discovery`] for observation, [`transport_error`]
-/// for data phases) so each phase classifies failures correctly.
-pub fn with_transport<R>(
+/// Builds the git2 `RemoteCallbacks` for a network remote under the
+/// connection isolation rules: direct coordinates, the app-owned home for
+/// SSH material, and in-memory credentials only. Ambient SSH config, agents,
+/// credential helpers, and known_hosts are never trusted for authorization.
+///
+/// The returned callbacks own all credential material (cloned into `'static`
+/// closures), so they can be stored in `FetchOptions`/`PushOptions` or passed
+/// to `connect_auth` without lifetime ties to the caller.
+///
+/// `Local` is rejected (see [`network_url`]).
+pub fn callbacks(
     remote: &Remote,
     creds: &RemoteCredentials,
     home: Option<&Path>,
-    algo: HashAlgo,
-    f: impl FnOnce(&mut dyn Transport) -> Result<R, StorageError>,
-) -> Result<R, StorageError> {
+) -> Result<RemoteCallbacks<'static>, StorageError> {
     match remote {
-        Remote::Local(path) => {
-            let remote_repo = Repository::open(path).map_err(crate::repo::local_error)?;
-            let mut transport = LocalTransport::new(&remote_repo);
-            f(&mut transport)
-        }
-        Remote::Https(url) => {
-            let mut transport = HttpTransport::new(url.clone(), algo);
-            if let Some(token) = &creds.https_token {
-                let user = creds
-                    .https_user
-                    .clone()
-                    .unwrap_or_else(|| "x-access-token".to_string());
-                transport = transport.with_basic_auth(&user, token.expose());
-            }
-            f(&mut transport)
-        }
-        Remote::Ssh(endpoint) => with_ssh(endpoint, creds, home, algo, f),
+        Remote::Local(_) => Err(invalid(
+            "local file:// remotes must use the in-process loopback transport, not git2",
+        )),
+        Remote::Https(_) => Ok(https_callbacks(creds)),
+        Remote::Ssh(endpoint) => ssh_callbacks(endpoint, creds, home),
     }
 }
 
-/// Runs `f` with an SSH transport under the credential isolation rules:
-/// verified host-key pin, exclusively created temporary 0600 key file removed
-/// afterwards, and direct connection coordinates.
-fn with_ssh<R>(
+/// HTTPS callbacks: the credentials callback returns
+/// `Cred::userpass_plaintext` with the configured user (default
+/// `x-access-token`) and token; ambient credential helpers are never
+/// consulted. The certificate callback returns `CertificatePassthrough` so
+/// libgit2's built-in X509 validation remains authoritative; invalid
+/// certificates surface as `Network` with the cause preserved.
+fn https_callbacks(creds: &RemoteCredentials) -> RemoteCallbacks<'static> {
+    let user = creds
+        .https_user
+        .clone()
+        .unwrap_or_else(|| "x-access-token".to_string());
+    let token = creds.https_token.as_ref().map(|t| t.expose().to_string());
+
+    let mut cb = RemoteCallbacks::new();
+    cb.credentials(move |_url, _username_from_url, allowed_types| {
+        if !allowed_types.contains(CredentialType::USER_PASS_PLAINTEXT) {
+            return Err(git2::Error::new(
+                git2::ErrorCode::Auth,
+                git2::ErrorClass::Net,
+                "borrowchecker: HTTPS requires userpass-plaintext credentials; other credential types are refused",
+            ));
+        }
+        let token = token.as_ref().ok_or_else(|| {
+            git2::Error::new(
+                git2::ErrorCode::Auth,
+                git2::ErrorClass::Net,
+                "borrowchecker: no HTTPS token configured",
+            )
+        })?;
+        Cred::userpass_plaintext(&user, token)
+    });
+    cb.certificate_check(|_cert, _hostname| Ok(CertificateCheckStatus::CertificatePassthrough));
+    cb
+}
+
+/// SSH callbacks under the credential isolation rules.
+///
+/// Preflight (before any connection): requires an initialized app-owned home,
+/// verifies/pins the invitation exactly as before, and refuses a missing pin
+/// with `HostKeyChanged`. The credentials callback returns
+/// `Cred::ssh_key_from_memory` — never an agent, ambient ssh config, or a
+/// temp key file. The certificate callback compares BOTH the presented
+/// algorithm name and the raw key blob against the app-owned `known_hosts`
+/// pin; a mismatch returns a git2 error carrying [`HOST_KEY_MISMATCH_MARKER`]
+/// so error mapping reliably produces `HostKeyChanged`.
+fn ssh_callbacks(
     endpoint: &SshEndpoint,
     creds: &RemoteCredentials,
     home: Option<&Path>,
-    algo: HashAlgo,
-    f: impl FnOnce(&mut dyn Transport) -> Result<R, StorageError>,
-) -> Result<R, StorageError> {
+) -> Result<RemoteCallbacks<'static>, StorageError> {
     let home = home.ok_or_else(|| {
         invalid("SSH remotes require an app-owned credential home; call initialize_credential_home at startup")
     })?;
@@ -294,30 +344,147 @@ fn with_ssh<R>(
             }
         }
     }
+    // Load the pinned algorithm+blob for the certificate check.
+    let (pinned_algorithm, pinned_blob) =
+        creds::load_pinned_host_key(home, endpoint)?.ok_or(StorageError::HostKeyChanged)?;
+
+    // Private key: in-memory credentials require UTF-8 key material.
     let key = creds
         .ssh_key
         .as_ref()
         .ok_or_else(|| invalid("SSH remotes require a private key handed over as credentials"))?;
-    let key_file = creds::KeyFile::write(home, key)?;
-    // `SshTransport::new`, not `from_url`: `from_url` also reads
-    // `~/.ssh/config` of the home directory.
-    let mut transport = SshTransport::new(
-        &endpoint.user,
-        &endpoint.host,
-        endpoint.port,
-        &endpoint.path,
-        algo,
-    )
-    .with_key(
-        key_file.path().to_path_buf(),
-        key.passphrase.as_ref().map(|p| p.expose().to_string()),
-    )
-    // Explicit known_hosts from the app-owned credential home: the process
-    // HOME is deliberately not mutated, so the transport must not fall back
-    // to $HOME/.ssh/known_hosts.
-    .with_known_hosts_path(home.join(".ssh/known_hosts"));
-    let result = f(&mut transport);
-    drop(transport);
-    drop(key_file);
-    result
+    let private_key_utf8 = std::str::from_utf8(&key.private_key)
+        .map_err(|_| {
+            invalid("the SSH private key is not valid UTF-8; in-memory credentials require UTF-8 key material")
+        })?
+        .to_string();
+    let passphrase = key.passphrase.as_ref().map(|p| p.expose().to_string());
+    let username = endpoint.user.clone();
+
+    let mut cb = RemoteCallbacks::new();
+    cb.credentials(move |_url, username_from_url, allowed_types| {
+        let user = username_from_url.unwrap_or(&username);
+        // Answer a bare username query; never fall back to agent, default,
+        // interactive, or path-based key auth.
+        if allowed_types.contains(CredentialType::USERNAME)
+            && !allowed_types.contains(CredentialType::SSH_MEMORY)
+        {
+            return Cred::username(user);
+        }
+        if !allowed_types.contains(CredentialType::SSH_MEMORY) {
+            return Err(git2::Error::new(
+                git2::ErrorCode::Auth,
+                git2::ErrorClass::Net,
+                "borrowchecker: only in-memory SSH key credentials are supported; agent, path and interactive auth are refused",
+            ));
+        }
+        Cred::ssh_key_from_memory(user, None, &private_key_utf8, passphrase.as_deref())
+    });
+    cb.certificate_check(move |cert, _hostname| {
+        let hostkey = cert.as_hostkey().ok_or_else(|| {
+            git2::Error::new(
+                git2::ErrorCode::GenericError,
+                git2::ErrorClass::Net,
+                "borrowchecker: expected an SSH host-key certificate",
+            )
+        })?;
+        let presented_blob = hostkey.hostkey().ok_or_else(|| {
+            git2::Error::new(
+                git2::ErrorCode::GenericError,
+                git2::ErrorClass::Net,
+                format!("{HOST_KEY_MISMATCH_MARKER}: SSH host key has no raw blob"),
+            )
+        })?;
+        // Decode the algorithm from the wire-format blob ourselves. git2
+        // 0.22's `hostkey_type()` panics on raw key types it does not know.
+        let presented_algorithm = creds::blob_algorithm(presented_blob).map_err(|error| {
+            git2::Error::new(
+                git2::ErrorCode::GenericError,
+                git2::ErrorClass::Net,
+                format!(
+                    "{HOST_KEY_MISMATCH_MARKER}: cannot decode presented host key algorithm: {error}"
+                ),
+            )
+        })?;
+        if presented_algorithm == pinned_algorithm && presented_blob == pinned_blob.as_slice() {
+            Ok(CertificateCheckStatus::CertificateOk)
+        } else {
+            Err(git2::Error::new(
+                git2::ErrorCode::GenericError,
+                git2::ErrorClass::Net,
+                format!(
+                    "{HOST_KEY_MISMATCH_MARKER}: presented host key ({presented_algorithm}) does not match the pinned key ({pinned_algorithm})"
+                ),
+            ))
+        }
+    });
+    Ok(cb)
+}
+
+// ---------- error mapping ----------
+
+/// Maps a git2 error from the discovery phase. The host-key mismatch marker
+/// takes precedence over all other classification. Auth refusals keep their
+/// deterministic `Auth` classification (never retried); certificate failures
+/// are `Network` with the cause preserved; everything else during discovery
+/// is ambiguous (`InvalidData`, never proof of absence).
+pub fn map_discovery(e: git2::Error) -> StorageError {
+    let text = e.message().to_string();
+    if text.contains(HOST_KEY_MISMATCH_MARKER) {
+        return StorageError::HostKeyChanged;
+    }
+    if e.code() == git2::ErrorCode::Auth {
+        return StorageError::Auth;
+    }
+    if e.code() == git2::ErrorCode::Certificate {
+        return StorageError::Network(text);
+    }
+    let lower = text.to_lowercase();
+    if lower.contains("auth")
+        || lower.contains("permission denied")
+        || lower.contains("401")
+        || lower.contains("403")
+    {
+        return StorageError::Auth;
+    }
+    if lower.contains("host key") || lower.contains("hostkey") {
+        return StorageError::HostKeyChanged;
+    }
+    // Network-class errors during discovery are retryable Network failures,
+    // not ambiguous discovery.
+    if e.class() == git2::ErrorClass::Net
+        || e.class() == git2::ErrorClass::Ssl
+        || e.class() == git2::ErrorClass::Os
+    {
+        return StorageError::Network(text);
+    }
+    StorageError::InvalidData(format!("ambiguous remote discovery: {text}"))
+}
+
+/// Maps a git2 error from a data phase (fetch/push). The host-key mismatch
+/// marker takes precedence; auth and certificate failures keep their
+/// classification; everything else is `Network` with the cause preserved.
+pub fn transport_error(e: git2::Error) -> StorageError {
+    let text = e.message().to_string();
+    if text.contains(HOST_KEY_MISMATCH_MARKER) {
+        return StorageError::HostKeyChanged;
+    }
+    if e.code() == git2::ErrorCode::Auth {
+        return StorageError::Auth;
+    }
+    if e.code() == git2::ErrorCode::Certificate {
+        return StorageError::Network(text);
+    }
+    let lower = text.to_lowercase();
+    if lower.contains("auth")
+        || lower.contains("permission denied")
+        || lower.contains("401")
+        || lower.contains("403")
+    {
+        return StorageError::Auth;
+    }
+    if lower.contains("host key") || lower.contains("hostkey") {
+        return StorageError::HostKeyChanged;
+    }
+    StorageError::Network(text)
 }

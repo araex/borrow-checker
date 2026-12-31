@@ -1,10 +1,8 @@
 //! Device-local credentials and SSH connection isolation.
 //!
-//! - The host hands the SSH private key as bytes; because `puregit` 0.0.2's
-//!   `SshTransport::with_key` accepts a file path only, the adapter writes the
-//!   key to an exclusively created temporary 0600 file inside the app-owned
-//!   home for each connection and removes it afterwards (normal, error and
-//!   next-start cleanup).
+//! - The host hands the SSH private key as bytes; git2's
+//!   `Cred::ssh_key_from_memory` accepts the key as an in-memory UTF-8
+//!   string, so connections never write key files.
 //! - The QR invitation's host key material (endpoint, declared algorithm,
 //!   complete public key line, fingerprint) is verified before any pin write
 //!   or connection: the endpoint must match the bound URL after normalizing
@@ -19,17 +17,15 @@
 //!   `.ssh`, and removes `SSH_AUTH_SOCK` (no ambient agent) before workers
 //!   start. The process `HOME` is deliberately NOT mutated: that would
 //!   silently relocate the app's own XDG paths (config, data, cache) under
-//!   the credential home. Instead the SSH transport is handed the app-owned
-//!   `known_hosts` path explicitly (see `transport::with_ssh` and puregit's
-//!   `SshTransport::with_known_hosts_path`).
+//!   the credential home. Instead the SSH certificate check compares the
+//!   presented host key against the app-owned `known_hosts` pin directly
+//!   (see `transport::callbacks` and [`load_pinned_host_key`]); ambient
+//!   `~/.ssh/known_hosts` may be read by libgit2 before the callback, but is
+//!   never trusted for authorization.
 //! - Passwords, tokens and private keys never appear in persisted URLs,
 //!   config or journals; those carry only the sanitized bound URL.
 
-use std::fs::OpenOptions;
-use std::io::Write;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 
 use borrowchecker_storage::StorageError;
 use sha2::{Digest, Sha256};
@@ -38,8 +34,6 @@ use crate::transport::SshEndpoint;
 
 /// The marker file naming an app-owned credential home.
 pub const HOME_MARKER: &str = ".borrowchecker-home";
-/// The prefix of the temporary per-connection key files.
-pub const KEY_FILE_PREFIX: &str = ".borrowchecker-key-";
 
 fn invalid(message: impl Into<String>) -> StorageError {
     StorageError::InvalidData(message.into())
@@ -209,7 +203,7 @@ fn decode_public_key_line(public_key: &str) -> Result<(String, Vec<u8>), Storage
 
 /// Reads the algorithm string embedded at the start of an SSH key blob
 /// (wire format: uint32 length + bytes).
-fn blob_algorithm(blob: &[u8]) -> Result<String, StorageError> {
+pub(crate) fn blob_algorithm(blob: &[u8]) -> Result<String, StorageError> {
     if blob.len() < 4 {
         return Err(invalid("the host key blob is too short"));
     }
@@ -368,98 +362,32 @@ pub fn has_pin(home: &Path, endpoint: &SshEndpoint) -> Result<bool, StorageError
     Ok(lookup_pin(&text, endpoint).is_some())
 }
 
-// ---------- temporary key files ----------
-
-static KEY_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// An exclusively created temporary 0600 key file, removed on drop. Only the
-/// exact path this process created is ever removed.
-pub struct KeyFile {
-    path: PathBuf,
-    dev: u64,
-    ino: u64,
-}
-
-impl KeyFile {
-    /// Writes the key bytes to a fresh exclusively created 0600 file in `home`.
-    pub fn write(home: &Path, key: &SshKey) -> Result<Self, StorageError> {
-        require_real_directory(home, "the credential home")?;
-        for _ in 0..100 {
-            let unique = KEY_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.subsec_nanos())
-                .unwrap_or(0);
-            let path = home.join(format!(
-                "{KEY_FILE_PREFIX}{}-{unique}-{nanos}",
-                std::process::id()
-            ));
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&path)
-            {
-                Ok(mut file) => {
-                    file.write_all(&key.private_key)?;
-                    file.sync_all()?;
-                    let metadata = file.metadata()?;
-                    return Ok(KeyFile {
-                        path,
-                        dev: metadata.dev(),
-                        ino: metadata.ino(),
-                    });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(StorageError::Io(e)),
-            }
-        }
-        Err(io_message("could not allocate a temporary key file name"))
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for KeyFile {
-    fn drop(&mut self) {
-        // Remove only while the path is still the very file we created
-        // (device and inode identity, not just file type); never unlink a
-        // replacement.
-        if let Ok(metadata) = std::fs::symlink_metadata(&self.path)
-            && metadata.file_type().is_file()
-            && metadata.dev() == self.dev
-            && metadata.ino() == self.ino
-        {
-            let _ = std::fs::remove_file(&self.path);
-        }
-    }
-}
-
-/// Next-start cleanup of temporary key files left behind by a crash. Only
-/// regular files with our prefix inside the app-owned home are removed;
-/// anything else (a symlink, a foreign file) is left untouched.
-pub fn cleanup_startup_keys(home: &Path) -> Result<(), StorageError> {
-    let entries = match std::fs::read_dir(home) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+/// Loads the pinned `(algorithm, blob)` for an endpoint from the app-owned
+/// `known_hosts`. Returns `Ok(None)` when no pin exists. Used by the git2
+/// SSH certificate check to compare the presented host key against the pin.
+pub fn load_pinned_host_key(
+    home: &Path,
+    endpoint: &SshEndpoint,
+) -> Result<Option<(String, Vec<u8>)>, StorageError> {
+    let path = home.join(".ssh").join("known_hosts");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(StorageError::Io(e)),
     };
-    for entry in entries {
-        let entry = entry?;
-        let name = entry.file_name().to_string_lossy().to_string();
-        if !name.starts_with(KEY_FILE_PREFIX) {
+    let field = host_field(&endpoint.host, endpoint.port);
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let path = entry.path();
-        if let Ok(metadata) = std::fs::symlink_metadata(&path)
-            && metadata.file_type().is_file()
+        if let Some((host, algorithm, blob)) = parse_known_hosts_line(line)
+            && host.eq_ignore_ascii_case(&field)
         {
-            std::fs::remove_file(&path)?;
+            return Ok(Some((algorithm, blob)));
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 // ---------- startup initializer ----------
@@ -468,11 +396,9 @@ pub fn cleanup_startup_keys(home: &Path) -> Result<(), StorageError> {
 /// start: validates (or creates) the directory, writes the ownership marker,
 /// creates `.ssh`, and removes `SSH_AUTH_SOCK` once. The process `HOME` is
 /// NOT mutated — mutating it would relocate the app's own XDG paths under the
-/// credential home; the SSH transport receives the known_hosts path explicitly
-/// instead. No per-connection global environment mutation is performed
-/// anywhere else.
-///
-/// Also sweeps temporary key files left behind by a previous crash.
+/// credential home; the SSH certificate check reads the app-owned `known_hosts`
+/// pin directly instead. No per-connection global environment mutation is
+/// performed anywhere else.
 pub fn initialize_credential_home(home: &Path) -> Result<(), StorageError> {
     match std::fs::symlink_metadata(home) {
         Ok(metadata) if metadata.file_type().is_dir() => {}
@@ -510,7 +436,6 @@ pub fn initialize_credential_home(home: &Path) -> Result<(), StorageError> {
         }
         Err(e) => return Err(StorageError::Io(e)),
     }
-    cleanup_startup_keys(home)?;
     // Once, at startup, before workers start — never per connection.
     // NOTE: HOME is intentionally left alone (see the function docs); only the
     // ambient ssh-agent socket is dropped.
@@ -523,7 +448,6 @@ pub fn initialize_credential_home(home: &Path) -> Result<(), StorageError> {
     Ok(())
 }
 
-/// Whether the process `HOME` currently points at the given app-owned home.
 /// Whether the app-owned credential home has been initialized — checked via
 /// the ownership marker file, NOT via the process `HOME` (which must stay
 /// untouched so the app's XDG paths don't move).

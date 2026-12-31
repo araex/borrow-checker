@@ -1,6 +1,5 @@
 //! Bare-repo layout, the adapter-side conditional ref update (Git's lock-file
-//! protocol, because puregit 0.0.2 has no compare-and-set ref primitive), tree
-//! building, and validated snapshot reading for the canonical
+//! protocol), tree building, and validated snapshot reading for the canonical
 //! `events/<type>/<id>.json` layout with the root `borrowchecker.json` dataset
 //! manifest.
 //!
@@ -8,6 +7,7 @@
 //! `refs/borrow-checker/remote` (the accepted remote tip of the bound remote).
 //! The remote branch in use is `refs/heads/main`.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -17,14 +17,161 @@ use std::path::{Path, PathBuf};
 use borrowchecker_storage::canonical::CanonicalValue;
 use borrowchecker_storage::envelope::Envelope;
 use borrowchecker_storage::{DatasetManifest, StorageError};
-use puregit::error::Error as GitError;
-use puregit::object::{Commit, FileMode, ObjectType, Signature};
-use puregit::odb::ObjectDatabase as _;
-use puregit::refs::Reference;
-use puregit::tree_builder::write_tree_from_entries;
-use puregit::vfs::Vfs as _;
-use puregit::walk::{RevWalk, flatten_tree, is_ancestor};
-use puregit::{ObjectId, Repository};
+use git2::{ErrorCode, ObjectType, Reference};
+
+/// The repository type used by the adapter.
+pub type Repository = git2::Repository;
+/// An object ID in the repository's SHA-1 or SHA-256 object format.
+pub type ObjectId = git2::Oid;
+/// The repository's object format (hash algorithm).
+pub type HashAlgo = git2::ObjectFormat;
+
+/// A file mode in a tree entry. Git uses a small fixed set of values rather
+/// than full POSIX modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileMode {
+    /// `40000` — a subdirectory (the entry's ID names another tree).
+    Tree,
+    /// `100644` — a regular, non-executable file.
+    Regular,
+    /// `100755` — a regular, executable file.
+    Executable,
+    /// `120000` — a symbolic link (the blob holds the link target).
+    Symlink,
+    /// `160000` — a gitlink / submodule (the ID is a commit in another repo).
+    Gitlink,
+}
+
+impl FileMode {
+    /// The octal-ASCII form written on the wire (no leading zero).
+    pub const fn as_octal(self) -> &'static str {
+        match self {
+            FileMode::Tree => "40000",
+            FileMode::Regular => "100644",
+            FileMode::Executable => "100755",
+            FileMode::Symlink => "120000",
+            FileMode::Gitlink => "160000",
+        }
+    }
+}
+
+impl TryFrom<i32> for FileMode {
+    type Error = StorageError;
+
+    fn try_from(mode: i32) -> Result<Self, Self::Error> {
+        match mode as u32 {
+            0o040000 => Ok(FileMode::Tree),
+            0o100644 => Ok(FileMode::Regular),
+            0o100755 => Ok(FileMode::Executable),
+            0o120000 => Ok(FileMode::Symlink),
+            0o160000 => Ok(FileMode::Gitlink),
+            other => Err(io_message(format!("tree: unknown file mode {other:o}"))),
+        }
+    }
+}
+
+impl TryFrom<git2::FileMode> for FileMode {
+    type Error = StorageError;
+
+    fn try_from(mode: git2::FileMode) -> Result<Self, Self::Error> {
+        match mode {
+            git2::FileMode::Tree => Ok(FileMode::Tree),
+            git2::FileMode::Blob => Ok(FileMode::Regular),
+            git2::FileMode::BlobExecutable => Ok(FileMode::Executable),
+            git2::FileMode::Link => Ok(FileMode::Symlink),
+            git2::FileMode::Commit => Ok(FileMode::Gitlink),
+            other => Err(io_message(format!(
+                "tree: unsupported git2 file mode {other:?}"
+            ))),
+        }
+    }
+}
+
+impl From<FileMode> for i32 {
+    fn from(mode: FileMode) -> Self {
+        match mode {
+            FileMode::Tree => 0o040000,
+            FileMode::Regular => 0o100644,
+            FileMode::Executable => 0o100755,
+            FileMode::Symlink => 0o120000,
+            FileMode::Gitlink => 0o160000,
+        }
+    }
+}
+
+impl From<FileMode> for git2::FileMode {
+    fn from(mode: FileMode) -> Self {
+        match mode {
+            FileMode::Tree => git2::FileMode::Tree,
+            FileMode::Regular => git2::FileMode::Blob,
+            FileMode::Executable => git2::FileMode::BlobExecutable,
+            FileMode::Symlink => git2::FileMode::Link,
+            FileMode::Gitlink => git2::FileMode::Commit,
+        }
+    }
+}
+
+/// A `name <email> <unix-seconds> <tz>` identity-and-time stamp.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Signature {
+    /// Display name (raw bytes).
+    pub name: Vec<u8>,
+    /// Email address (raw bytes).
+    pub email: Vec<u8>,
+    /// Seconds since the Unix epoch.
+    pub time: i64,
+    /// Timezone offset exactly as written, for example `+0000`.
+    pub tz: Vec<u8>,
+}
+
+/// The owned commit data needed by the storage adapter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Commit {
+    /// The root tree this commit snapshots.
+    pub tree: ObjectId,
+    /// Parent commits, in their original order.
+    pub parents: Vec<ObjectId>,
+}
+
+/// Parses a complete object ID using the repository's object format. Unlike
+/// `Oid::from_str_ext` by itself, this rejects abbreviated object ID prefixes.
+pub fn parse_oid(format: HashAlgo, hex: &str) -> Result<ObjectId, git2::Error> {
+    let expected = match format {
+        HashAlgo::Sha1 => 40,
+        HashAlgo::Sha256 => 64,
+        _ => {
+            return Err(git2::Error::from_str(
+                "unsupported git object format for object ID parsing",
+            ));
+        }
+    };
+    if hex.len() != expected {
+        return Err(git2::Error::from_str(&format!(
+            "object ID has {} hex digits, expected {expected}",
+            hex.len()
+        )));
+    }
+    ObjectId::from_str_ext(hex, format)
+}
+
+/// Formats an object ID as lowercase hexadecimal.
+pub fn oid_to_hex(id: &ObjectId) -> String {
+    id.to_string()
+}
+
+/// Returns the all-zero object ID for `format`.
+pub fn zero_oid(format: HashAlgo) -> ObjectId {
+    match format {
+        HashAlgo::Sha1 => ObjectId::ZERO_SHA1,
+        HashAlgo::Sha256 => ObjectId::ZERO_SHA256,
+        _ => panic!("unsupported git object format {format}"),
+    }
+}
+
+/// Returns the repository's object format.
+pub fn object_format(repo: &Repository) -> HashAlgo {
+    repo.object_format()
+}
 
 /// The local log tip ref.
 pub const LOG_REF: &str = "refs/borrow-checker/log";
@@ -37,15 +184,15 @@ pub const EVENTS_DIR: &str = "events";
 /// The reserved root manifest file.
 pub const MANIFEST_FILE: &str = "borrowchecker.json";
 
-/// Maps a puregit error on a local repository path to a storage error.
+/// Maps a git error on a local repository path to a storage error.
 /// Local ref/object failures are `Io`; absence is handled by the caller.
-pub fn local_error(e: GitError) -> StorageError {
+pub fn local_error(e: impl std::fmt::Display) -> StorageError {
     StorageError::Io(std::io::Error::other(format!("git: {e}")))
 }
 
-/// Maps a puregit error on a transport path to a storage error, recognizing
+/// Maps a git error on a transport path to a storage error, recognizing
 /// authentication and host-key refusals from the library's error text.
-pub fn transport_error(e: GitError) -> StorageError {
+pub fn transport_error(e: impl std::fmt::Display) -> StorageError {
     let text = e.to_string();
     let lower = text.to_lowercase();
     if text.contains("ssh: HostKeyRejected") || lower.contains("host key") {
@@ -72,27 +219,33 @@ fn io_message(message: impl Into<String>) -> StorageError {
     StorageError::Io(std::io::Error::other(message.into()))
 }
 
+/// Reads an object's exact payload bytes from the repository ODB.
+fn read_object_bytes(repo: &Repository, id: &ObjectId) -> Result<Vec<u8>, StorageError> {
+    let odb = repo.odb().map_err(local_error)?;
+    let object = odb.read(*id).map_err(local_error)?;
+    Ok(object.data().to_vec())
+}
+
 /// Create a bare repository layout at `path` and open it.
 pub fn init_bare(path: &Path) -> Result<Repository, StorageError> {
-    let fs = puregit::vfs::StdFs::new(path);
-    fs.create_dir_all("objects/pack").map_err(local_error)?;
-    fs.create_dir_all("objects/info").map_err(local_error)?;
-    fs.create_dir_all("refs/heads").map_err(local_error)?;
-    fs.create_dir_all("refs/tags").map_err(local_error)?;
-    let mut config = puregit::config::Config::new();
-    config.set("core", None, "repositoryformatversion", "0");
-    config.set("core", None, "bare", "true");
-    fs.write("config", config.serialize().as_bytes())
-        .map_err(local_error)?;
-    fs.write("HEAD", b"ref: refs/heads/main\n")
-        .map_err(local_error)?;
-    Repository::open(path).map_err(local_error)
+    // Keep the adapter's original minimal bytes and directory set. In
+    // particular, Repository::init_bare would add different config defaults.
+    for directory in ["objects/pack", "objects/info", "refs/heads", "refs/tags"] {
+        std::fs::create_dir_all(path.join(directory)).map_err(local_error)?;
+    }
+    std::fs::write(
+        path.join("config"),
+        b"[core]\n\trepositoryformatversion = 0\n\tbare = true\n",
+    )
+    .map_err(local_error)?;
+    std::fs::write(path.join("HEAD"), b"ref: refs/heads/main\n").map_err(local_error)?;
+    Repository::open_bare(path).map_err(local_error)
 }
 
 /// Open the bare repo at `path`, initializing it if empty.
 pub fn open_or_init(path: &Path) -> Result<Repository, StorageError> {
     if path.join("HEAD").is_file() && path.join("objects").is_dir() {
-        Repository::open(path).map_err(local_error)
+        Repository::open_bare(path).map_err(local_error)
     } else {
         std::fs::create_dir_all(path)?;
         init_bare(path)
@@ -103,14 +256,23 @@ pub fn open_or_init(path: &Path) -> Result<Repository, StorageError> {
 /// including an unreadable ref file or a symbolic ref where a direct one is
 /// required, is `Io` — never silently treated as absence.
 pub fn read_ref(repo: &Repository, name: &str) -> Result<Option<ObjectId>, StorageError> {
-    match repo.refs().lookup(name) {
-        Ok(Reference::Direct(id)) => Ok(Some(id)),
-        Ok(Reference::Symbolic(target)) => Err(io_message(format!(
-            "ref {name:?} is symbolic and points to {target:?}; expected a direct ref"
-        ))),
-        Err(GitError::NotFound(_)) => Ok(None),
-        Err(e) => Err(local_error(e)),
+    let reference = match repo.find_reference(name) {
+        Ok(reference) => reference,
+        Err(e) if e.code() == ErrorCode::NotFound => return Ok(None),
+        Err(e) => return Err(local_error(e)),
+    };
+    if let Some(id) = reference.target() {
+        return Ok(Some(id));
     }
+    if let Some(target) = reference.symbolic_target_bytes() {
+        let target = String::from_utf8_lossy(target);
+        return Err(io_message(format!(
+            "ref {name:?} is symbolic and points to {target:?}; expected a direct ref"
+        )));
+    }
+    Err(io_message(format!(
+        "ref {name:?} is neither direct nor symbolic; expected a direct ref"
+    )))
 }
 
 /// The result of a conditional ref update.
@@ -242,12 +404,12 @@ fn sync_parent(path: &Path) -> Result<(), StorageError> {
 /// Moves or deletes a ref only from an expected object ID (expected absence
 /// when `expected` is `None`).
 ///
-/// puregit 0.0.2 has no conditional ref update: `RefStore::update` locks,
-/// writes and renames without a comparison. This is Git's own lock-file
-/// protocol, done by the adapter: the lock file is created exclusively, the
-/// ref is read while the lock is held, compared, and only then renamed into
-/// place or removed. Lock identity (device, inode, regular-file type) is
-/// verified immediately before every rename or unlink and again at cleanup;
+/// Ref writes deliberately do not go through git2: this is Git's own
+/// lock-file protocol, done by the adapter. The lock file is created
+/// exclusively, the ref is read while the lock is held, compared, and only
+/// then renamed into place or removed. Lock identity (device, inode, regular-
+/// file type) is verified immediately before every rename or unlink and again
+/// at cleanup;
 /// cleanup never unlinks a replacement lock. Deletion additionally holds
 /// `packed-refs.lock` from before the ref lookup through the packed check,
 /// unlink and directory sync, and fails closed when packed state cannot be
@@ -265,7 +427,7 @@ pub fn conditional_ref(
     new: Option<ObjectId>,
     expected: Option<ObjectId>,
 ) -> Result<RefUpdate, StorageError> {
-    if !puregit::refs::is_valid_ref_name(name) {
+    if !Reference::is_valid_name(name) {
         return Err(invalid(format!("invalid ref name {name:?}")));
     }
     let target = repo_dir.join(name);
@@ -312,6 +474,52 @@ pub fn conditional_ref(
     outcome
 }
 
+/// Checks packed-refs directly while the caller holds `packed-refs.lock`.
+/// Malformed object IDs and unreadable state fail closed; comments, blank
+/// lines and peeled (`^`) lines do not name refs themselves.
+fn packed_ref_contains(
+    repo_dir: &Path,
+    name: &str,
+    format: HashAlgo,
+) -> Result<bool, StorageError> {
+    let path = repo_dir.join("packed-refs");
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(StorageError::Io(e)),
+    };
+    let hex_len = match format {
+        HashAlgo::Sha1 => 40,
+        HashAlgo::Sha256 => 64,
+        _ => return Err(io_message("unsupported repository object format")),
+    };
+    let mut found = false;
+    for line in bytes.split(|&b| b == b'\n') {
+        if line.is_empty() || line.starts_with(b"#") || line.starts_with(b"^") {
+            continue;
+        }
+        let Some(space) = line.iter().position(|&b| b == b' ') else {
+            return Err(io_message(format!(
+                "malformed packed-refs entry in {}",
+                path.display()
+            )));
+        };
+        let (hex, ref_name) = line.split_at(space);
+        let ref_name = &ref_name[1..];
+        if hex.len() != hex_len || !hex.iter().all(|b| b.is_ascii_hexdigit()) || ref_name.is_empty()
+        {
+            return Err(io_message(format!(
+                "malformed packed-refs entry in {}",
+                path.display()
+            )));
+        }
+        if ref_name == name.as_bytes() {
+            found = true;
+        }
+    }
+    Ok(found)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn conditional_ref_locked(
     repo_dir: &Path,
@@ -325,7 +533,7 @@ fn conditional_ref_locked(
     expected: Option<ObjectId>,
     cleanup_armed: &mut bool,
 ) -> Result<RefUpdate, StorageError> {
-    let store = Repository::open(repo_dir).map_err(local_error)?;
+    let store = Repository::open_bare(repo_dir).map_err(local_error)?;
     let actual = read_ref(&store, name)?;
     let matches = match expected {
         Some(expected) => actual.as_ref() == Some(&expected),
@@ -336,7 +544,7 @@ fn conditional_ref_locked(
     }
     match new {
         Some(new) => {
-            let mut contents = new.to_hex().into_bytes();
+            let mut contents = oid_to_hex(&new).into_bytes();
             contents.push(b'\n');
             lock_file.write_all(&contents)?;
             lock_file.sync_all()?;
@@ -348,8 +556,7 @@ fn conditional_ref_locked(
             sync_parent(target)?;
         }
         None => {
-            let packed = store.refs().packed().map_err(local_error)?;
-            if packed.iter().any(|entry| entry.name == name) {
+            if packed_ref_contains(repo_dir, name, object_format(&store))? {
                 return Err(io_message(format!(
                     "deleting ref {name:?} present in packed-refs is unsupported; the ref was preserved"
                 )));
@@ -390,11 +597,14 @@ fn conditional_ref_locked(
 
 /// Parses the commit object at `id`.
 pub fn commit_of(repo: &Repository, id: &ObjectId) -> Result<Commit, StorageError> {
-    let payload = repo
-        .objects()
-        .read_typed(id, ObjectType::Commit)
-        .map_err(local_error)?;
-    Commit::parse(repo.algo(), &payload).map_err(local_error)
+    let commit = repo.find_commit(*id).map_err(local_error)?;
+    let parents = (0..commit.parent_count())
+        .map(|index| commit.parent_id(index).map_err(local_error))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Commit {
+        tree: commit.tree_id(),
+        parents,
+    })
 }
 
 /// Whether `ancestor` is an ancestor of `descendant`.
@@ -403,7 +613,13 @@ pub fn is_ancestor_of(
     ancestor: &ObjectId,
     descendant: &ObjectId,
 ) -> Result<bool, StorageError> {
-    is_ancestor(repo.objects(), ancestor, descendant).map_err(local_error)
+    // git2 deliberately excludes equality from graph_descendant_of; the
+    // adapter's ancestry relation has always included it.
+    if ancestor == descendant {
+        return Ok(true);
+    }
+    repo.graph_descendant_of(*descendant, *ancestor)
+        .map_err(local_error)
 }
 
 /// One entry of a walked tree, directories included.
@@ -412,6 +628,37 @@ pub struct TreeEntry {
     pub path: Vec<u8>,
     pub mode: FileMode,
     pub id: ObjectId,
+}
+
+/// An owned single-level tree entry, with its name kept as raw bytes.
+struct OwnedTreeEntry {
+    name: Vec<u8>,
+    mode: FileMode,
+    id: ObjectId,
+}
+
+/// Reads and validates one tree level without losing non-UTF-8 names or
+/// normalizing away an unsupported raw mode.
+fn read_tree_entries(
+    repo: &Repository,
+    tree_id: &ObjectId,
+) -> Result<Vec<OwnedTreeEntry>, StorageError> {
+    let tree = repo.find_tree(*tree_id).map_err(local_error)?;
+    tree.iter()
+        .map(|entry| {
+            let name = entry.name_bytes();
+            if name.is_empty() || name.contains(&b'/') || name.contains(&0) {
+                return Err(io_message(
+                    "tree: entry name is not a single path component",
+                ));
+            }
+            Ok(OwnedTreeEntry {
+                name: name.to_vec(),
+                mode: FileMode::try_from(entry.filemode_raw())?,
+                id: entry.id(),
+            })
+        })
+        .collect()
 }
 
 /// Walks a tree recursively, collecting every entry including directories and
@@ -429,13 +676,9 @@ fn walk_into(
     prefix: &[u8],
     out: &mut Vec<TreeEntry>,
 ) -> Result<(), StorageError> {
-    let payload = repo
-        .objects()
-        .read_typed(tree_id, ObjectType::Tree)
-        .map_err(local_error)?;
-    let tree = puregit::object::Tree::parse(repo.algo(), &payload).map_err(local_error)?;
+    let entries = read_tree_entries(repo, tree_id)?;
     let mut names: BTreeSet<&[u8]> = BTreeSet::new();
-    for entry in &tree.entries {
+    for entry in &entries {
         if !names.insert(&entry.name) {
             let mut path = prefix.to_vec();
             if !path.is_empty() {
@@ -580,7 +823,7 @@ fn validate_tree(repo: &Repository, entries: &[TreeEntry]) -> Result<Snapshot, S
                         entry.mode.as_octal()
                     )));
                 }
-                let bytes = repo.objects().read(&entry.id).map_err(local_error)?.1;
+                let bytes = read_object_bytes(repo, &entry.id)?;
                 let envelope = Envelope::from_canonical_bytes(&bytes)?;
                 if event_path(&envelope) != entry.path {
                     return Err(invalid(format!(
@@ -617,7 +860,7 @@ fn validate_tree(repo: &Repository, entries: &[TreeEntry]) -> Result<Snapshot, S
 
 /// Parses and validates the root manifest file's exact canonical bytes.
 pub fn parse_manifest(repo: &Repository, blob: &ObjectId) -> Result<DatasetManifest, StorageError> {
-    let bytes = repo.objects().read(blob).map_err(local_error)?.1;
+    let bytes = read_object_bytes(repo, blob)?;
     parse_manifest_bytes(&bytes)
 }
 
@@ -675,13 +918,19 @@ pub fn manifest_bytes(manifest: &DatasetManifest) -> Result<Vec<u8>, StorageErro
 /// parents before children, ties broken by commit ID hex. Every device
 /// computes the identical order from the same commit graph.
 pub fn topo_order(repo: &Repository, tip: &ObjectId) -> Result<Vec<ObjectId>, StorageError> {
+    // Revwalk enumerates reachability only. Its traversal order is deliberately
+    // discarded in favor of the adapter's deterministic sort below.
+    let mut revwalk = repo.revwalk().map_err(local_error)?;
+    revwalk.push(*tip).map_err(local_error)?;
     let mut commits: Vec<(ObjectId, Commit)> = Vec::new();
-    for entry in RevWalk::new(repo.objects(), &[*tip]) {
-        commits.push(entry.map_err(local_error)?);
+    for id in revwalk {
+        let id = id.map_err(local_error)?;
+        let commit = commit_of(repo, &id)?;
+        commits.push((id, commit));
     }
     let by_hex: BTreeMap<String, &(ObjectId, Commit)> = commits
         .iter()
-        .map(|entry| (entry.0.to_hex(), entry))
+        .map(|entry| (oid_to_hex(&entry.0), entry))
         .collect();
     let mut emitted: BTreeSet<String> = BTreeSet::new();
     let mut order: Vec<ObjectId> = Vec::new();
@@ -691,10 +940,10 @@ pub fn topo_order(repo: &Repository, tip: &ObjectId) -> Result<Vec<ObjectId>, St
             if emitted.contains(hex.as_str()) {
                 continue;
             }
-            let parents_done = commit
-                .parents
-                .iter()
-                .all(|p| emitted.contains(&p.to_hex()) || !by_hex.contains_key(&p.to_hex()));
+            let parents_done = commit.parents.iter().all(|parent| {
+                let parent_hex = oid_to_hex(parent);
+                emitted.contains(parent_hex.as_str()) || !by_hex.contains_key(&parent_hex)
+            });
             if parents_done {
                 emitted.insert(hex.clone());
                 order.push(commit_id_of(&by_hex, hex));
@@ -710,6 +959,37 @@ pub fn topo_order(repo: &Repository, tip: &ObjectId) -> Result<Vec<ObjectId>, St
 
 fn commit_id_of(map: &BTreeMap<String, &(ObjectId, Commit)>, hex: &str) -> ObjectId {
     map.get(hex).expect("hex present").0
+}
+
+/// Flattens a tree to leaf entries keyed by their raw, `/`-joined byte paths.
+fn flatten_leaves(
+    repo: &Repository,
+    tree_id: &ObjectId,
+) -> Result<BTreeMap<Vec<u8>, (FileMode, ObjectId)>, StorageError> {
+    let mut out = BTreeMap::new();
+    flatten_leaves_into(repo, tree_id, &[], &mut out)?;
+    Ok(out)
+}
+
+fn flatten_leaves_into(
+    repo: &Repository,
+    tree_id: &ObjectId,
+    prefix: &[u8],
+    out: &mut BTreeMap<Vec<u8>, (FileMode, ObjectId)>,
+) -> Result<(), StorageError> {
+    for entry in read_tree_entries(repo, tree_id)? {
+        let mut path = prefix.to_vec();
+        if !path.is_empty() {
+            path.push(b'/');
+        }
+        path.extend_from_slice(&entry.name);
+        if entry.mode == FileMode::Tree {
+            flatten_leaves_into(repo, &entry.id, &path, out)?;
+        } else {
+            out.insert(path, (entry.mode, entry.id));
+        }
+    }
+    Ok(())
 }
 
 /// Orders a validated tip snapshot's events by the commit that introduced
@@ -728,7 +1008,7 @@ pub fn ordered_events(
     let mut attributed: Vec<(usize, Vec<u8>)> = Vec::new();
     for (index, commit_id) in order.iter().enumerate() {
         let commit = commit_of(repo, commit_id)?;
-        let entries = flatten_tree(repo.objects(), &commit.tree).map_err(local_error)?;
+        let entries = flatten_leaves(repo, &commit.tree)?;
         for path in entries.keys() {
             if path.starts_with(b"events/") && seen.insert(path.clone()) {
                 attributed.push((index, path.clone()));
@@ -843,11 +1123,21 @@ pub fn leaf_entries(
     tip: &ObjectId,
 ) -> Result<Vec<(Vec<u8>, FileMode, ObjectId)>, StorageError> {
     let commit = commit_of(repo, tip)?;
-    Ok(flatten_tree(repo.objects(), &commit.tree)
-        .map_err(local_error)?
+    Ok(flatten_leaves(repo, &commit.tree)?
         .into_iter()
         .map(|(path, (mode, id))| (path, mode, id))
         .collect())
+}
+
+/// Appends the canonical `name <email> seconds tz` signature bytes.
+fn write_signature(payload: &mut Vec<u8>, signature: &Signature) {
+    payload.extend_from_slice(&signature.name);
+    payload.extend_from_slice(b" <");
+    payload.extend_from_slice(&signature.email);
+    payload.extend_from_slice(b"> ");
+    payload.extend_from_slice(signature.time.to_string().as_bytes());
+    payload.push(b' ');
+    payload.extend_from_slice(&signature.tz);
 }
 
 /// Writes one commit object with the given tree, parents, signature and
@@ -860,29 +1150,117 @@ pub fn write_commit(
     signature: &Signature,
     message: &[u8],
 ) -> Result<ObjectId, StorageError> {
-    let commit = Commit {
-        tree,
-        parents,
-        author: signature.clone(),
-        committer: signature.clone(),
-        extra_headers: Vec::new(),
-        message: message.to_vec(),
-    };
-    repo.write_object(ObjectType::Commit, &commit.serialize())
-        .map_err(local_error)
+    // Serialize directly rather than using repo.commit: the payload, including
+    // non-UTF-8 message bytes and the absence of extra headers/ref side effects,
+    // is part of the adapter's persistent format.
+    let mut payload = Vec::new();
+    payload.extend_from_slice(b"tree ");
+    payload.extend_from_slice(oid_to_hex(&tree).as_bytes());
+    payload.push(b'\n');
+    for parent in &parents {
+        payload.extend_from_slice(b"parent ");
+        payload.extend_from_slice(oid_to_hex(parent).as_bytes());
+        payload.push(b'\n');
+    }
+    payload.extend_from_slice(b"author ");
+    write_signature(&mut payload, signature);
+    payload.push(b'\n');
+    payload.extend_from_slice(b"committer ");
+    write_signature(&mut payload, signature);
+    payload.push(b'\n');
+    payload.push(b'\n');
+    payload.extend_from_slice(message);
+
+    let odb = repo.odb().map_err(local_error)?;
+    odb.write(ObjectType::Commit, &payload).map_err(local_error)
+}
+
+/// One path component in the tree being built. Leaves and children are kept
+/// separately so even duplicate or file/directory-conflicting input retains
+/// the old builder's fault-injection behavior; validation happens on reads.
+#[derive(Default)]
+struct TreeNode {
+    leaves: Vec<(FileMode, ObjectId)>,
+    children: BTreeMap<Vec<u8>, TreeNode>,
+}
+
+/// One entry in a serialized tree level.
+struct PendingTreeEntry {
+    name: Vec<u8>,
+    mode: FileMode,
+    id: ObjectId,
+}
+
+fn insert_tree_node(root: &mut TreeNode, path: &[u8], mode: FileMode, id: ObjectId) {
+    let mut current = root;
+    for component in path.split(|&b| b == b'/') {
+        current = current.children.entry(component.to_vec()).or_default();
+    }
+    current.leaves.push((mode, id));
+}
+
+/// Git's tree ordering compares raw name bytes and treats a directory name as
+/// though it had a trailing slash.
+fn compare_tree_entries(a: &PendingTreeEntry, b: &PendingTreeEntry) -> Ordering {
+    fn effective_name(entry: &PendingTreeEntry) -> impl Iterator<Item = u8> + '_ {
+        let slash = (entry.mode == FileMode::Tree).then_some(b'/');
+        entry.name.iter().copied().chain(slash)
+    }
+    effective_name(a).cmp(effective_name(b))
+}
+
+/// Writes one directory and its descendants, returning its tree ID.
+fn write_tree_node(odb: &git2::Odb<'_>, node: &TreeNode) -> Result<ObjectId, StorageError> {
+    let mut entries = Vec::with_capacity(node.children.len());
+    for (name, child) in &node.children {
+        for &(mode, id) in &child.leaves {
+            entries.push(PendingTreeEntry {
+                name: name.clone(),
+                mode,
+                id,
+            });
+        }
+        if !child.children.is_empty() {
+            entries.push(PendingTreeEntry {
+                name: name.clone(),
+                mode: FileMode::Tree,
+                id: write_tree_node(odb, child)?,
+            });
+        }
+    }
+    entries.sort_by(compare_tree_entries);
+
+    let mut payload = Vec::new();
+    for entry in entries {
+        payload.extend_from_slice(entry.mode.as_octal().as_bytes());
+        payload.push(b' ');
+        payload.extend_from_slice(&entry.name);
+        payload.push(0);
+        payload.extend_from_slice(entry.id.as_bytes());
+    }
+    odb.write(ObjectType::Tree, &payload).map_err(local_error)
 }
 
 /// Builds a tree from leaf entries (paths may be nested; subtrees are
 /// written as needed).
 pub fn build_tree(
     repo: &Repository,
-    entries: Vec<(Vec<u8>, FileMode, ObjectId)>,
+    mut entries: Vec<(Vec<u8>, FileMode, ObjectId)>,
 ) -> Result<ObjectId, StorageError> {
-    write_tree_from_entries(repo.objects(), entries).map_err(local_error)
+    // The old builder accepted entries in any order and sorted full byte paths
+    // before nesting them. Keep that behavior, including for malformed inputs
+    // used by fault-injection tests.
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut root = TreeNode::default();
+    for (path, mode, id) in entries {
+        insert_tree_node(&mut root, &path, mode, id);
+    }
+    let odb = repo.odb().map_err(local_error)?;
+    write_tree_node(&odb, &root)
 }
 
 /// Writes a blob and returns its object ID.
 pub fn write_blob(repo: &Repository, bytes: &[u8]) -> Result<ObjectId, StorageError> {
-    repo.write_object(ObjectType::Blob, bytes)
-        .map_err(local_error)
+    let odb = repo.odb().map_err(local_error)?;
+    odb.write(ObjectType::Blob, bytes).map_err(local_error)
 }

@@ -26,11 +26,11 @@
 use std::path::{Path, PathBuf};
 
 use borrowchecker_storage::StorageError;
-use puregit::{HashAlgo, ObjectId};
+use git2::{ObjectFormat as HashAlgo, Oid as ObjectId};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::repo::local_error;
+use crate::repo::{local_error, parse_oid};
 use crate::state::{Receipt, atomic_write};
 
 pub const INTEGRATE_JOURNAL: &str = "borrowchecker.integrate.pending";
@@ -145,22 +145,23 @@ fn remove_journal(repo_dir: &Path, name: &str) -> Result<(), StorageError> {
 /// The repository's hash algorithm, read from the repository itself — never
 /// hardcoded (a journal tip is only parseable with the repo's own algo).
 fn repo_algo(repo_dir: &Path) -> Result<HashAlgo, StorageError> {
-    Ok(puregit::Repository::open(repo_dir)
+    Ok(git2::Repository::open(repo_dir)
         .map_err(local_error)?
-        .algo())
+        .object_format())
 }
 
 fn parse_tip(field: &str, what: &str, algo: HashAlgo) -> Result<Option<ObjectId>, StorageError> {
     if field == "-" {
         return Ok(None);
     }
-    ObjectId::from_hex(algo, field)
+    parse_oid(algo, field)
         .map(Some)
         .map_err(|_| StorageError::Corrupt(format!("journal has an invalid {what} tip {field:?}")))
 }
 
 fn format_tip(tip: Option<ObjectId>) -> String {
-    tip.map(|id| id.to_hex()).unwrap_or_else(|| "-".to_string())
+    tip.map(|id| id.to_string())
+        .unwrap_or_else(|| "-".to_string())
 }
 
 pub fn write_integrate_journal(
@@ -172,8 +173,8 @@ pub fn write_integrate_journal(
             "{} {} {} {} {} {}",
             journal.url,
             format_tip(journal.old_tip),
-            journal.new_tip.to_hex(),
-            journal.fetched_tip.to_hex(),
+            journal.new_tip,
+            journal.fetched_tip,
             old_version,
             new_version
         ),
@@ -181,8 +182,8 @@ pub fn write_integrate_journal(
             "{} {} {} {}",
             journal.url,
             format_tip(journal.old_tip),
-            journal.new_tip.to_hex(),
-            journal.fetched_tip.to_hex()
+            journal.new_tip,
+            journal.fetched_tip
         ),
     };
     write_journal(repo_dir, INTEGRATE_JOURNAL, &line)
@@ -236,7 +237,7 @@ pub fn write_push_journal(repo_dir: &Path, journal: &PushJournal) -> Result<(), 
         "{} {} {}",
         journal.url,
         format_tip(journal.expected),
-        journal.pushed.to_hex()
+        journal.pushed
     );
     write_journal(repo_dir, PUSH_JOURNAL, &line)
 }
@@ -275,7 +276,7 @@ pub fn write_initialize_journal(
         "{} {} {} {}",
         journal.url,
         format_tip(journal.expected),
-        journal.proposed.to_hex(),
+        journal.proposed,
         journal.dataset_id
     );
     write_journal(repo_dir, INITIALIZE_JOURNAL, &line)
@@ -355,23 +356,27 @@ fn config_path(repo_dir: &Path) -> PathBuf {
     repo_dir.join("config")
 }
 
-/// Reads one `borrowchecker.remote.*` config value.
+/// Reads one `borrowchecker.remote.*` config value. git2 is used only for
+/// parsing; all writes below remain adapter-side atomic text replacements.
 pub fn config_get(repo_dir: &Path, name: &str) -> Result<Option<String>, StorageError> {
     let path = config_path(repo_dir);
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(StorageError::Io(e)),
+    let config = match git2::Config::open(&path) {
+        Ok(config) => config,
+        Err(e) if e.code() == git2::ErrorCode::NotFound => return Ok(None),
+        Err(e) => return Err(local_error(e)),
     };
-    let config = puregit::config::Config::parse(&text).map_err(local_error)?;
-    Ok(config
-        .get(CONFIG_SECTION, Some(CONFIG_SUBSECTION), name)
-        .map(|v| v.to_string()))
+    let key = format!("{CONFIG_SECTION}.{CONFIG_SUBSECTION}.{name}");
+    match config.get_string(&key) {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if e.code() == git2::ErrorCode::NotFound => Ok(None),
+        Err(e) => Err(local_error(e)),
+    }
 }
 
 /// Sets or removes one `borrowchecker.remote.*` config value, rewriting the
-/// config file atomically. Removal edits the config text directly because
-/// `puregit::Config` has no removal.
+/// config file atomically. Keeping the write adapter-side preserves the
+/// journal durability and tamper-evidence rules instead of delegating them
+/// to libgit2's config lock and rename behavior.
 pub fn config_set(repo_dir: &Path, name: &str, value: Option<&str>) -> Result<(), StorageError> {
     let path = config_path(repo_dir);
     let text = match std::fs::read_to_string(&path) {
@@ -380,17 +385,106 @@ pub fn config_set(repo_dir: &Path, name: &str, value: Option<&str>) -> Result<()
         Err(e) => return Err(StorageError::Io(e)),
     };
     let new_text = match value {
-        Some(value) => {
-            let mut config = puregit::config::Config::parse(&text).map_err(local_error)?;
-            config.set(CONFIG_SECTION, Some(CONFIG_SUBSECTION), name, value);
-            config.serialize()
-        }
+        Some(value) => set_in_config(&text, CONFIG_SECTION, Some(CONFIG_SUBSECTION), name, value),
         None => remove_from_config(&text, CONFIG_SECTION, Some(CONFIG_SUBSECTION), name),
     };
     atomic_write(&path, new_text.as_bytes())
 }
 
-/// Removes one variable from config text. `puregit::Config` has no removal.
+/// Encodes one config value as a quoted Git config string.
+fn config_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for c in value.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Returns whether one config line assigns `name`.
+fn is_config_assignment(line: &str, name: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed
+        .split_once('=')
+        .is_some_and(|(left, _)| left.trim().eq_ignore_ascii_case(name))
+        || (trimmed.eq_ignore_ascii_case(name) && !trimmed.contains('='))
+}
+
+/// Sets one variable while preserving unrelated config text and comments.
+fn set_in_config(
+    text: &str,
+    section: &str,
+    subsection: Option<&str>,
+    name: &str,
+    value: &str,
+) -> String {
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let assignment = format!("{name} = {}", config_value(value));
+    let mut section_start = None;
+    let mut section_end = lines.len();
+    for (index, line) in lines.iter().enumerate() {
+        if !line.trim_start().starts_with('[') {
+            continue;
+        }
+        if section_start.is_some() {
+            section_end = index;
+            break;
+        }
+        let matches = parse_header(line).is_some_and(|(s, sub)| {
+            s.eq_ignore_ascii_case(section) && sub.as_deref() == subsection
+        });
+        if matches {
+            section_start = Some(index);
+        }
+    }
+
+    if let Some(start) = section_start {
+        let mut replaced = false;
+        let mut index = start + 1;
+        while index < section_end {
+            if is_config_assignment(&lines[index], name) {
+                if replaced {
+                    lines.remove(index);
+                    section_end -= 1;
+                    continue;
+                }
+                let indent = lines[index]
+                    .chars()
+                    .take_while(|c| c.is_whitespace())
+                    .collect::<String>();
+                lines[index] = format!("{indent}{assignment}");
+                replaced = true;
+            }
+            index += 1;
+        }
+        if !replaced {
+            lines.insert(section_end, assignment);
+        }
+    } else {
+        if !lines.is_empty() && !lines.last().is_some_and(|line| line.is_empty()) {
+            lines.push(String::new());
+        }
+        match subsection {
+            Some(subsection) => lines.push(format!("[{section} \"{subsection}\"]")),
+            None => lines.push(format!("[{section}]")),
+        }
+        lines.push(assignment);
+    }
+
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
+/// Removes one variable from config text without disturbing unrelated lines.
 fn remove_from_config(text: &str, section: &str, subsection: Option<&str>, name: &str) -> String {
     let mut out = String::new();
     let mut in_section = false;
