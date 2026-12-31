@@ -1154,6 +1154,10 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default()));
+    if !ui.get_exiting_expense().is_empty() {
+        ui.set_exiting_expense(ss(""));
+        ui.set_visual_expenses(mrc(Vec::new()));
+    }
     ui.set_expenses(mrc(group
         .map(|group| group.expenses.iter().map(expense_item).collect::<Vec<_>>())
         .unwrap_or_default()));
@@ -1236,6 +1240,10 @@ fn push_view(ui: &AppWindow, vm: &ViewModel, last_form_context: &RefCell<FormCon
     // section. Ids and raw cents travel with each row so row actions bind to
     // stable ids; the accessible label is core's verbatim.
     ui.set_settlement_plan_requested(vm.settlement_plan_requested);
+    if !ui.get_exiting_transfer().is_empty() {
+        ui.set_exiting_transfer(ss(""));
+        ui.set_visual_settlement_transfers(mrc(Vec::new()));
+    }
     ui.set_settlement_transfers(mrc(vm
         .settlement_plans
         .iter()
@@ -1696,7 +1704,101 @@ fn dispatch(
         push_view(ui, &vm, last_form_context);
         return;
     };
+    // Keep the pre-commit presentation only for local financial actions.
+    // The synchronous backend publishes its authoritative view before feedback.
+    let expense_action = matches!(event, Event::SubmitExpense | Event::DeleteExpense(_));
+    let payment = matches!(event, Event::RecordSettlement);
+    let old_expenses = expense_action.then(|| ui.get_expenses());
+    let editing = expense_action.then(|| last_form_context.borrow().editing.clone());
+    let old_transfers = payment.then(|| ui.get_settlement_transfers());
+    let payment_count = ui.get_recorded_payments().row_count();
+    let draft = payment.then(|| last_form_context.borrow().settle_open_key.clone());
+    let currency = ui.get_settle_currency();
     dispatch_backend(ui, core, &backend, storage, event, last_form_context);
+    if ui.get_reduced_motion() || ui.get_write_locked() || !ui.window().is_visible() {
+        return;
+    }
+    if let Some(previous) = old_expenses {
+        let current = ui.get_expenses();
+        if current.row_count() < previous.row_count() {
+            let ids: std::collections::HashSet<_> =
+                current.iter().map(|row| row.version.to_string()).collect();
+            if let Some((index, removed)) = previous
+                .iter()
+                .enumerate()
+                .find(|(_, row)| !ids.contains(row.version.as_str()))
+            {
+                let mut rows: Vec<_> = current.iter().collect();
+                ui.set_exiting_expense(removed.version.clone());
+                rows.insert(index.min(rows.len()), removed);
+                ui.set_visual_expenses(mrc(rows));
+                let visual = ui.get_visual_expenses();
+                let weak = ui.as_weak();
+                slint::Timer::single_shot(std::time::Duration::from_millis(180), move || {
+                    if let Some(ui) = weak.upgrade()
+                        && ui.get_visual_expenses() == visual
+                    {
+                        ui.set_visual_expenses(mrc(Vec::new()));
+                        ui.set_exiting_expense(ss(""));
+                    }
+                });
+            }
+        } else if ui.get_page() == "home" && ui.get_tab() == 0 {
+            let id = editing.unwrap_or_default();
+            let prior: std::collections::HashSet<_> =
+                previous.iter().map(|row| row.version.to_string()).collect();
+            if let Some(row) = current.iter().find(|row| {
+                if id.is_empty() {
+                    !prior.contains(row.version.as_str())
+                } else {
+                    row.version.as_str() == id
+                }
+            }) {
+                ui.invoke_saved_row(row.version);
+            }
+        }
+    }
+    if let Some(previous) = old_transfers
+        && ui.get_recorded_payments().row_count() > payment_count
+    {
+        ui.invoke_payment_saved();
+        let current = ui.get_settlement_transfers();
+        if let Some((index, old)) = previous.iter().enumerate().find(|(_, row)| {
+            draft.as_deref()
+                == Some(
+                    format!(
+                        "{}:{}:{}:{}",
+                        row.from_id, row.to_id, row.currency, row.amount_cents
+                    )
+                    .as_str(),
+                )
+        }) {
+            if let Some(remaining) = current.iter().find(|row| {
+                row.from_id == old.from_id && row.to_id == old.to_id && row.currency == currency
+            }) {
+                ui.set_remaining_key(
+                    format!("{}:{}:{}", remaining.from_id, remaining.to_id, currency).into(),
+                );
+            } else {
+                let mut rows: Vec<_> = current.iter().collect();
+                ui.set_exiting_transfer(
+                    format!("{}:{}:{}", old.from_id, old.to_id, currency).into(),
+                );
+                rows.insert(index.min(rows.len()), old);
+                ui.set_visual_settlement_transfers(mrc(rows));
+                let visual = ui.get_visual_settlement_transfers();
+                let weak = ui.as_weak();
+                slint::Timer::single_shot(std::time::Duration::from_millis(180), move || {
+                    if let Some(ui) = weak.upgrade()
+                        && ui.get_visual_settlement_transfers() == visual
+                    {
+                        ui.set_visual_settlement_transfers(mrc(Vec::new()));
+                        ui.set_exiting_transfer(ss(""));
+                    }
+                });
+            }
+        }
+    }
 }
 
 /// Staged backend-switch outcome: the opened destination storage, its loaded
@@ -4555,6 +4657,16 @@ pub fn run() {
         tracing::warn!("credential migration failed: {error}");
     }
     let ui = AppWindow::new().expect("failed to create the Slint window");
+    #[cfg(target_os = "macos")]
+    let reduce_motion = std::process::Command::new("/usr/bin/defaults")
+        .args(["read", "com.apple.universalaccess", "reduceMotion"])
+        .output()
+        .is_ok_and(|output| output.stdout.starts_with(b"1"));
+    #[cfg(not(target_os = "macos"))]
+    let reduce_motion = false;
+    ui.set_reduced_motion(
+        reduce_motion || std::env::var_os("BORROW_CHECKER_REDUCED_MOTION").is_some(),
+    );
     ui.set_initial_loading(true);
     // The invite card on the storage-settings page reflects the saved
     // app-state from the start (first run without one → not available).

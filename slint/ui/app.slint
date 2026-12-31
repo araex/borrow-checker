@@ -2,7 +2,7 @@ import "fonts/Inter_400Regular.ttf";
 import "fonts/Inter_700Bold.ttf";
 import "fonts/Manrope_700Bold.ttf";
 
-import { Colors, Metrics } from "theme.slint";
+import { Colors, Metrics, Theme } from "theme.slint";
 import {
     ActivityItem, BalanceAmountItem, BalanceItem, ChoiceItem, CustomShareItem, DisputeItem,
     EntityItem, ExpenseItem, HeaderLineItem, ImportMapRow, LedgerItem, NewGroupParticipantItem,
@@ -169,9 +169,11 @@ component Btn inherits Target {
         border-width: 1px;
         border-color: !root.enabled ? Colors.outline : root.negative ? Colors.negative : root.filled ? root.fill-color : Colors.outline;
         background: !root.enabled ? Colors.card : root.negative ? Colors.card : root.filled ? root.fill-color : Colors.card;
+        animate background, border-color { duration: Theme.fast; easing: Theme.movement; }
         Rectangle {
             border-radius: parent.border-radius;
             background: Colors.ink.with-alpha(root.pressed ? 0.15 : root.hovered ? 0.08 : 0);
+            animate background { duration: Theme.fast; easing: Theme.movement; }
         }
         label := Text {
             x: parent.content-x + root.leading-width;
@@ -344,6 +346,7 @@ component AppBar inherits Rectangle {
     in property <bool> save-enabled;
     in property <bool> debug: false;
     // True while a sync is computing: the sync arrow spins (home page only).
+    in property <bool> sync-success;
     in property <bool> syncing: false;
     in property <bool> reduced-motion: false;
     callback back-clicked();
@@ -437,7 +440,7 @@ component AppBar inherits Rectangle {
             sync-icon := Icon {
                 x: (parent.width - self.width) / 2;
                 y: (parent.height - self.height) / 2;
-                kind: "sync";
+                kind: root.sync-success && !root.syncing ? "check" : "sync";
                 color: Colors.ink;
                 width: 24px;
                 height: 24px;
@@ -518,6 +521,24 @@ component AppBar inherits Rectangle {
     }
 }
 
+component ChangingAmount inherits Text {
+    property <string> displayed: root.text;
+    property <bool> reveal: true;
+    changed displayed => {
+        if Theme.reduced-motion { return; }
+        self.reveal = false;
+        reveal-next.restart();
+    }
+    reveal-next := Timer {
+        interval: 1ms;
+        running: false;
+        triggered => { root.reveal = true; self.stop(); }
+    }
+    opacity: self.reveal ? 1 : 0;
+    animate opacity { duration: root.reveal ? Theme.standard : 0ms; }
+    animate color { duration: Theme.standard; easing: Theme.movement; }
+}
+
 component BalanceHeader inherits Rectangle {
     in property <string> caption;
     in property <string> amount;
@@ -559,7 +580,7 @@ component BalanceHeader inherits Rectangle {
             filled: true;
             clicked => { root.review(); }
         }
-        if !root.hidden && root.lines.length == 0: Text {
+        if !root.hidden && root.lines.length == 0: ChangingAmount {
             text: root.amount;
             font-size: 30px;
             font-weight: 700;
@@ -572,7 +593,7 @@ component BalanceHeader inherits Rectangle {
         if !root.hidden && root.lines.length > 0: VerticalLayout {
             spacing: Metrics.s1;
             // Collapsed shows at most two lines; the toggle reveals the rest.
-            for line[index] in root.lines: Text {
+            for line[index] in root.lines: ChangingAmount {
                 visible: root.expanded || index < 2;
                 text: line.text;
                 font-family: index == 0 ? "Manrope" : "Inter";
@@ -612,6 +633,17 @@ component SegmentedControl inherits Rectangle {
     border-color: Colors.outline;
     border-width: 1px;
     border-radius: 26px;
+    Rectangle {
+        width: (root.width - 2 * Metrics.s1 + Metrics.s2) / max(1, root.segments.length) - Metrics.s2;
+        x: Metrics.s1 + root.selected * (self.width + Metrics.s2);
+        y: Metrics.s1;
+        height: root.height - 2 * Metrics.s1;
+        border-radius: self.height / 2;
+        background: Colors.action;
+        border-color: Colors.focus;
+        border-width: 1px;
+        animate x { duration: Theme.standard; easing: Theme.movement; }
+    }
     HorizontalLayout {
         padding-left: Metrics.s1;
         padding-right: Metrics.s1;
@@ -625,12 +657,11 @@ component SegmentedControl inherits Rectangle {
                 y: Metrics.s1;
                 height: parent.height - 2 * Metrics.s1;
                 border-radius: self.height / 2;
-                background: root.selected == index ? Colors.action : Colors.card;
-                border-color: root.selected == index ? Colors.focus : Colors.card;
-                border-width: 1px;
+                background: transparent;
                 Text {
                     text: name;
                     color: root.selected == index ? Colors.on-action : Colors.muted;
+                    animate color { duration: Theme.fast; easing: Theme.movement; }
                     font-size: 14px;
                     font-weight: root.selected == index ? 700 : 400;
                     horizontal-alignment: center;
@@ -646,7 +677,17 @@ component ExpenseRow inherits Target {
     in property <bool> is-last: false;
     background: transparent;
     accessible-label: root.item.accessible_label;
-    VerticalLayout {
+    in property <bool> leaving;
+    property <float> progress: 1;
+    init => { if root.leaving { root.progress = 0; } }
+    animate progress { duration: Theme.standard; easing: ease-in; }
+    opacity: root.progress;
+    clip: true;
+    min-height: max(Metrics.touch, content.preferred-height) * root.progress;
+    preferred-height: self.min-height;
+    max-height: self.min-height;
+    content := VerticalLayout {
+        height: max(Metrics.touch, self.preferred-height);
         spacing: 0;
         HorizontalLayout {
             padding-top: 12px;
@@ -725,7 +766,10 @@ component ExpenseRow inherits Target {
 
 // One currency amount line of a BalanceRow: mint (positive) / coral
 // (negative) / muted (zero, "Settled"), unbroken with its currency code.
-component BalanceAmountLine inherits Body {
+component BalanceAmountLine inherits ChangingAmount {
+    font-size: 14px;
+    min-height: 20px;
+    vertical-alignment: center;
     in property <BalanceAmountItem> entry;
     text: root.entry.amount;
     color: root.entry.direction > 0 ? Colors.positive : root.entry.direction < 0 ? Colors.negative : Colors.muted;
@@ -807,7 +851,17 @@ component TransferRow inherits Target {
     in property <SettlementTransferItem> item;
     in property <bool> is-last: false;
     accessible-label: root.item.accessible_label;
-    VerticalLayout {
+    in property <bool> leaving;
+    property <float> progress: 1;
+    init => { if root.leaving { root.progress = 0; } }
+    animate progress { duration: Theme.standard; easing: ease-in; }
+    opacity: root.progress;
+    clip: true;
+    min-height: max(Metrics.touch, content.preferred-height) * root.progress;
+    preferred-height: self.min-height;
+    max-height: self.min-height;
+    content := VerticalLayout {
+        height: max(Metrics.touch, self.preferred-height);
         spacing: 0;
         HorizontalLayout {
             padding-top: 12px;
@@ -855,6 +909,9 @@ component TransferRow inherits Target {
 // clickable: the row exposes core's accessible_label, the amount stays
 // unbroken with its code, and the check mark marks it completed.
 component RecordedRow inherits Rectangle {
+    in property <bool> highlight;
+    background: root.highlight ? #169e863d : transparent;
+    animate background { duration: root.highlight ? 0ms : Theme.emphasis; }
     in property <RecordedPaymentItem> item;
     in property <bool> is-last: false;
     accessible-role: groupbox;
@@ -1478,17 +1535,19 @@ component BottomSheet inherits Rectangle {
     callback import-map-row-tapped(index: int);
     callback import-pick-selected(id: string);
     callback import-confirmed();
-    background: Colors.scrim;
+    in property <float> progress: 1;
+    in property <bool> active: true;
+    background: Colors.scrim.transparentize(1 - root.progress);
     accessible-role: groupbox;
     accessible-label: root.kind == "payer" ? "Choose payer" : root.kind == "record-payment" ? "Record payment" : root.kind == "member" ? root.member.label : root.kind == "add-member" ? "Add member" : (root.kind == "import" || root.kind == "import-map" || root.kind == "import-pick") ? root.import-title : root.groups-title;
     accessible-description: root.kind == "member" && root.member.is_self ? root.member.label : "";
-    TouchArea { clicked => { root.dismiss(); } }
+    TouchArea { enabled: root.active; clicked => { root.dismiss(); } }
     sheet-focus := FocusScope {
         width: 100%; height: 100%;
-        enabled: root.kind != "";
+        enabled: root.active;
         Rectangle {
             x: root.safe-left;
-            y: root.height - max(root.safe-bottom, root.keyboard-height) - self.height;
+            y: root.height - (max(root.safe-bottom, root.keyboard-height) + self.height) * root.progress;
             width: root.width - root.safe-left - root.safe-right;
             height: min(root.kind == "add-member" ? 640px : root.kind == "member" ? 440px : root.kind == "ledger" ? 440px : root.kind == "record-payment" ? 480px : root.kind == "import-map" ? 560px : root.kind == "import-pick" ? 480px : root.kind == "import" ? 360px : 320px, max(0px, root.height - root.safe-top - max(root.safe-bottom, root.keyboard-height) - Metrics.s4));
             background: Colors.sheet;
@@ -1496,7 +1555,7 @@ component BottomSheet inherits Rectangle {
             border-width: 1px;
             border-radius: Metrics.radius-card;
             clip: true;
-            TouchArea { clicked => { } }
+            TouchArea { enabled: root.active; clicked => { } }
             VerticalLayout {
                 padding: Metrics.s4;
                 spacing: Metrics.s3;
@@ -2204,41 +2263,49 @@ component SplitScreen inherits Rectangle {
                     }
                 }
 
-                if root.switch-visible: HorizontalLayout {
-                    spacing: Metrics.s2;
-                    min-height: Metrics.touch;
-                    Body {
-                        text: "Split leftover equally";
-                        horizontal-stretch: 1;
-                        vertical-alignment: center;
-                        accessible-label: "Split leftover equally";
-                    }
-                    Target {
-                        width: 52px;
-                        horizontal-stretch: 0;
-                        enabled: !root.write-locked;
-                        accessible-role: switch;
-                        accessible-label: "Split leftover equally";
-                        accessible-checkable: true;
-                        accessible-checked: root.switch-on;
-                        focus-id: "split-switch";
-                        requested-focus-id: root.requested-focus-id;
-                        focus-generation: root.focus-generation;
-                        clicked => { root.mode-picked(root.switch-on ? "custom" : "remainder"); }
-                        Rectangle {
-                            width: 44px;
-                            height: 26px;
-                            border-radius: 13px;
-                            background: root.switch-on ? Colors.action : Colors.outline;
-                            x: (parent.width - self.width) / 2;
-                            y: (parent.height - self.height) / 2;
+                Rectangle {
+                    height: root.switch-visible ? Metrics.touch : 0px;
+                    opacity: root.switch-visible ? 1 : 0.01;
+                    clip: true;
+                    animate opacity { duration: Theme.standard; easing: Theme.movement; }
+                    if root.switch-visible || parent.height > 0px: HorizontalLayout {
+                        spacing: Metrics.s2;
+                        min-height: Metrics.touch;
+                        Body {
+                            text: "Split leftover equally";
+                            horizontal-stretch: 1;
+                            vertical-alignment: center;
+                            accessible-label: "Split leftover equally";
+                        }
+                        Target {
+                            width: 52px;
+                            horizontal-stretch: 0;
+                            enabled: root.switch-visible && !root.write-locked;
+                            accessible-role: switch;
+                            accessible-label: "Split leftover equally";
+                            accessible-checkable: true;
+                            accessible-checked: root.switch-on;
+                            focus-id: "split-switch";
+                            requested-focus-id: root.requested-focus-id;
+                            focus-generation: root.focus-generation;
+                            clicked => { root.mode-picked(root.switch-on ? "custom" : "remainder"); }
                             Rectangle {
-                                width: 20px;
-                                height: 20px;
-                                border-radius: 10px;
-                                background: Colors.ink;
-                                x: root.switch-on ? parent.width - self.width - 3px : 3px;
-                                y: 3px;
+                                width: 44px;
+                                height: 26px;
+                                border-radius: 13px;
+                                background: root.switch-on ? Colors.action : Colors.outline;
+                                animate background { duration: Theme.fast; easing: Theme.movement; }
+                                x: (parent.width - self.width) / 2;
+                                y: (parent.height - self.height) / 2;
+                                Rectangle {
+                                    width: 20px;
+                                    height: 20px;
+                                    border-radius: 10px;
+                                    background: Colors.ink;
+                                    x: root.switch-on ? parent.width - self.width - 3px : 3px;
+                                    animate x { duration: Theme.fast; easing: Theme.movement; }
+                                    y: 3px;
+                                }
                             }
                         }
                     }
@@ -2261,126 +2328,147 @@ component SplitScreen inherits Rectangle {
                     accessible-role: groupbox;
                     accessible-label: "Participants";
                     for row in root.rows: VerticalLayout {
-                        spacing: Metrics.s1;
-                        if row.valid: HorizontalLayout {
-                            spacing: Metrics.s3;
-                            min-height: Metrics.touch;
-                            // The whole identity area is the checkbox target.
-                            Target {
-                                horizontal-stretch: 1;
-                                enabled: !root.write-locked;
-                                accessible-role: checkbox;
-                                accessible-label: row.accessible_label;
-                                accessible-checkable: true;
-                                accessible-checked: row.included;
-                                focus-id: "split-row-" + row.entity_id;
-                                requested-focus-id: root.requested-focus-id;
-                                focus-generation: root.focus-generation;
-                                clicked => { root.participant-toggled(row.entity_id, !row.included); }
-                                HorizontalLayout {
-                                    spacing: Metrics.s3;
-                                    padding: Metrics.s2;
-                                    Rectangle {
-                                        width: 24px;
-                                        height: 24px;
-                                        border-radius: 6px;
-                                        border-width: 2px;
-                                        border-color: row.included ? Colors.action : Colors.outline;
-                                        background: row.included ? Colors.action : Colors.card;
-                                        vertical-stretch: 0;
-                                        horizontal-stretch: 0;
-                                        if row.included: Icon {
-                                            kind: "check";
-                                            color: Colors.on-action;
-                                            width: 14px;
-                                            height: 14px;
-                                            x: (parent.width - self.width) / 2;
-                                            y: (parent.height - self.height) / 2;
+                        participant := VerticalLayout {
+                            property <string> share: row.computed_text;
+                            property <bool> highlighted: false;
+                            changed share => {
+                                if !Theme.reduced-motion && self.share != "" {
+                                    self.highlighted = true;
+                                    share-reset.restart();
+                                }
+                            }
+                            share-reset := Timer {
+                                interval: Theme.emphasis;
+                                running: false;
+                                triggered => { participant.highlighted = false; self.stop(); }
+                            }
+                            spacing: Metrics.s1;
+                            if row.valid: HorizontalLayout {
+                                spacing: Metrics.s3;
+                                min-height: Metrics.touch;
+                                // The whole identity area is the checkbox target.
+                                Target {
+                                    horizontal-stretch: 1;
+                                    enabled: !root.write-locked;
+                                    accessible-role: checkbox;
+                                    accessible-label: row.accessible_label;
+                                    accessible-checkable: true;
+                                    accessible-checked: row.included;
+                                    focus-id: "split-row-" + row.entity_id;
+                                    requested-focus-id: root.requested-focus-id;
+                                    focus-generation: root.focus-generation;
+                                    clicked => { root.participant-toggled(row.entity_id, !row.included); }
+                                    HorizontalLayout {
+                                        spacing: Metrics.s3;
+                                        padding: Metrics.s2;
+                                        Rectangle {
+                                            width: 24px;
+                                            height: 24px;
+                                            border-radius: 6px;
+                                            border-width: 2px;
+                                            border-color: row.included ? Colors.action : Colors.outline;
+                                            background: row.included ? Colors.action : Colors.card;
+                                            animate background, border-color { duration: Theme.fast; easing: Theme.movement; }
+                                            vertical-stretch: 0;
+                                            horizontal-stretch: 0;
+                                            Icon {
+                                                opacity: row.included ? 1 : 0;
+                                                animate opacity { duration: Theme.fast; easing: Theme.movement; }
+                                                kind: "check";
+                                                color: Colors.on-action;
+                                                width: 14px;
+                                                height: 14px;
+                                                x: (parent.width - self.width) / 2;
+                                                y: (parent.height - self.height) / 2;
+                                            }
+                                        }
+                                        Avatar {
+                                            name: row.name;
+                                            initial: row.initial;
+                                            avatar-color: row.avatar_color;
+                                            vertical-stretch: 0;
+                                        }
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            spacing: Metrics.s1;
+                                            Body {
+                                                text: row.name;
+                                                overflow: elide;
+                                                accessible-label: row.name;
+                                            }
+                                            if root.mode != "equal" && row.computed_text != "": Small {
+                                                text: row.computed_text;
+                                                color: participant.highlighted ? Colors.focus : Colors.muted;
+                                                animate color { duration: Theme.fast; }
+                                                accessible-label: row.computed_text;
+                                            }
+                                            if row.error_text != "": Small {
+                                                text: row.error_text;
+                                                color: Colors.error;
+                                                accessible-label: row.error_text;
+                                                accessible-live-region: AccessibleLiveness.polite;
+                                            }
                                         }
                                     }
-                                    Avatar {
-                                        name: row.name;
-                                        initial: row.initial;
-                                        avatar-color: row.avatar_color;
-                                        vertical-stretch: 0;
+                                }
+                                if row.input_visible: TextField {
+                                    label: row.field_label;
+                                    placeholder: row.placeholder;
+                                    value <=> row.input;
+                                    enabled: !root.write-locked;
+                                    input-type: row.field_label == "Amount" ? InputType.decimal : InputType.text;
+                                    horizontal-stretch: 0;
+                                    width: 148px;
+                                    keyboard-height: root.keyboard-height;
+                                    scroll-offset <=> root.scroll-offset;
+                                    viewport-height: split-scroll.height;
+                                    viewport-y: split-scroll.absolute-position.y;
+                                    focus-id: "split-row-input-" + row.entity_id;
+                                    requested-focus-id: root.requested-focus-id;
+                                    focus-generation: root.focus-generation;
+                                    edited(text) => { root.custom-share-changed(row.entity_id, text); }
+                                }
+                                if !row.input_visible && root.mode == "equal" && row.included && row.computed_text != "": Body {
+                                    text: row.computed_text;
+                                    color: participant.highlighted ? Colors.focus : Colors.ink;
+                                    animate color { duration: Theme.fast; }
+                                    horizontal-alignment: right;
+                                    horizontal-stretch: 0;
+                                    vertical-alignment: center;
+                                    accessible-label: row.computed_text;
+                                }
+                            }
+                            if !row.valid: HorizontalLayout {
+                                // Stale row: the name and previous share stay
+                                // visible until an explicit repair removes them.
+                                spacing: Metrics.s3;
+                                min-height: Metrics.touch;
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: Metrics.s1;
+                                    Body {
+                                        text: row.name;
+                                        overflow: elide;
+                                        accessible-label: row.name;
                                     }
-                                    VerticalLayout {
-                                        horizontal-stretch: 1;
-                                        spacing: Metrics.s1;
-                                        Body {
-                                            text: row.name;
-                                            overflow: elide;
-                                            accessible-label: row.name;
-                                        }
-                                        if root.mode != "equal" && row.computed_text != "": Small {
-                                            text: row.computed_text;
-                                            color: Colors.muted;
-                                            accessible-label: row.computed_text;
-                                        }
-                                        if row.error_text != "": Small {
-                                            text: row.error_text;
-                                            color: Colors.error;
-                                            accessible-label: row.error_text;
-                                            accessible-live-region: AccessibleLiveness.polite;
-                                        }
+                                    Small {
+                                        text: "No longer in this group";
+                                        color: Colors.error;
+                                        accessible-label: "No longer in this group";
+                                    }
+                                    if row.previous_share_text != "": Small {
+                                        text: row.previous_share_text;
+                                        color: Colors.muted;
+                                        accessible-label: row.previous_share_text;
                                     }
                                 }
-                            }
-                            if row.input_visible: TextField {
-                                label: row.field_label;
-                                placeholder: row.placeholder;
-                                value <=> row.input;
-                                enabled: !root.write-locked;
-                                input-type: row.field_label == "Amount" ? InputType.decimal : InputType.text;
-                                horizontal-stretch: 0;
-                                width: 148px;
-                                keyboard-height: root.keyboard-height;
-                                scroll-offset <=> root.scroll-offset;
-                                viewport-height: split-scroll.height;
-                                viewport-y: split-scroll.absolute-position.y;
-                                focus-id: "split-row-input-" + row.entity_id;
-                                requested-focus-id: root.requested-focus-id;
-                                focus-generation: root.focus-generation;
-                                edited(text) => { root.custom-share-changed(row.entity_id, text); }
-                            }
-                            if !row.input_visible && root.mode == "equal" && row.included && row.computed_text != "": Body {
-                                text: row.computed_text;
-                                horizontal-alignment: right;
-                                horizontal-stretch: 0;
-                                vertical-alignment: center;
-                                accessible-label: row.computed_text;
-                            }
-                        }
-                        if !row.valid: HorizontalLayout {
-                            // Stale row: the name and previous share stay
-                            // visible until an explicit repair removes them.
-                            spacing: Metrics.s3;
-                            min-height: Metrics.touch;
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                spacing: Metrics.s1;
-                                Body {
-                                    text: row.name;
-                                    overflow: elide;
-                                    accessible-label: row.name;
+                                Btn {
+                                    text: "Remove " + row.name;
+                                    enabled: !root.write-locked;
+                                    horizontal-stretch: 0;
+                                    accessible-label: row.remove_label;
+                                    clicked => { root.remove-custom-row(row.entity_id); }
                                 }
-                                Small {
-                                    text: "No longer in this group";
-                                    color: Colors.error;
-                                    accessible-label: "No longer in this group";
-                                }
-                                if row.previous_share_text != "": Small {
-                                    text: row.previous_share_text;
-                                    color: Colors.muted;
-                                    accessible-label: row.previous_share_text;
-                                }
-                            }
-                            Btn {
-                                text: "Remove " + row.name;
-                                enabled: !root.write-locked;
-                                horizontal-stretch: 0;
-                                accessible-label: row.remove_label;
-                                clicked => { root.remove-custom-row(row.entity_id); }
                             }
                         }
                     }
@@ -2396,12 +2484,14 @@ component SplitScreen inherits Rectangle {
                 text: root.footer-title;
                 font-weight: 700;
                 color: root.footer-ok ? Colors.ink : Colors.error;
+                animate color { duration: Theme.fast; easing: Theme.movement; }
                 accessible-label: root.footer-title;
                 accessible-live-region: AccessibleLiveness.polite;
             }
             if root.footer-detail != "": Small {
                 text: root.footer-detail;
                 color: root.footer-ok ? Colors.muted : Colors.error;
+                animate color { duration: Theme.fast; easing: Theme.movement; }
                 accessible-label: root.footer-detail;
             }
         }
@@ -2428,7 +2518,10 @@ component ChoiceRow inherits Target {
                 border-radius: 11px;
                 border-width: 2px;
                 border-color: root.checked ? Colors.focus : Colors.warning-ink;
-                if root.checked: Rectangle {
+                animate border-color { duration: Theme.fast; easing: Theme.movement; }
+                Rectangle {
+                    opacity: root.checked ? 1 : 0;
+                    animate opacity { duration: Theme.fast; easing: Theme.movement; }
                     width: 12px;
                     height: 12px;
                     border-radius: 6px;
@@ -2503,6 +2596,37 @@ export component AppWindow inherits Window {
     in-out property <[LedgerItem]> ledgers: [];
     in-out property <[ParticipantItem]> participants: [];
     in-out property <[ExpenseItem]> expenses: [];
+    in-out property <[ExpenseItem]> visual-expenses: [];
+    in-out property <[SettlementTransferItem]> visual-settlement-transfers: [];
+    property <[ExpenseItem]> displayed-expenses: root.exiting-expense != "" ? root.visual-expenses : root.expenses;
+    property <[SettlementTransferItem]> displayed-transfers: root.exiting-transfer != "" ? root.visual-settlement-transfers : root.settlement-transfers;
+    in-out property <string> exiting-expense;
+    in-out property <string> exiting-transfer;
+    in-out property <string> remaining-key;
+    property <string> saved-id;
+    property <bool> payment-flash;
+    public function saved-row(id: string) {
+        root.saved-id = id;
+        save-reset.restart();
+    }
+    save-reset := Timer {
+        interval: Theme.emphasis;
+        running: false;
+        triggered => { root.saved-id = ""; self.stop(); }
+    }
+    public function payment-saved() {
+        root.payment-flash = true;
+        payment-reset.restart();
+    }
+    payment-reset := Timer {
+        interval: Theme.emphasis;
+        running: false;
+        triggered => {
+            root.payment-flash = false;
+            root.remaining-key = "";
+            self.stop();
+        }
+    }
     in-out property <[BalanceItem]> balances: [];
     // Rate date behind any per-person estimated totals (empty when none).
     in-out property <string> fx-rates-date: "";
@@ -2730,10 +2854,24 @@ export component AppWindow inherits Window {
     in property <bool> debug: false;
     // Slint 1.19 applies the backend motion preference to declarative animations.
     // It exposes no public getter; this property is only a manual/fixture override.
-    in property <bool> reduced-motion: false;
+    in-out property <bool> reduced-motion <=> Theme.reduced-motion;
     in-out property <bool> spinner-started: false;
     // True while a sync attempt is computing: the app bar's sync arrow spins.
     in-out property <bool> syncing: false;
+    private property <bool> manual-sync;
+    private property <bool> sync-success;
+    changed syncing => {
+        if (!self.syncing && self.manual-sync) {
+            self.manual-sync = false;
+            self.sync-success = self.sync-error-text == "";
+            success-reset.restart();
+        }
+    }
+    success-reset := Timer {
+        interval: 800ms;
+        running: false;
+        triggered => { root.sync-success = false; self.stop(); }
+    }
     in-out property <length> keyboard-height: root.virtual-keyboard-size.height;
     in-out property <bool> ime-back-consumed: false;
     changed keyboard-height => { root.ime-back-consumed = false; }
@@ -3024,7 +3162,50 @@ export component AppWindow inherits Window {
         }
     }
 
+    // Keep outgoing overlays mounted only for the visual exit. The shell
+    // restores focus and updates the underlying model as soon as Back fires.
+    private property <string> sheet-page;
+    private property <string> displayed-sheet: "";
+    private property <float> sheet-progress: root.sheet == "" ? 0 : 1;
+    animate sheet-progress {
+        duration: root.sheet == "" ? Theme.dismissal : Theme.navigation;
+        easing: root.sheet == "" ? ease-in : ease-out;
+    }
+    changed sheet => {
+        if root.sheet != "" || Theme.reduced-motion {
+            root.displayed-sheet = root.sheet;
+            root.sheet-page = root.page;
+        }
+    }
+    Timer {
+        running: root.sheet == "" && root.displayed-sheet != "";
+        interval: Theme.dismissal;
+        triggered => { root.displayed-sheet = ""; }
+    }
+
+    private property <bool> retain-split: false;
+    private property <float> split-progress: root.split-screen-open ? 1 : 0;
+    animate split-progress {
+        duration: Theme.navigation;
+        easing: root.split-screen-open ? ease-out : ease-in;
+    }
+    changed split-screen-open => {
+        root.retain-split = root.split-screen-open && !Theme.reduced-motion;
+    }
+    Timer {
+        running: !root.split-screen-open && root.retain-split;
+        interval: Theme.navigation;
+        triggered => { root.retain-split = false; }
+    }
+
+    private property <float> page-progress: root.page == "home" ? 0 : 1;
+    animate page-progress {
+        duration: Theme.navigation;
+        easing: root.page == "home" ? ease-in : ease-out;
+    }
+
     changed page => {
+        if root.sheet == "" { root.displayed-sheet = ""; }
         if root.page != "backend-setup" {
             root.remove-storage-armed = false;
         }
@@ -3047,7 +3228,9 @@ export component AppWindow inherits Window {
         content := FocusScope {
             width: 100%; height: 100%;
             enabled: root.sheet == "" && !root.split-screen-open && !root.initial-loading;
-            visible: root.sheet == "" && !root.split-screen-open && !root.initial-loading;
+            visible: !root.initial-loading;
+            x: (root.page == "home" ? -root.page-progress : 1 - root.page-progress) * 20px;
+            opacity: max(0.01, root.page == "home" ? 1 - root.page-progress : root.page-progress);
             global-banners := VerticalLayout {
                 x: root.safe-area-insets.left;
                 y: root.safe-area-insets.top;
@@ -3500,8 +3683,9 @@ export component AppWindow inherits Window {
                             focus-generation: root.focus-generation;
                             debug: root.debug;
                             syncing: root.syncing;
+                            sync-success: root.sync-success;
                             reduced-motion: root.reduced-motion;
-                            sync-clicked => { root.record-event("sync"); root.sync-clicked(); }
+                            sync-clicked => { root.manual-sync = !root.syncing; root.sync-success = false; root.record-event("sync"); root.sync-clicked(); }
                             storage-clicked => { root.record-event("storage_settings"); root.storage-clicked(); }
                             ledger-clicked => { root.record-event("open_ledger"); root.show-sheet("ledger", "group-chooser"); root.open-ledger(); }
                             inject-clicked => { root.record-event("inject_test_dispute"); root.inject-test-dispute(); }
@@ -3540,7 +3724,7 @@ export component AppWindow inherits Window {
                             spacing: Metrics.s4;
                             Target {
                                 height: Metrics.touch;
-                                accessible-label: root.group-settings-label;
+                                accessible-label: root.sheet == "" ? root.group-settings-label : "";
                                 focus-id: "home-members";
                                 requested-focus-id: root.focus-target;
                                 focus-generation: root.focus-generation;
@@ -3613,8 +3797,17 @@ export component AppWindow inherits Window {
                             if root.tab == 0: VerticalLayout {
                                 spacing: 0;
                                 if root.expenses.length == 0: EmptyState { text: root.empty-expenses-text; }
-                                for expense[index] in root.expenses: VerticalLayout {
-                                    if expense.month != "" && (index == 0 || root.expenses[index - 1].month != expense.month): Text {
+                                for expense[index] in root.displayed-expenses: expense-block := VerticalLayout {
+                                    property <bool> saved: expense.version != "" && root.saved-id == expense.version;
+                                    changed saved => {
+                                        if self.saved {
+                                            let top = self.absolute-position.y - home-scroll.absolute-position.y;
+                                            if top < 0px || top + self.height > home-scroll.height {
+                                                home-scroll.content-y = min(0px, max(home-scroll.height - home-scroll.content-height, home-scroll.content-y - top + Metrics.s4));
+                                            }
+                                        }
+                                    }
+                                    if expense.month != "" && (index == 0 || root.displayed-expenses[index - 1].month != expense.month): Text {
                                         text: expense.month;
                                         font-size: 16px;
                                         font-weight: 700;
@@ -3624,7 +3817,11 @@ export component AppWindow inherits Window {
                                     }
                                     ExpenseRow {
                                         item: expense;
-                                        is-last: index == root.expenses.length - 1 || root.expenses[index + 1].month != expense.month;
+                                        enabled: !self.leaving;
+                                        background: expense-block.saved ? #169e863d : transparent;
+                                        animate background { duration: expense-block.saved ? 0ms : Theme.emphasis; }
+                                        leaving: root.exiting-expense != "" && expense.version == root.exiting-expense;
+                                        is-last: index == root.displayed-expenses.length - 1 || root.displayed-expenses[index + 1].month != expense.month;
                                         clicked => { root.record-event("edit_expense"); root.edit-clicked(expense.version); }
                                     }
                                 }
@@ -3672,13 +3869,20 @@ export component AppWindow inherits Window {
                                         focus-generation: root.focus-generation;
                                     }
                                     if root.settlement-plan-requested && !root.has-settlement-plan && root.settlement-plan-errors.length == 0: EmptyState {
+                                        opacity: root.exiting-transfer == "" ? 1 : 0;
+                                        animate opacity { duration: Theme.standard; easing: ease-out; }
                                         text: "All settled";
                                         detail: "Nobody in " + root.group-title + " owes anything.";
                                     }
-                                    for transfer[index] in root.settlement-transfers: TransferRow {
+                                    for transfer[index] in root.displayed-transfers: TransferRow {
+                                        accessible-label: root.sheet == "" && !self.leaving ? transfer.accessible_label : "";
                                         item: transfer;
-                                        is-last: index == root.settlement-transfers.length - 1;
-                                        enabled: !root.write-locked;
+                                        property <string> row-key: transfer.from_id + ":" + transfer.to_id + ":" + transfer.currency;
+                                        leaving: root.exiting-transfer == self.row-key;
+                                        background: root.remaining-key == self.row-key ? #169e863d : transparent;
+                                        animate background { duration: root.remaining-key == "" ? Theme.emphasis : 0ms; }
+                                        is-last: index == root.displayed-transfers.length - 1;
+                                        enabled: !root.write-locked && !self.leaving;
                                         focus-id: "transfer-" + index;
                                         requested-focus-id: root.focus-target;
                                         focus-generation: root.focus-generation;
@@ -3708,6 +3912,7 @@ export component AppWindow inherits Window {
                                     }
                                     for payment[index] in root.recorded-payments: RecordedRow {
                                         item: payment;
+                                        highlight: root.payment-flash && index == 0;
                                         is-last: index == root.recorded-payments.length - 1;
                                     }
                                 }
@@ -4520,7 +4725,9 @@ export component AppWindow inherits Window {
             clicked => { root.record-event("open_expense_form"); root.add-clicked(); }
         }
 
-        if root.split-screen-open: SplitScreen {
+        if root.split-screen-open || root.retain-split: SplitScreen {
+            x: (1 - root.split-progress) * 20px;
+            opacity: max(0.01, root.split-progress);
             width: root.width;
             height: root.height;
             mode: root.split-mode;
@@ -4571,10 +4778,12 @@ export component AppWindow inherits Window {
             }
         }
 
-        if root.sheet != "": BottomSheet {
+        if root.sheet != "" || (root.displayed-sheet != "" && !root.displayed-sheet.starts-with("import") && root.sheet-page == root.page): BottomSheet {
+            progress: root.sheet-progress;
+            active: root.sheet != "";
             width: root.width;
             height: root.height;
-            kind: root.sheet;
+            kind: root.sheet != "" ? root.sheet : root.displayed-sheet;
             payer: root.form-payer;
             payer-id: root.form-payer-id;
             payer-options: root.payer-options;

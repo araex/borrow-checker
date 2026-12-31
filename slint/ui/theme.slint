@@ -59,3 +59,13 @@ export global Metrics {
     out property <length> radius-bar: 8px;
     out property <length> radius-pill: 24px;
 }
+
+export global Theme {
+    in-out property <bool> reduced-motion;
+    out property <duration> fast: reduced-motion ? 0ms : 100ms;
+    out property <duration> standard: reduced-motion ? 0ms : 180ms;
+    out property <duration> navigation: reduced-motion ? 0ms : 220ms;
+    out property <duration> dismissal: reduced-motion ? 0ms : 160ms;
+    out property <duration> emphasis: reduced-motion ? 0ms : 600ms;
+    out property <easing> movement: ease-in-out;
+}

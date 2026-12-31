@@ -1858,6 +1858,8 @@ fn shell_failed_sync_shows_persistent_banner_until_next_attempt() {
 fn shell_balances_tab_proposes_and_records_payment_end_to_end() {
     i_slint_backend_testing::init_no_event_loop();
     let fixture = ShellFixture::new("record-payment");
+    // Assert the final accessibility tree without an event loop to advance animations.
+    fixture.app.set_reduced_motion(true);
     fixture.wire();
     // Ana paid 12.00 split equally between Ana and Bo: Bo owes Ana 6.00.
     fixture.open_editor();
