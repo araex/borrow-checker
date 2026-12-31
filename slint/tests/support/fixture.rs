@@ -1025,9 +1025,13 @@ pub(super) fn fixture(name: &str) -> AppWindow {
             if pending == 1 { "change" } else { "changes" }
         )));
     }
+    app.on_repository_auth(borrowchecker_slint::repository_auth);
     string_property!("setup-backend", set_setup_backend);
     string_property!("setup-remote-url", set_setup_remote_url);
     bool_property!("has-storage", set_has_storage);
+    if app.get_has_storage() || value.get("invite").is_some() {
+        app.set_setup_return_page("home".into());
+    }
     bool_property!("remove-storage-armed", set_remove_storage_armed);
     if value.get("window-width").is_some() || value.get("window-height").is_some() {
         let width = float(&value, "window-width");

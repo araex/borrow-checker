@@ -2056,6 +2056,7 @@ fn remove_storage(
     *storage.borrow_mut() = None;
     *core.borrow_mut() = Core::new_with(BorrowChecker, borrowchecker_core::Model::default());
     *last_form_context.borrow_mut() = FormContext::initial();
+    ui.set_setup_return_page(ss(""));
     ui.set_remove_storage_armed(false);
     refresh_has_storage(ui);
     refresh_invite_available(ui);
@@ -2836,6 +2837,26 @@ fn back_action(
     }
     let page_screen = screen_for_page(ui.get_page().as_str());
     match page_screen {
+        Screen::BackendSetup if !ui.get_setup_return_page().is_empty() => {
+            if ui.get_setup_busy() {
+                return true;
+            }
+            if ui.get_editing_storage() {
+                // Reload the saved selection, dropping the unsaved form.
+                ui.invoke_storage_clicked();
+            } else {
+                ui.invoke_invite_qr_close();
+                let destination = screen_for_page(ui.get_setup_return_page().as_str());
+                dispatch(
+                    ui,
+                    core,
+                    storage,
+                    Event::Navigate(destination),
+                    last_form_context,
+                );
+            }
+            true
+        }
         Screen::Editor | Screen::Dispute => {
             dispatch(
                 ui,
@@ -3083,6 +3104,16 @@ fn maybe_propose_settlement_plan(
     );
 }
 
+/// Use the transport parser for both live forms and screenshot fixtures.
+pub fn repository_auth(url: slint::SharedString) -> slint::SharedString {
+    use borrowchecker_storage_git::transport::Remote;
+    match Remote::parse(url.trim()) {
+        Ok(Remote::Ssh(_)) => ss("ssh"),
+        Ok(Remote::Https(_)) => ss("https"),
+        _ => ss(""),
+    }
+}
+
 fn wire_callbacks(
     ui: &AppWindow,
     core: &SharedCore,
@@ -3208,6 +3239,7 @@ fn wire_callbacks(
         });
     }
     wire!(on_record_payment_confirm, (), { Event::RecordSettlement });
+    ui.on_repository_auth(repository_auth);
     wire!(on_setup_backend_changed, (kind), {
         Event::SetSetupBackendKind(kind.to_string())
     });
@@ -3279,6 +3311,10 @@ fn wire_callbacks(
             let Some(ui) = ui_handle.upgrade() else {
                 return;
             };
+            if storage.borrow().is_some() && ui.get_page() != "backend-setup" {
+                ui.set_setup_return_page(ui.get_page());
+            }
+            ui.set_editing_storage(false);
             // Entering storage settings afresh: the invite card reflects the
             // saved app-state and any previously shown QR is dropped.
             refresh_invite_available(&ui);

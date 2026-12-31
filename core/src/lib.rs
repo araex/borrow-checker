@@ -3616,15 +3616,24 @@ impl App for BorrowChecker {
                 render::render()
             }
             Event::EnterBackendSetup => {
+                model.session.setup_secret = Default::default();
+                model.session.setup_passphrase = Default::default();
                 model.session.screen = Screen::BackendSetup;
                 model.session.setup_error = None;
                 render::render()
             }
             Event::SetSetupBackendKind(kind) => {
+                model.session.setup_error = None;
                 model.session.setup_backend = kind;
                 render::render()
             }
             Event::SetSetupRemoteUrl(url) => {
+                if model.session.setup_remote_url.trim() != url.trim() {
+                    // Never reuse a typed token or SSH key at a different endpoint.
+                    model.session.setup_secret = Default::default();
+                    model.session.setup_passphrase = Default::default();
+                }
+                model.session.setup_error = None;
                 model.session.setup_remote_url = url;
                 render::render()
             }
@@ -9392,6 +9401,8 @@ mod tests {
         core.process_event(Event::SetSetupRemoteUrl(
             "https://example.com/group/repo.git".to_string(),
         ));
+        assert!(core.view().setup.secret.expose().is_empty());
+        assert!(core.view().setup.passphrase.expose().is_empty());
         core.process_event(Event::SetSetupSecret("test-token".into()));
         core.process_event(Event::SetSetupPassphrase("".into()));
         let effects = core.process_event(Event::SubmitBackendSetup);

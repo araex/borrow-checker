@@ -2666,6 +2666,12 @@ export component AppWindow inherits Window {
     in-out property <bool> has-groups: false;
     in-out property <bool> save-pending: false;
     in-out property <bool> write-locked: false;
+    // Empty when setup is the launch screen and there's nowhere to go back to.
+    in-out property <string> setup-return-page: "";
+    in-out property <bool> editing-storage: false;
+    private property <bool> storage-overview: root.setup-return-page != "" && !root.editing-storage;
+    pure callback repository-auth(string) -> string;
+    private property <string> setup-auth: root.repository-auth(root.setup-remote-url);
     in-out property <string> setup-backend: "git";
     in-out property <string> setup-remote-url: "";
     in-out property <string> setup-secret: "";
@@ -3207,6 +3213,8 @@ export component AppWindow inherits Window {
     changed page => {
         if root.sheet == "" { root.displayed-sheet = ""; }
         if root.page != "backend-setup" {
+            root.editing-storage = false;
+            root.setup-return-page = "";
             root.remove-storage-armed = false;
         }
         if root.page == "group-new" && root.new-group-person-draft-active {
@@ -3332,89 +3340,133 @@ export component AppWindow inherits Window {
 
             }
 
-                if root.page == "backend-setup": Flickable {
+                if root.page == "backend-setup": setup-scroll := Flickable {
                     x: root.safe-area-insets.left;
                     y: root.safe-area-insets.top + global-banners.height;
                     width: root.width - self.x - root.safe-area-insets.right;
                     height: root.height - self.y - max(root.safe-area-insets.bottom, root.keyboard-height);
-                    // Pin the scroll content to the viewport width so no
-                    // child can make the whole page scroll sideways.
                     content-width: self.width;
                     content-height: setup-body.preferred-height + Metrics.s8;
                     setup-body := VerticalLayout {
-                        width: parent.width;
-                        padding: Metrics.s6;
+                        x: (setup-scroll.width - self.width) / 2;
+                        width: min(600px, setup-scroll.width);
+                        height: self.preferred-height;
+                        padding: Metrics.s4;
                         spacing: Metrics.s4;
-                        Heading {
-                            text: "Set up storage";
-                            font-size: 30px;
-                            accessible-label: "Set up storage";
-                        }
-                        Body {
-                            text: "Choose where your shared data lives. Git syncs between devices over SSH or HTTPS.";
-                            color: Colors.muted;
-                        }
                         HorizontalLayout {
-                            spacing: Metrics.s2;
-                            Btn {
-                                text: "Git";
-                                selected: root.setup-backend == "git";
-                                accessible-label: "Use git backend";
-                                clicked => { root.record-event("setup_backend_git"); root.setup-backend-changed("git"); }
+                            spacing: Metrics.s3;
+                            if root.setup-return-page != "": Btn {
+                                leading-icon: "back";
+                                width: Metrics.touch;
+                                accessible-label: "Back";
+                                enabled: !root.setup-busy;
+                                clicked => { root.record-event("cancel_form"); root.back-pressed(); }
+                            }
+                            Heading {
+                                text: root.storage-overview ? "Storage" : root.setup-return-page == "" ? "Set up storage" : "Change storage";
+                                font-size: 24px;
+                                horizontal-stretch: 1;
+                            }
+                        }
+                        if root.storage-overview: Card {
+                            HorizontalLayout {
+                                spacing: Metrics.s3;
+                                Icon { kind: "storage"; color: Colors.positive; }
+                                Heading {
+                                    text: root.setup-backend == "git" ? "Git repository" : "On this device";
+                                    horizontal-stretch: 1;
+                                }
+                            }
+                            Body {
+                                text: root.setup-backend == "git" ? root.setup-remote-url : "Your groups are saved in a local JSON file.";
+                                color: Colors.muted;
+                                wrap: char-wrap;
                             }
                             Btn {
-                                text: "JSON file";
-                                selected: root.setup-backend == "json";
-                                accessible-label: "Use local JSON file backend";
-                                clicked => { root.record-event("setup_backend_json"); root.setup-backend-changed("json"); }
+                                text: "Change storage";
+                                trailing-icon: "chevron";
+                                clicked => {
+                                    root.remove-storage-armed = false;
+                                    root.invite-qr-close();
+                                    root.editing-storage = true;
+                                }
                             }
                         }
-                        if root.setup-backend == "git": TextField {
-                            label: "Remote URL (ssh://…, git@host:path, https://…, or local path)";
-                            value <=> root.setup-remote-url;
+                        if root.scan-available && !root.scan-active && !root.storage-overview: Btn {
+                            text: "Scan invite QR code";
                             enabled: !root.setup-busy;
-                            edited(text) => { root.setup-remote-url-changed(text); }
-                            accepted => { root.submit-backend-setup(); }
+                            clicked => { root.record-event("scan_invite"); root.scan-invite-clicked(); }
                         }
-                        if root.setup-backend == "git": TextField {
-                            label: root.setup-remote-url.to-lowercase().starts-with("https://") ? "Access token (paste the token itself)" : "SSH key file path or pasted key contents";
-                            input-type: InputType.password;
-                            value <=> root.setup-secret;
-                            enabled: !root.setup-busy;
-                            edited(text) => { root.setup-secret-changed(text); }
+                        if !root.storage-overview: VerticalLayout {
+                            spacing: Metrics.s3;
+                            Heading { text: "Where should your groups live?"; }
+                            HorizontalLayout {
+                                spacing: Metrics.s2;
+                                Btn {
+                                    text: "Git sync";
+                                    selected: root.setup-backend == "git";
+                                    enabled: !root.setup-busy;
+                                    accessible-label: "Use git backend";
+                                    clicked => { root.record-event("setup_backend_git"); root.setup-backend-changed("git"); }
+                                }
+                                Btn {
+                                    text: "This device";
+                                    selected: root.setup-backend == "json";
+                                    enabled: !root.setup-busy;
+                                    accessible-label: "Use local JSON file backend";
+                                    clicked => { root.record-event("setup_backend_json"); root.setup-backend-changed("json"); }
+                                }
+                            }
+                            Body {
+                                text: root.setup-backend == "git" ? "Sync across devices with HTTPS or SSH, or enter a local repository path." : "Save groups in a local JSON file. Changes stay on this device.";
+                                color: Colors.muted;
+                            }
                         }
-                        if root.setup-backend == "git": TextField {
-                            label: "SSH key passphrase (optional)";
-                            input-type: InputType.password;
-                            value <=> root.setup-passphrase;
-                            enabled: !root.setup-busy;
-                            edited(text) => { root.setup-passphrase-changed(text); }
+                        if !root.storage-overview && root.setup-backend == "git": VerticalLayout {
+                            spacing: Metrics.s3;
+                            TextField {
+                                label: "Repository URL or path";
+                                placeholder: "https://example.com/group/repo.git";
+                                value <=> root.setup-remote-url;
+                                enabled: !root.setup-busy;
+                                edited(text) => { root.setup-remote-url-changed(text); }
+                                accepted => { root.submit-backend-setup(); }
+                            }
+                            if root.setup-auth != "": TextField {
+                                label: root.setup-auth == "https" ? "Access token" : "SSH private key";
+                                placeholder: root.setup-auth == "https" ? "Paste token" : "Paste key or enter key file path";
+                                input-type: InputType.password;
+                                value <=> root.setup-secret;
+                                enabled: !root.setup-busy;
+                                edited(text) => { root.setup-secret-changed(text); }
+                            }
+                            if root.setup-auth == "ssh": TextField {
+                                label: "SSH key passphrase (optional)";
+                                input-type: InputType.password;
+                                value <=> root.setup-passphrase;
+                                enabled: !root.setup-busy;
+                                edited(text) => { root.setup-passphrase-changed(text); }
+                            }
                         }
                         if root.setup-error != "": Body {
                             text: root.setup-error;
                             color: Colors.negative;
                         }
-                        Btn {
+                        if !root.storage-overview: Btn {
                             text: root.setup-busy ? "Opening…" : "Continue";
                             filled: true;
                             enabled: !root.setup-busy;
-                            accessible-label: "Continue";
                             clicked => { root.record-event("submit_backend_setup"); root.submit-backend-setup(); }
                         }
-                        if root.scan-available && !root.scan-active: Btn {
-                            text: "Scan invite QR code";
-                            accessible-label: "Scan invite QR code";
-                            clicked => { root.record-event("scan_invite"); root.scan-invite-clicked(); }
-                        }
-                        if root.invite-available: Card {
-                            Small {
+                        if root.invite-available && !root.editing-storage: Card {
+                            Heading {
                                 text: "Invite another device";
                                 accessible-label: "Invite another device";
                             }
                             if !root.invite-qr-visible: VerticalLayout {
                                 spacing: Metrics.s3;
                                 Body {
-                                    text: "Show a QR code that sets up this same storage on another device. Anyone who scans it gets access, so show it only to people you trust.";
+                                    text: "Anyone who scans this code gets access to your groups. Only share it with people you trust.";
                                     color: Colors.muted;
                                 }
                                 if root.invite-error != "": Body {
@@ -3468,10 +3520,14 @@ export component AppWindow inherits Window {
                                 }
                             }
                         }
+                        if root.has-storage && !root.editing-storage: Rectangle {
+                            height: 1px;
+                            background: Colors.outline;
+                        }
                         // Destructive zone, only when a storage is configured:
                         // two-step confirm — the first press arms, the second
                         // executes. Leaving the page or Cancel disarms.
-                        if root.has-storage && !root.remove-storage-armed: Btn {
+                        if root.has-storage && !root.editing-storage && !root.remove-storage-armed: Btn {
                             text: "Remove storage";
                             negative: true;
                             enabled: !root.setup-busy;
