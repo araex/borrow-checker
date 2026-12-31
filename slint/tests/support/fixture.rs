@@ -271,7 +271,12 @@ fn expense(value: &Value) -> ExpenseItem {
     };
     ExpenseItem {
         version: text(value, "version"),
-        date: text(value, "date"),
+        month: text(value, "month"),
+        date: if value.get("day").is_some() {
+            text(value, "day")
+        } else {
+            text(value, "date")
+        },
         description: description.clone(),
         paid_text: paid_text.clone(),
         tracked_text: text(value, "tracked_text"),

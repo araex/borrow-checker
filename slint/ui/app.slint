@@ -654,12 +654,12 @@ component ExpenseRow inherits Target {
             padding-left: 0;
             padding-right: 0;
             spacing: 10px;
-            // Left: 48px date column, aligned with the first text line.
+            // Left: day of the month, aligned with the first text line.
             Text {
                 text: root.item.date;
                 font-size: 12px;
                 color: Colors.muted;
-                width: 48px;
+                width: 22px;
                 horizontal-stretch: 0;
                 vertical-alignment: top;
                 overflow: elide;
@@ -3613,10 +3613,20 @@ export component AppWindow inherits Window {
                             if root.tab == 0: VerticalLayout {
                                 spacing: 0;
                                 if root.expenses.length == 0: EmptyState { text: root.empty-expenses-text; }
-                                for expense[index] in root.expenses: ExpenseRow {
-                                    item: expense;
-                                    is-last: index == root.expenses.length - 1;
-                                    clicked => { root.record-event("edit_expense"); root.edit-clicked(expense.version); }
+                                for expense[index] in root.expenses: VerticalLayout {
+                                    if expense.month != "" && (index == 0 || root.expenses[index - 1].month != expense.month): Text {
+                                        text: expense.month;
+                                        font-size: 16px;
+                                        font-weight: 700;
+                                        color: Colors.ink;
+                                        height: 38px;
+                                        vertical-alignment: center;
+                                    }
+                                    ExpenseRow {
+                                        item: expense;
+                                        is-last: index == root.expenses.length - 1 || root.expenses[index + 1].month != expense.month;
+                                        clicked => { root.record-event("edit_expense"); root.edit-clicked(expense.version); }
+                                    }
                                 }
                             }
                             if root.tab == 1: VerticalLayout {

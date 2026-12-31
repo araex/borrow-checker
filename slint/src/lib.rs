@@ -350,6 +350,7 @@ fn expense_item(expense: &borrowchecker_core::ExpenseRowVm) -> ExpenseItem {
         );
     ExpenseItem {
         version: ss(expense.id.to_string()),
+        month: ss(expense.month_text.clone()),
         date: ss(expense.date_text.clone()),
         description: ss(expense.description.clone()),
         paid_text: ss(expense.paid_text.clone()),

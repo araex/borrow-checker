@@ -225,6 +225,7 @@ pub struct PositionVm {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExpenseRowVm {
     pub id: Uuid,
+    pub month_text: String,
     pub date_text: String,
     pub description: String,
     /// "Ana paid 18.00 EUR" — always the original payment and currency.
@@ -1103,7 +1104,8 @@ fn expense_row(model: &Model, group_id: Uuid, expense: &Expense) -> ExpenseRowVm
 
     ExpenseRowVm {
         id: expense.id,
-        date_text: expense.datetime.format("%b %-d").to_string(),
+        month_text: expense.datetime.format("%B %Y").to_string(),
+        date_text: expense.datetime.format("%-d").to_string(),
         description: expense.description.clone(),
         paid_text,
         tracked_text,
