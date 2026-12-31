@@ -5832,7 +5832,12 @@ mod tests {
         assert_eq!(group.header.text, "You are owed 6.00 EUR");
         assert_eq!(group.expenses.len(), 1);
         let row = &group.expenses[0];
-        assert_eq!(row.date_text, expense.datetime.format("%b %-d").to_string());
+        assert_eq!(row.month_text, expense.datetime.format("%B %Y").to_string());
+        assert_eq!(row.date_text, expense.datetime.format("%-d").to_string());
+        assert!(
+            row.accessible_label
+                .contains(&expense.datetime.format("%B %-d, %Y").to_string())
+        );
         assert_eq!(row.description, "Lunch");
         assert_eq!(row.paid_text, "Ana paid 12.00 EUR");
         let position = row.position.as_ref().unwrap();

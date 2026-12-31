@@ -44,7 +44,7 @@ Shipped row shapes:
 |---|---|---|
 | `pending` | number | unsynced changes; shows the attention dot on the sync button (exact count in its accessible label) |
 | `syncing` | bool | true while a sync attempt is computing; the sync button's arrow spins |
-| `expenses[]` | `ExpenseRowVm` | `id`, `date_text`, `description`, `paid_text` ("{payer} paid {original total}"), `tracked_text` ("Tracked as {amount} {currency}" when rated, else empty), `position: Option<PositionVm { kind: Lent\|Owe\|NotInvolved\|NoNetChange, label, amount, amount_spoken }>`, `accessible_label` (complete row button name); None position when no identity is selected |
+| `expenses[]` | `ExpenseRowVm` | `id`, `month_text` (show month and year at the start of each month), `date_text` (day only, full date in accessible label), `description`, `paid_text` ("{payer} paid {original total}"), `tracked_text` ("Tracked as {amount} {currency}" when rated, else empty), `position: Option<PositionVm { kind: Lent\|Owe\|NotInvolved\|NoNetChange, label, amount, amount_spoken }>`, `accessible_label` (complete row button name); None position when no identity is selected |
 | `balances[]` | `BalanceRowVm` | `member_id`, `name`, `color_index`, `amount_text` (`+6.00 EUR`), `direction: Positive\|Negative\|Neutral`; hidden while this group is disputed |
 | `history[]` | `ActivityVm` | newest first: `version` (opaque row key), `actor`, `verb`, `summary`, `text` (fully formatted row), `pending` |
 | `disputes[]` | `DisputeVm` | `expense_id`, `picked`, `choices[]` (`ChoiceVm`): `version_id`, `author_name`, `color_index`, `time_text`, `summary`, `amount_text` (null = deletion; summary is `Deleted`) |
