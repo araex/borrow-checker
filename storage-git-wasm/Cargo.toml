@@ -1,0 +1,30 @@
+[workspace]
+# Standalone on purpose: NOT a member of the repo workspace yet, so the
+# repo's Cargo.lock, linux CI and flatpak vendored sources stay untouched.
+# Workspace membership comes with the real implementation (it will change
+# Cargo.lock and require regenerating flatpak sources).
+
+[package]
+name = "borrowchecker-storage-git-wasm"
+version = "0.99.3"
+edition = "2024"
+publish = false
+description = "WASM (browser) git storage adapter for BorrowChecker: Storage trait impl over git2 0.20 linked against wasm-git's Emscripten libgit2 1.9.4 (wasm32-unknown-emscripten)"
+
+# All dependencies are emscripten-only: native targets compile this crate as
+# an empty shell (the adapter exists only for wasm32-unknown-emscripten).
+[target.'cfg(target_os = "emscripten")'.dependencies]
+borrowchecker-storage = { path = "../storage" }
+# Pinned exactly, and the pin is load-bearing: libgit2-sys 0.18.9+ probes for
+# a system libgit2 >= 1.9.7, but wasm-git builds libgit2 1.9.4;
+# libgit2-sys 0.18.0+1.9.0 accepts 1.9.0..1.10.0. The direct libgit2-sys pin
+# below (and this crate's committed Cargo.lock) keep the resolution at 0.18.0.
+# default-features=false: no https/ssh features — wasm-git's libgit2 build
+# carries its own fetch-based HTTP transport (emscriptenhttp.c) instead of
+# OpenSSL/libssh2, which cannot run in a browser.
+git2 = { version = "=0.20.0", default-features = false }
+# Direct pin of the transitive dep: "=0.18.0" matches 0.18.0+1.9.0 (build
+# metadata is ignored for version matching) and excludes 0.18.9+.
+libgit2-sys = "=0.18.0"
+serde = { version = "1", features = ["derive"] }
+uuid = { version = "1", features = ["v4", "serde"] }
